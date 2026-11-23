@@ -334,7 +334,7 @@ window.addEventListener('keydown', (e) => {
 
   const now = performance.now();
 
-  if (e.code === 'Escape') {
+  if (e.code === 'Escape' || e.code === 'KeyQ') {
     if (me.seat !== null) {
       net.send({ t: 'stand' });
     }
@@ -342,11 +342,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyE') {
-    if (me.seat !== null) {
-      net.send({ t: 'stand' });
-      return;
-    }
-    if (ePrefersSit && nearestEmptySeat) {
+    if (me.seat === null && ePrefersSit && nearestEmptySeat) {
       net.send({ t: 'sit', seat: nearestEmptySeat.index });
       return;
     }
@@ -461,18 +457,6 @@ function updateInteractions(me) {
     return;
   }
 
-  if (me.seat !== null) {
-    // Otururken kimseyi vurgulama
-    for (const p of players.values()) {
-      p.avatar.setLabel(p.name, p.teaGiven, false);
-    }
-    ui.setOkeyPanel(true, seatedCount);
-    ui.setHint('E: Kalk', false);
-    return;
-  }
-
-  ui.setOkeyPanel(false, seatedCount);
-
   // En yakın oyuncuyu bul (<= 3 birim)
   for (const p of players.values()) {
     if (p.id === myId) continue;
@@ -488,6 +472,14 @@ function updateInteractions(me) {
     if (p.id === myId) continue;
     p.avatar.setLabel(p.name, p.teaGiven, nearestPlayer !== null && p.id === nearestPlayer.id);
   }
+
+  if (me.seat !== null) {
+    ui.setOkeyPanel(true, seatedCount);
+    ui.setHint('E: Çay ısmarla  Esc: Kalk', false);
+    return;
+  }
+
+  ui.setOkeyPanel(false, seatedCount);
 
   // En yakın boş sandalyeyi bul (<= 2.5 birim)
   for (let i = 0; i < SEATS.length; i++) {

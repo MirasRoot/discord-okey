@@ -63,7 +63,7 @@ export function createUI({ onJoin }) {
   let lastOkeyVisible = false;
 
   function setOkeyPanel(visible, seatedCount) {
-    const text = `101 Okey masası: ${seatedCount}/4. Oyun yakında.`;
+    const text = `101 Okey masası: ${seatedCount}/4. Oyun yakında. · E: Çay ısmarla  Esc: Kalk`;
     if (visible !== lastOkeyVisible) {
       lastOkeyVisible = visible;
       okeyPanel.classList.toggle('hidden', !visible);
