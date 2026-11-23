@@ -21,6 +21,9 @@ use crate::world::{Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, SEAT_COUNT, 
 const LISTEN_ADDR: &str = "127.0.0.1:3001";
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
 const CLIENT_CHANNEL_CAP: usize = 256;
+const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() {
@@ -80,11 +83,26 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(CLIENT_CHANNEL_CAP);
 
-    // İstemciye giden mesajları tek görev üzerinden sırayla yaz
+    // İstemciye giden mesajları sırayla yaz ve 15 sn'de bir WebSocket Ping gönder
     let writer_task = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if ws_sender.send(Message::Text(text.into())).await.is_err() {
-                break;
+        let mut ping_interval = tokio::time::interval(PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        ping_interval.tick().await;
+        loop {
+            tokio::select! {
+                maybe_text = rx.recv() => {
+                    let Some(text) = maybe_text else {
+                        break;
+                    };
+                    if ws_sender.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping_interval.tick() => {
+                    if ws_sender.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -96,27 +114,57 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
 
     let mut joined = false;
     let mut msg_times: VecDeque<Instant> = VecDeque::with_capacity(MAX_MSG_PER_SEC);
+    // Bağlantıdan sonra 10 sn içinde join gelmezse soket kapatılır
+    let join_deadline = tokio::time::Instant::now() + JOIN_TIMEOUT;
+    // 30 sn boyunca hiç mesaj gelmezse okuma zaman aşımıyla kapatılır
+    let mut last_activity = tokio::time::Instant::now();
 
-    while let Some(Ok(msg)) = ws_receiver.next().await {
+    loop {
+        let read_deadline = last_activity + READ_TIMEOUT;
+        let deadline = if !joined && join_deadline < read_deadline {
+            join_deadline
+        } else {
+            read_deadline
+        };
+
+        let next_msg = tokio::select! {
+            msg = ws_receiver.next() => msg,
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tx.closed() => break,
+        };
+
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
+
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+
+        // Hız sınırlayıcı: her frame (text, binary, oversize) önce sayaca girer
+        let now = Instant::now();
+        while let Some(&front) = msg_times.front() {
+            if now.duration_since(front) >= Duration::from_secs(1) {
+                msg_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        let rate_limited = msg_times.len() >= MAX_MSG_PER_SEC;
+        if !rate_limited {
+            msg_times.push_back(now);
+        }
+
         match msg {
+            Message::Binary(_) => {
+                // Binary frame kabul edilmez; soket kapatılır
+                break;
+            }
             Message::Text(text) => {
-                if text.len() > MAX_MSG_BYTES {
+                if rate_limited || text.len() > MAX_MSG_BYTES {
                     continue;
                 }
-
-                // Saniyede 30 mesaj sınırı (kayan pencere)
-                let now = Instant::now();
-                while let Some(&front) = msg_times.front() {
-                    if now.duration_since(front) >= Duration::from_secs(1) {
-                        msg_times.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                if msg_times.len() >= MAX_MSG_PER_SEC {
-                    continue;
-                }
-                msg_times.push_back(now);
+                last_activity = tokio::time::Instant::now();
 
                 let Some(parsed) = parse_client_msg(&text, SEAT_COUNT) else {
                     continue;
@@ -134,7 +182,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                                 client_num,
                                 name.as_deref(),
                                 tx.clone(),
+                                now,
                             )
+                        };
+                        let Some(deliveries) = deliveries else {
+                            // Sunucu dolu (en fazla 64 oyuncu); join reddedilip soket kapatılır
+                            break;
                         };
                         joined = true;
                         for d in deliveries {
@@ -190,7 +243,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                         }
                         let delivery = {
                             let mut world = state.lock().await;
-                            world.handle_stand(&client_id)
+                            world.handle_stand(&client_id, now)
                         };
                         if let Some(d) = delivery {
                             deliver(d);
@@ -198,8 +251,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                     }
                 }
             }
+            Message::Ping(_) | Message::Pong(_) => {}
             Message::Close(_) => break,
-            Message::Binary(_) | Message::Ping(_) | Message::Pong(_) => {}
         }
     }
 

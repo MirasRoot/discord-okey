@@ -12,8 +12,10 @@ pub const MAP_LIMIT: f64 = 14.0;
 pub const TICK_MS: u64 = 67; // Math.round(1000 / 15) ≈ 15 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
+pub const MAX_PLAYERS: usize = 64;
 pub const SEAT_COUNT: usize = SEATS.len();
 
+const MAX_SPEED: f64 = 6.8; // İstemcideki koşu hızı (client/src/main.js)
 const PLAYER_RADIUS: f64 = 0.42;
 const PUNCH_RANGE: f64 = 2.0;
 const PUNCH_PUSH_DIST: f64 = 1.5;
@@ -112,6 +114,7 @@ struct Player {
     anim: &'static str,
     tea_given: u32,
     seat: Option<usize>,
+    last_move_at: Instant,
     last_punch_at: Option<Instant>,
     last_tea_at: Option<Instant>,
     knockback_lock_until: Option<Instant>,
@@ -148,9 +151,11 @@ impl World {
         client_num: u64,
         raw_name: Option<&str>,
         tx: mpsc::Sender<String>,
-    ) -> Vec<Delivery> {
-        if self.players.contains_key(&client_id) {
-            return Vec::new();
+        now: Instant,
+    ) -> Option<Vec<Delivery>> {
+        // Oyuncu sınırı (64) doluysa veya kimlik zaten varsa join reddedilir
+        if self.players.contains_key(&client_id) || self.players.len() >= MAX_PLAYERS {
+            return None;
         }
 
         let name = sanitize_name(raw_name, client_num);
@@ -180,6 +185,7 @@ impl World {
             anim: "idle",
             tea_given: 0,
             seat: None,
+            last_move_at: now,
             last_punch_at: None,
             last_tea_at: None,
             knockback_lock_until: None,
@@ -196,7 +202,7 @@ impl World {
         if let Some(state_delivery) = self.build_state_broadcast() {
             deliveries.push(state_delivery);
         }
-        deliveries
+        Some(deliveries)
     }
 
     pub fn handle_move(
@@ -222,10 +228,33 @@ impl World {
             }
         }
 
-        player.x = x.clamp(-MAP_LIMIT, MAP_LIMIT);
-        player.z = z.clamp(-MAP_LIMIT, MAP_LIMIT);
+        // Hız kontrolü: son kabul edilen move'dan bu yana izin verilen en fazla yarıçap
+        let dt = now
+            .saturating_duration_since(player.last_move_at)
+            .as_secs_f64()
+            .min(0.25); // uzun beklemeden sonra tek mesajla ışınlanmayı önler
+        let max_dist = MAX_SPEED * dt * 1.5 + 0.3;
+
+        let target_x = x.clamp(-MAP_LIMIT, MAP_LIMIT);
+        let target_z = z.clamp(-MAP_LIMIT, MAP_LIMIT);
+        let dx = target_x - player.x;
+        let dz = target_z - player.z;
+        let dist = dx.hypot(dz);
+
+        let (next_x, next_z) = if dist > max_dist && dist > 0.0 {
+            let scale = max_dist / dist;
+            (player.x + dx * scale, player.z + dz * scale)
+        } else {
+            (target_x, target_z)
+        };
+
+        // Statik kutulara (masa/tezgâh) karşı çarpışmayı çöz ve harita sınırına kırp
+        let (resolved_x, resolved_z) = resolve_boxes_and_clamp(next_x, next_z);
+        player.x = resolved_x;
+        player.z = resolved_z;
         player.ry = ry;
         player.anim = if anim == "sit" { "idle" } else { anim };
+        player.last_move_at = now;
     }
 
     pub fn handle_punch(
@@ -282,6 +311,7 @@ impl World {
             target.x = pushed_x;
             target.z = pushed_z;
             target.knockback_lock_until = Some(now + KNOCKBACK_LOCK);
+            target.last_move_at = now + KNOCKBACK_LOCK;
         }
 
         let msg = PunchedMsg {
@@ -366,7 +396,7 @@ impl World {
         self.build_state_broadcast()
     }
 
-    pub fn handle_stand(&mut self, player_id: &str) -> Option<Delivery> {
+    pub fn handle_stand(&mut self, player_id: &str, now: Instant) -> Option<Delivery> {
         let seat_idx = self.players.get(player_id)?.seat?;
         let seat_def = *SEATS.get(seat_idx)?;
         self.release_seat(player_id, seat_idx);
@@ -376,6 +406,7 @@ impl World {
             player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
             player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
             player.anim = "idle";
+            player.last_move_at = now;
         }
 
         self.build_state_broadcast()
