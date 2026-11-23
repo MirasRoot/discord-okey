@@ -1,0 +1,72 @@
+## 6. 101 Okey: kurallar (standart, varyantsız)
+Kaynak: pagat.com/rummy/okey101.html (birincil), tr.wikipedia "Okey 101" (kaynaksız, ikincil). Çelişkide pagat. Varsayılanlar aşağıda **kalın**.
+
+### 6.1 Taşlar ve hazırlık
+- 106 taş: 4 renk (sarı, mavi, siyah, kırmızı) × 1–13 × 2 adet + 2 sahte okey.
+- 4 oyuncu, sıra **saat yönünün tersine**. İlk elde dağıtıcı rastgele, sonra sağa geçer.
+- Karıştırma: sunucu, kriptografik RNG. Gösterge rastgele seçilir ve açık konur; **sahte okey gösterge çıkarsa yeniden seçilir** (riziko varyantı kapalı).
+- Dağıtıcının sağındaki oyuncu 22, diğerleri 21 taş alır; kalan taşlar ortada kapalı deste.
+- **Okey:** göstergenin aynı renkte bir üst sayısı. Gösterge 13 → okey aynı rengin 1'i. İki okey taşı vardır.
+- **Sahte okey:** okey taşının rengi ve sayısı yerine geçer (yani o elin okey taşı gibi değil, okey olan taşın kendisi olarak oynar). Joker değildir.
+- **Okey (joker):** herhangi bir taşın yerine geçer.
+
+### 6.2 Tur
+- 22 taşlı oyuncu ilk turda yalnız (isteğe bağlı açıp) taş atar.
+- Her tur: (a) desteden çek **veya** soldaki oyuncunun son attığı taşı al → (b) isteğe bağlı aç / işle → (c) sağa tam bir taş at. Tur daima taş atarak biter.
+- **Soldan alınan taş** o tur içinde bir dizide kullanılmak zorunda; el açılmamışsa açılışın içinde olmalı. Kullanılamıyorsa istemci hamleyi baştan reddeder (ceza yok).
+- Hamle süresi: 30 sn (ayarlanır); süre biterse otomatik desteden çek + en sağdaki taşı at.
+
+### 6.3 Diziler
+- **Per:** aynı sayı, farklı renk, 3 veya 4 taş.
+- **Seri:** aynı renk, ardışık ≥3 taş. 1 yalnız başta olabilir: 1-2-3 geçerli; **12-13-1 geçersiz**.
+- Okey her ikisinde yerine geçer; değeri temsil ettiği taşın değeridir.
+
+### 6.4 Açma (el açma)
+- **Seriyle/perle açma:** tek turda elden yere konan dizilerin toplam değeri **≥ 101**. Değer = taşların yüz değeri toplamı (okey temsil ettiği değer).
+- **Çiftle açma:** tek turda en az **5 çift** (aynı renk aynı sayı; okey çift tamamlar). Değer önemsiz.
+- Çiftle açan oyuncu sonra per/seri açamaz; yalnız masadaki dizilere işleyebilir.
+- Yetersiz açılış (101 altı): taşlar geri, **+101 ceza**. (Uygulamada istemci yetersiz açılışı göndermeden uyarır; sunucu yine de doğrular ve cezalandırır mı → **v1: istemci engeller, ceza yalnız kural motorunda tanımlı ama arayüzden yapılamaz**.)
+
+### 6.5 İşleme
+- Açmış oyuncu, kendi turunda masadaki **herkesin** dizilerine uyan taşları ekleyebilir; yeni dizi de açabilir (çift açan hariç).
+- Masadaki okey, temsil ettiği gerçek taş elindeyse **değiştirilemez** (pagat: masadaki okey alınamaz).
+- Bir turda birden çok işlenen taştan yalnız sonuncusu geri alınabilir; diğerini geri almak +101 (arayüz geri al düğmesiyle tur bitene kadar serbest bırakılır, kural motoru taahhüt anında doğrular → **v1: tur "Onayla" ile bitene kadar taslak serbest, ceza yok**).
+
+### 6.6 Cezalar (+ puan, kötü)
+- **İşlek taş atma:** masadaki bir diziye eklenebilecek taşı atmak +101 (açmamış oyuncuya da). Bitişte atılan son taş hariç.
+- **Okey atma:** +101 (bitiş taşı olarak atılması hariç).
+- Yetersiz açılış: +101.
+
+### 6.7 Bitiş
+- Oyuncu elindeki tüm taşları dizip **son taşı atınca** el biter (taş atmadan bitemez).
+- **Okeyle bitme:** son atılan taş okeyse.
+- **Elden bitme:** önceden açmadan, tek turda bütün eli dizip bitirmek.
+- **Deste biterse:** el puansız biter; yalnız elinde okey tutanlar okey başına +101 alır; aynı dağıtıcı yeniden dağıtır.
+- Dört oyuncu da çiftle açarsa el iptal, puan yok.
+
+### 6.8 Puanlama (düşük iyi)
+Kalan taş toplamı = eldeki taşların yüz değerleri; eldeki her okey 101 sayılır.
+| Bitiş türü | Biten | Perle/seriyle açmış | Çiftle açmış | Açmamış |
+| --- | --- | --- | --- | --- |
+| Normal | −101 | kalan × 1 | kalan × 2 | 202 |
+| Okeyle | −202 | kalan × 2 | kalan × 4 | 404 |
+| Çiftle bitiş (normal taş) | −202 | kalan × 2 | kalan × 4 | 404 |
+| Çiftle + okeyle | −404 | kalan × 4 | kalan × 8 | 404 |
+| Elden (normal taş) | −202 | 404 | 404 | 404 |
+| Elden + okeyle | −404 | 808 | 808 | 808 |
+- Cezalar eldeki puana eklenir.
+- **Oyun:** masa açılırken el sayısı seçilir (**varsayılan 5**; 3/5/7/9/11). Kazanan en düşük toplam. Beraberlikte son elin bitireni üstün.
+
+### 6.9 Kapsam dışı varyantlar (v1)
+Eşli 101, riziko (sahte okey gösterge), göstergeyle bitme, gösterge çifti, katlamalı baraj, 12-13-1 serisi. Sonra ayar olarak eklenebilir.
+
+### 6.10 Okey arayüzü (oturunca)
+- Kamera masaya iner (üstten eğik). Istaka iki sıra, sürükle-bırak; "Seri diz" / "Çift diz" otomatik sıralama düğmeleri.
+- Orta deste, gösterge açık, her oyuncunun sağında son atığı.
+- "Aç" taslağı: seçilen dizilerin değeri canlı gösterilir (≥101 yeşil).
+- İşlek taş atmaya kalkınca uyarı ("Bu taş işlek, +101 ceza. Emin misin?").
+- **Puan defteri (Miraç, 11-24):** masanın köşesinde 3D kareli/çizgili bir not defteri; üstünde **el yazısıyla** anlık güncellenen puan çizelgesi (kahvehanede kalemle tutulan defter gibi). İçerik: oyuncu adları sütun başlığı, her el için satır (el puanı), cezalar ayrı işaretli ("+101 işlek", "+101 okey attı", "202 açamadı"), alt satırda güncel toplam ve sıralama. Yeni yazılan satır kalemle yazılıyormuş gibi soldan sağa belirir. Ekranda 2D büyütülmüş görünüm (tıklayınca). Yazı tipi: el yazısı OFL font (ör. Caveat / Kalam benzeri, Türkçe karakter destekli), projeye gömülü, dış CDN yok.
+- **Yancı (Miraç, 11-24):** masa başına **1 yancı yeri** (5. kişi). Yancı bir oyuncunun yanına oturur ve **o oyuncunun ıstakasını canlı izler** (taşları görür, dokunamaz). Masadaki oyuncu yancısını kabul/kaldırabilir. Yancı başka oyuncuların elini göremez. Sunucu yancıya yalnız izlediği oyuncunun elini yollar.
+- Diğer izleyiciler (yancı olmayan, masaya yakın duranlar) yalnız açık bilgiyi görür (masadaki diziler, atılan taşlar, defter), elleri göremez.
+
+
