@@ -1,0 +1,583 @@
+import * as THREE from 'three';
+import { createAvatar } from './avatar.js';
+import { INTERACT, OKEY_TABLE, SEATS } from './constants.js';
+import { createNetClient } from './net.js';
+import { createTeaFlightManager } from './tea.js';
+import { createUI } from './ui.js';
+import { buildWorld, resolvePlayerCollisions } from './world.js';
+
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function round3(n) {
+  return Math.round(n * 1000) / 1000;
+}
+
+function lerpAngle(a, b, t) {
+  let diff = (b - a) % (Math.PI * 2);
+  if (diff > Math.PI) diff -= Math.PI * 2;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+// --- Sahne ve Renderer ---
+const container = document.getElementById('app');
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 120);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+container.appendChild(renderer.domElement);
+
+buildWorld(scene);
+const teaFlights = createTeaFlightManager(scene);
+
+// --- Oyun Durumu ---
+const players = new Map(); // id -> oyuncu kaydı
+const seatOccupied = [null, null, null, null];
+const seenIds = new Set();
+
+let myId = null;
+let joined = false;
+let seatedCount = 0;
+
+let lastPunchSentAt = 0;
+let lastTeaSentAt = 0;
+let moveSendAccum = 0;
+
+// Mevcut etkileşim hedefleri (her karede güncellenir)
+let nearestPlayer = null;
+let nearestPlayerDist = Infinity;
+let nearestEmptySeat = null;
+let nearestSeatDist = Infinity;
+let ePrefersSit = false;
+
+// --- Kamera ve Giriş Kontrolleri ---
+const keys = new Set();
+let isDragging = false;
+let lastMouseX = 0;
+let lastMouseY = 0;
+
+let camYaw = 0;
+let camPitch = 0.48;
+let camDistance = 8.4;
+let activeCamDist = 8.4;
+
+// Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
+const camTarget = new THREE.Vector3(OKEY_TABLE.x, 1.1, OKEY_TABLE.z);
+const desiredLookAt = new THREE.Vector3();
+
+renderer.domElement.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  isDragging = true;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+});
+
+window.addEventListener('mousemove', (e) => {
+  if (!isDragging) return;
+  const dx = e.clientX - lastMouseX;
+  const dy = e.clientY - lastMouseY;
+  lastMouseX = e.clientX;
+  lastMouseY = e.clientY;
+
+  camYaw -= dx * 0.006;
+  camPitch = clamp(camPitch + dy * 0.005, 0.22, 1.15);
+});
+
+window.addEventListener('mouseup', () => {
+  isDragging = false;
+});
+
+renderer.domElement.addEventListener(
+  'wheel',
+  (e) => {
+    e.preventDefault();
+    camDistance = clamp(camDistance + e.deltaY * 0.005, 4.5, 14.0);
+  },
+  { passive: false }
+);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+window.addEventListener('blur', () => {
+  keys.clear();
+  isDragging = false;
+});
+
+// --- Oyuncu Yönetimi ---
+function addPlayer(data) {
+  const avatar = createAvatar({
+    name: data.name,
+    color: data.color,
+    teaGiven: data.teaGiven || 0,
+  });
+  avatar.group.position.set(data.x, 0, data.z);
+  avatar.group.rotation.y = data.ry || 0;
+  scene.add(avatar.group);
+
+  const record = {
+    id: data.id,
+    name: data.name,
+    color: data.color,
+    teaGiven: data.teaGiven || 0,
+    seat: data.seat ?? null,
+    anim: data.anim || 'idle',
+    x: data.x,
+    z: data.z,
+    ry: data.ry || 0,
+    targetX: data.x,
+    targetZ: data.z,
+    targetRy: data.ry || 0,
+    speed: 0,
+    avatar,
+  };
+  players.set(data.id, record);
+  return record;
+}
+
+function removePlayer(id) {
+  const p = players.get(id);
+  if (!p) return;
+  scene.remove(p.avatar.group);
+  p.avatar.dispose();
+  players.delete(id);
+}
+
+function clearAllPlayers() {
+  for (const id of Array.from(players.keys())) {
+    removePlayer(id);
+  }
+  seatOccupied.fill(null);
+  seatedCount = 0;
+}
+
+function getAvatarById(id) {
+  const p = players.get(id);
+  return p ? p.avatar : null;
+}
+
+// --- Arayüz ve Ağ ---
+const net = createNetClient({
+  onConnected() {
+    ui.setReconnecting(false);
+  },
+  onDisconnected() {
+    if (joined) {
+      ui.setReconnecting(true);
+    }
+  },
+  onMessage(msg) {
+    handleServerMessage(msg);
+  },
+});
+
+const ui = createUI({
+  onJoin(name) {
+    joined = true;
+    net.connect(name);
+  },
+});
+
+function handleServerMessage(msg) {
+  if (msg.t === 'welcome') {
+    clearAllPlayers();
+    myId = msg.id;
+    const me = addPlayer({
+      id: msg.id,
+      name: msg.name,
+      color: msg.color,
+      x: msg.x,
+      z: msg.z,
+      ry: msg.ry || Math.PI,
+      anim: 'idle',
+      teaGiven: 0,
+      seat: null,
+    });
+    camTarget.set(me.x, 1.3, me.z);
+    ui.setPlayerCount(players.size);
+    return;
+  }
+
+  if (msg.t === 'state' && Array.isArray(msg.players)) {
+    seenIds.clear();
+    seatOccupied.fill(null);
+    seatedCount = 0;
+
+    for (let i = 0; i < msg.players.length; i++) {
+      const sp = msg.players[i];
+      seenIds.add(sp.id);
+
+      if (Number.isInteger(sp.seat) && sp.seat >= 0 && sp.seat < SEATS.length) {
+        seatOccupied[sp.seat] = sp.id;
+        seatedCount += 1;
+      }
+
+      if (sp.id === myId) {
+        let me = players.get(myId);
+        if (!me) {
+          me = addPlayer(sp);
+        }
+        me.name = sp.name;
+        me.teaGiven = sp.teaGiven || 0;
+
+        // Oturma/kalkma durumu sunucudan senkronlanır
+        if (sp.seat !== me.seat) {
+          me.seat = sp.seat ?? null;
+          me.x = sp.x;
+          me.z = sp.z;
+          if (me.seat !== null) {
+            me.ry = sp.ry;
+            me.anim = 'sit';
+          } else {
+            me.anim = 'idle';
+          }
+        }
+        me.avatar.setLabel(me.name, me.teaGiven, false);
+        continue;
+      }
+
+      let remote = players.get(sp.id);
+      if (!remote) {
+        remote = addPlayer(sp);
+      } else {
+        remote.name = sp.name;
+        remote.teaGiven = sp.teaGiven || 0;
+        remote.seat = sp.seat ?? null;
+        remote.anim = sp.anim || 'idle';
+
+        // Büyük sıçramalarda doğrudan konumlandır, küçük farklarda yumuşat
+        const jumpDist = Math.hypot(sp.x - remote.x, sp.z - remote.z);
+        if (jumpDist > 6.0) {
+          remote.x = sp.x;
+          remote.z = sp.z;
+          remote.ry = sp.ry;
+        }
+        remote.targetX = sp.x;
+        remote.targetZ = sp.z;
+        remote.targetRy = sp.ry;
+      }
+    }
+
+    for (const id of Array.from(players.keys())) {
+      if (!seenIds.has(id) && id !== myId) {
+        removePlayer(id);
+      }
+    }
+
+    ui.setPlayerCount(players.size);
+    return;
+  }
+
+  if (msg.t === 'left') {
+    removePlayer(msg.id);
+    ui.setPlayerCount(players.size);
+    return;
+  }
+
+  if (msg.t === 'punched') {
+    const attacker = players.get(msg.from);
+    const victim = players.get(msg.to);
+
+    if (attacker && attacker.id !== myId) {
+      attacker.avatar.triggerPunch();
+    }
+    if (victim) {
+      victim.avatar.triggerStagger();
+      if (victim.id === myId) {
+        // Hedef istemci konumunu sunucunun otoriter konumuna eşitler
+        victim.x = msg.x;
+        victim.z = msg.z;
+        resolvePlayerCollisions(victim);
+      } else {
+        victim.targetX = msg.x;
+        victim.targetZ = msg.z;
+      }
+    }
+    return;
+  }
+
+  if (msg.t === 'tea') {
+    const giver = players.get(msg.from);
+    const receiver = players.get(msg.to);
+
+    teaFlights.spawn(
+      msg.to,
+      receiver ? { x: receiver.x, y: 1.0, z: receiver.z } : null
+    );
+
+    const fromName = giver ? giver.name : 'Bir oyuncu';
+    const toName = receiver ? receiver.name : 'arkadaşına';
+    ui.showToast(`${fromName}, ${toName}'ye çay ısmarladı 🍵`);
+  }
+}
+
+// --- Klavye Etkileşimleri ---
+window.addEventListener('keydown', (e) => {
+  if (!joined) return;
+  keys.add(e.code);
+
+  if (e.repeat) return;
+  const me = players.get(myId);
+  if (!me) return;
+
+  const now = performance.now();
+
+  if (e.code === 'Escape') {
+    if (me.seat !== null) {
+      net.send({ t: 'stand' });
+    }
+    return;
+  }
+
+  if (e.code === 'KeyE') {
+    if (me.seat !== null) {
+      net.send({ t: 'stand' });
+      return;
+    }
+    if (ePrefersSit && nearestEmptySeat) {
+      net.send({ t: 'sit', seat: nearestEmptySeat.index });
+      return;
+    }
+    if (nearestPlayer && nearestPlayerDist <= INTERACT.TEA_RANGE) {
+      if (now - lastTeaSentAt >= INTERACT.TEA_COOLDOWN_MS) {
+        lastTeaSentAt = now;
+        net.send({ t: 'tea', target: nearestPlayer.id });
+      }
+    }
+    return;
+  }
+
+  if (e.code === 'KeyF') {
+    if (
+      me.seat === null &&
+      nearestPlayer &&
+      nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
+      nearestPlayer.seat === null
+    ) {
+      if (now - lastPunchSentAt >= INTERACT.PUNCH_COOLDOWN_MS) {
+        lastPunchSentAt = now;
+        me.avatar.triggerPunch();
+        net.send({ t: 'punch', target: nearestPlayer.id });
+      }
+    }
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  keys.delete(e.code);
+});
+
+// --- Ana Oyun Döngüsü ---
+let lastTime = performance.now();
+
+function updateLocalMovement(me, dt) {
+  if (me.seat !== null) {
+    me.anim = 'sit';
+    me.speed = 0;
+    return;
+  }
+
+  const fwdX = -Math.sin(camYaw);
+  const fwdZ = -Math.cos(camYaw);
+  const rightX = Math.cos(camYaw);
+  const rightZ = -Math.sin(camYaw);
+
+  let mx = 0;
+  let mz = 0;
+
+  if (keys.has('KeyW') || keys.has('ArrowUp')) {
+    mx += fwdX;
+    mz += fwdZ;
+  }
+  if (keys.has('KeyS') || keys.has('ArrowDown')) {
+    mx -= fwdX;
+    mz -= fwdZ;
+  }
+  if (keys.has('KeyD') || keys.has('ArrowRight')) {
+    mx += rightX;
+    mz += rightZ;
+  }
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) {
+    mx -= rightX;
+    mz -= rightZ;
+  }
+
+  const len = Math.hypot(mx, mz);
+  if (len > 0.001) {
+    mx /= len;
+    mz /= len;
+    const isRunning = keys.has('ShiftLeft') || keys.has('ShiftRight');
+    const moveSpeed = isRunning ? 6.8 : 4.0;
+
+    me.x += mx * moveSpeed * dt;
+    me.z += mz * moveSpeed * dt;
+    resolvePlayerCollisions(me);
+
+    const targetYaw = Math.atan2(mx, mz);
+    me.ry = lerpAngle(me.ry, targetYaw, 1 - Math.exp(-15 * dt));
+    me.anim = 'walk';
+    me.speed = moveSpeed;
+  } else {
+    me.anim = 'idle';
+    me.speed = 0;
+  }
+
+  // ~15 Hz konum bildirimi
+  moveSendAccum += dt;
+  if (moveSendAccum >= 1 / 15) {
+    moveSendAccum = 0;
+    net.send({
+      t: 'move',
+      x: round3(me.x),
+      z: round3(me.z),
+      ry: round3(me.ry),
+      anim: me.anim,
+    });
+  }
+}
+
+function updateInteractions(me) {
+  nearestPlayer = null;
+  nearestPlayerDist = Infinity;
+  nearestEmptySeat = null;
+  nearestSeatDist = Infinity;
+  ePrefersSit = false;
+
+  if (!me) {
+    ui.setOkeyPanel(false, 0);
+    ui.setHint('');
+    return;
+  }
+
+  if (me.seat !== null) {
+    // Otururken kimseyi vurgulama
+    for (const p of players.values()) {
+      p.avatar.setLabel(p.name, p.teaGiven, false);
+    }
+    ui.setOkeyPanel(true, seatedCount);
+    ui.setHint('E: Kalk', false);
+    return;
+  }
+
+  ui.setOkeyPanel(false, seatedCount);
+
+  // En yakın oyuncuyu bul (<= 3 birim)
+  for (const p of players.values()) {
+    if (p.id === myId) continue;
+    const d = Math.hypot(p.x - me.x, p.z - me.z);
+    if (d <= INTERACT.HIGHLIGHT_RANGE && d < nearestPlayerDist) {
+      nearestPlayerDist = d;
+      nearestPlayer = p;
+    }
+  }
+
+  // Vurgulama etiketlerini güncelle
+  for (const p of players.values()) {
+    if (p.id === myId) continue;
+    p.avatar.setLabel(p.name, p.teaGiven, nearestPlayer !== null && p.id === nearestPlayer.id);
+  }
+
+  // En yakın boş sandalyeyi bul (<= 2.5 birim)
+  for (let i = 0; i < SEATS.length; i++) {
+    if (seatOccupied[i] !== null) continue;
+    const s = SEATS[i];
+    const d = Math.hypot(s.x - me.x, s.z - me.z);
+    if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
+      nearestSeatDist = d;
+      nearestEmptySeat = s;
+    }
+  }
+
+  ePrefersSit =
+    nearestEmptySeat !== null && (nearestPlayer === null || nearestSeatDist <= nearestPlayerDist);
+
+  const canPunch =
+    nearestPlayer !== null &&
+    nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
+    nearestPlayer.seat === null;
+
+  if (ePrefersSit) {
+    ui.setHint(canPunch ? 'F: Yumruk  E: Otur' : 'E: Otur', false);
+  } else if (nearestPlayer) {
+    ui.setHint(canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);
+  } else {
+    ui.setHint('WASD: Yürü · Shift: Koş · Fare: Kamera', true);
+  }
+}
+
+function updateCamera(me, dt) {
+  const damp = 1 - Math.exp(-8 * dt);
+
+  if (!me) {
+    // Giriş ekranı arkasında yavaş dönen manzara kamerası
+    camYaw += dt * 0.12;
+    desiredLookAt.set(OKEY_TABLE.x, 1.2, OKEY_TABLE.z);
+    camTarget.lerp(desiredLookAt, damp);
+    activeCamDist += (11.5 - activeCamDist) * damp;
+  } else if (me.seat !== null) {
+    // Oturunca kamera okey masasına yaklaşır
+    desiredLookAt.set(OKEY_TABLE.x, 1.05, OKEY_TABLE.z);
+    camTarget.lerp(desiredLookAt, damp);
+    activeCamDist += (4.6 - activeCamDist) * damp;
+  } else {
+    desiredLookAt.set(me.x, 1.35, me.z);
+    camTarget.lerp(desiredLookAt, damp);
+    activeCamDist += (camDistance - activeCamDist) * damp;
+  }
+
+  const horizDist = Math.cos(camPitch) * activeCamDist;
+  const camX = camTarget.x + Math.sin(camYaw) * horizDist;
+  const camY = camTarget.y + Math.sin(camPitch) * activeCamDist;
+  const camZ = camTarget.z + Math.cos(camYaw) * horizDist;
+
+  camera.position.set(camX, camY, camZ);
+  camera.lookAt(camTarget);
+}
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+
+  const me = myId ? players.get(myId) : null;
+  if (me) {
+    updateLocalMovement(me, dt);
+  }
+
+  // Tüm oyuncuların konum, interpolasyon ve prosedürel animasyonlarını güncelle
+  const remoteAlpha = 1 - Math.exp(-14 * dt);
+  for (const p of players.values()) {
+    if (p.id !== myId) {
+      const prevX = p.x;
+      const prevZ = p.z;
+      p.x += (p.targetX - p.x) * remoteAlpha;
+      p.z += (p.targetZ - p.z) * remoteAlpha;
+      p.ry = lerpAngle(p.ry, p.targetRy, remoteAlpha);
+      p.speed = dt > 0 ? Math.hypot(p.x - prevX, p.z - prevZ) / dt : 0;
+    }
+
+    p.avatar.group.position.set(p.x, 0, p.z);
+    p.avatar.group.rotation.y = p.ry;
+    p.avatar.update(dt, p.anim, p.speed);
+  }
+
+  updateInteractions(me);
+  teaFlights.update(dt, getAvatarById);
+  updateCamera(me, dt);
+
+  renderer.render(scene, camera);
+}
+
+requestAnimationFrame(animate);

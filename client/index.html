@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kahvehane 3D</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #2b1d17;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        color: #fff6ea;
+        user-select: none;
+      }
+
+      #app {
+        position: fixed;
+        inset: 0;
+      }
+
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      /* Giriş ekranı */
+      #login-overlay {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at center, rgba(61, 33, 22, 0.72), rgba(24, 14, 10, 0.88));
+        backdrop-filter: blur(6px);
+        z-index: 30;
+      }
+
+      #login-overlay.hidden {
+        display: none;
+      }
+
+      .login-card {
+        width: min(360px, 90vw);
+        padding: 28px 26px;
+        border-radius: 16px;
+        background: rgba(42, 27, 20, 0.92);
+        border: 1px solid rgba(255, 205, 148, 0.28);
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        text-align: center;
+      }
+
+      .login-card h1 {
+        font-size: 1.65rem;
+        font-weight: 700;
+        color: #ffd59e;
+        margin-bottom: 6px;
+        letter-spacing: 0.3px;
+      }
+
+      .login-card p {
+        font-size: 0.92rem;
+        color: #d9bfa8;
+        margin-bottom: 20px;
+      }
+
+      .login-form {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      #name-input {
+        width: 100%;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid rgba(255, 205, 148, 0.35);
+        background: rgba(20, 12, 9, 0.75);
+        color: #fff6ea;
+        font-size: 1rem;
+        outline: none;
+        user-select: text;
+      }
+
+      #name-input:focus {
+        border-color: #f4a261;
+        box-shadow: 0 0 0 3px rgba(244, 162, 97, 0.22);
+      }
+
+      #join-btn {
+        padding: 12px 16px;
+        border: none;
+        border-radius: 10px;
+        background: linear-gradient(135deg, #e07a3c, #c85527);
+        color: #fffaf3;
+        font-size: 1rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: transform 0.12s ease, filter 0.12s ease;
+      }
+
+      #join-btn:hover {
+        filter: brightness(1.08);
+      }
+
+      #join-btn:active {
+        transform: scale(0.98);
+      }
+
+      /* Üst HUD */
+      #player-count {
+        position: fixed;
+        top: 14px;
+        left: 16px;
+        padding: 7px 13px;
+        border-radius: 999px;
+        background: rgba(29, 18, 13, 0.65);
+        border: 1px solid rgba(255, 210, 160, 0.22);
+        font-size: 0.85rem;
+        color: #f6e2cb;
+        z-index: 10;
+        pointer-events: none;
+      }
+
+      #reconnect-banner {
+        position: fixed;
+        top: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 10px 18px;
+        border-radius: 10px;
+        background: rgba(168, 42, 34, 0.9);
+        border: 1px solid rgba(255, 180, 160, 0.45);
+        color: #fff5f2;
+        font-size: 0.92rem;
+        font-weight: 600;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+        z-index: 25;
+        pointer-events: none;
+      }
+
+      #reconnect-banner.hidden {
+        display: none;
+      }
+
+      /* Çay toast bildirimleri */
+      #toast-container {
+        position: fixed;
+        top: 16px;
+        right: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        align-items: flex-end;
+        z-index: 20;
+        pointer-events: none;
+      }
+
+      .toast {
+        padding: 10px 15px;
+        border-radius: 10px;
+        background: rgba(38, 24, 17, 0.85);
+        border: 1px solid rgba(255, 198, 130, 0.35);
+        color: #ffefd9;
+        font-size: 0.9rem;
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
+        opacity: 0;
+        transform: translateY(-6px);
+        transition: opacity 0.22s ease, transform 0.22s ease;
+      }
+
+      .toast.show {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      /* Okey masası yarı saydam paneli */
+      #okey-panel {
+        position: fixed;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        padding: 18px 28px;
+        border-radius: 14px;
+        background: rgba(20, 48, 30, 0.72);
+        border: 1px solid rgba(180, 238, 196, 0.38);
+        backdrop-filter: blur(5px);
+        color: #ecfff1;
+        font-size: 1.08rem;
+        font-weight: 600;
+        text-align: center;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+        z-index: 15;
+        pointer-events: none;
+      }
+
+      #okey-panel.hidden {
+        display: none;
+      }
+
+      /* Alt bağlamsal ipucu çubuğu */
+      #hint-bar {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 10px 20px;
+        border-radius: 999px;
+        background: rgba(26, 16, 12, 0.76);
+        border: 1px solid rgba(255, 210, 155, 0.28);
+        color: #ffe8c8;
+        font-size: 0.94rem;
+        font-weight: 500;
+        letter-spacing: 0.2px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+        z-index: 15;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+
+      #hint-bar.subtle {
+        opacity: 0.72;
+        font-size: 0.84rem;
+      }
+
+      #hint-bar.hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+
+    <div id="player-count">Oyuncular: 0</div>
+    <div id="reconnect-banner" class="hidden">Bağlantı koptu, yeniden bağlanılıyor…</div>
+    <div id="toast-container"></div>
+    <div id="okey-panel" class="hidden"></div>
+    <div id="hint-bar" class="hidden"></div>
+
+    <div id="login-overlay">
+      <div class="login-card">
+        <h1>Kahvehane 3D</h1>
+        <p>Çayını kap, okey masasına otur</p>
+        <form id="login-form" class="login-form">
+          <input
+            id="name-input"
+            type="text"
+            maxlength="20"
+            placeholder="İsminiz…"
+            autocomplete="off"
+          />
+          <button id="join-btn" type="submit">Gir</button>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
