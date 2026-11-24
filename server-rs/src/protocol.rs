@@ -27,6 +27,10 @@ pub enum ClientMsg {
         masa: usize,
         seat: usize,
     },
+    /// Salon oturma yeri (`{ t:"sit", salon: i }`); okey `masa/seat` yolundan bağımsız
+    SitSalon {
+        salon: usize,
+    },
     Stand,
     OkeyStart {
         masa: usize,
@@ -94,6 +98,8 @@ pub struct PlayerSnapshot {
     pub seat: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub koltuk: Option<SeatRef>,
+    /// Salon oturma yeri dizini (yoksa null)
+    pub salon: Option<usize>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +198,10 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             Some(ClientMsg::Tea { target })
         }
         "sit" => {
+            if let Some(v) = obj.get("salon").filter(|v| !v.is_null()) {
+                let salon = parse_index(v, crate::world::LOUNGE_SEAT_COUNT)?;
+                return Some(ClientMsg::SitSalon { salon });
+            }
             let masa = match obj.get("masa") {
                 None | Some(Value::Null) => 0,
                 Some(v) => parse_index(v, table_count)?,
@@ -329,5 +339,15 @@ mod tests {
             Some(ClientMsg::OkeyHazir { masa: None })
         ));
         assert!(parse_client_msg(r#"{"t":"okey_hazir","masa":5}"#, 4, 2).is_none());
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"sit","salon":3}"#, 4, 2),
+            Some(ClientMsg::SitSalon { salon: 3 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"sit","salon":99}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"sit","salon":-1}"#, 4, 2).is_none());
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"sit","salon":null,"masa":1,"seat":2}"#, 4, 2),
+            Some(ClientMsg::Sit { masa: 1, seat: 2 })
+        ));
     }
 }

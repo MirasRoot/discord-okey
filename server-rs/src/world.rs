@@ -36,6 +36,7 @@ const PUNCH_PUSH_DIST: f64 = 1.5;
 const TEA_RANGE: f64 = 3.0;
 const SIT_RANGE: f64 = 2.5;
 const TABLE_HALF_EXTENT: f64 = 1.5;
+pub const LOUNGE_SEAT_COUNT: usize = LOUNGE_SEATS.len();
 
 const PUNCH_COOLDOWN: Duration = Duration::from_millis(1000);
 const TEA_COOLDOWN: Duration = Duration::from_millis(3000);
@@ -56,6 +57,28 @@ struct SeatDef {
     stand_x: f64,
     stand_z: f64,
 }
+
+const fn lseat(x: f64, z: f64, ry: f64, stand_x: f64, stand_z: f64) -> SeatDef {
+    SeatDef {
+        x,
+        z,
+        ry,
+        stand_x,
+        stand_z,
+    }
+}
+
+// Salon oturma yerleri (okey dışı) — constants.js LOUNGE_SEATS ile eşleşir (tek kaynak dizisi).
+// 0-2: lounge divanı (doğuya bakar); 3-6: TV karşısındaki iki kanepe (TV'ye bakar).
+const LOUNGE_SEATS: [SeatDef; 7] = [
+    lseat(-16.75, 7.55, FRAC_PI_2, -15.5, 7.55),
+    lseat(-16.75, 8.65, FRAC_PI_2, -15.5, 8.65),
+    lseat(-16.75, 9.75, FRAC_PI_2, -15.5, 9.75),
+    lseat(4.583, -13.589, 2.79, 4.927, -14.528),
+    lseat(5.617, -13.211, 2.79, 5.96, -14.15),
+    lseat(7.583, -13.211, -2.79, 7.24, -14.15),
+    lseat(8.617, -13.589, -2.79, 8.273, -14.528),
+];
 
 #[derive(Clone, Copy)]
 struct TableDef {
@@ -179,6 +202,8 @@ struct Player {
     anim: &'static str,
     tea_given: u32,
     seat: Option<(usize, usize)>,
+    /// Salon oturma yeri (LOUNGE_SEATS dizini); okey koltuğundan bağımsız
+    salon: Option<usize>,
     last_move_at: Instant,
     last_punch_at: Option<Instant>,
     last_tea_at: Option<Instant>,
@@ -487,6 +512,7 @@ impl World {
             anim: "idle",
             tea_given: 0,
             seat: None,
+            salon: None,
             last_move_at: now,
             last_punch_at: None,
             last_tea_at: None,
@@ -524,7 +550,7 @@ impl World {
             return;
         };
         // Oturan oyuncu move mesajıyla yer değiştiremez
-        if player.seat.is_some() {
+        if player.seat.is_some() || player.salon.is_some() {
             return;
         }
         // Yumruk itmesi hemen ardından gelen eski paketleri kısa süre yok say
@@ -575,7 +601,7 @@ impl World {
 
         let (px, pz, pry) = {
             let player = self.players.get(player_id)?;
-            if player.seat.is_some() {
+            if player.seat.is_some() || player.salon.is_some() {
                 return None;
             }
             if let Some(last) = player.last_punch_at {
@@ -588,7 +614,8 @@ impl World {
 
         let (tx, tz) = {
             let target = self.players.get(target_id)?;
-            if target.seat.is_some() || target.disconnected_at.is_some() {
+            if target.seat.is_some() || target.salon.is_some() || target.disconnected_at.is_some()
+            {
                 return None;
             }
             (target.x, target.z)
@@ -690,7 +717,7 @@ impl World {
         };
 
         let player = self.players.get_mut(player_id)?;
-        if player.seat.is_some() {
+        if player.seat.is_some() || player.salon.is_some() {
             return None;
         }
 
@@ -711,7 +738,48 @@ impl World {
         self.build_state_broadcast()
     }
 
+    /// Salon oturma yeri: okey mantığı yok; mesafe, doluluk ve okey koltuğu çakışması denetlenir.
+    pub fn handle_sit_salon(&mut self, player_id: &str, idx: usize) -> Option<Delivery> {
+        let seat_def = *LOUNGE_SEATS.get(idx)?;
+        if self.players.values().any(|p| p.salon == Some(idx)) {
+            return None;
+        }
+        let player = self.players.get_mut(player_id)?;
+        if player.seat.is_some() || player.salon.is_some() || player.disconnected_at.is_some() {
+            return None;
+        }
+        let dist = (seat_def.x - player.x).hypot(seat_def.z - player.z);
+        if dist > SIT_RANGE {
+            return None;
+        }
+        player.salon = Some(idx);
+        player.x = seat_def.x;
+        player.z = seat_def.z;
+        player.ry = seat_def.ry;
+        player.anim = "sit";
+        self.build_state_broadcast()
+    }
+
+    /// Salon yerinden kaldırır (kalkış noktasına); salonda değilse false
+    fn release_salon(&mut self, player_id: &str, now: Instant) -> bool {
+        let Some(player) = self.players.get_mut(player_id) else {
+            return false;
+        };
+        let Some(seat_def) = player.salon.and_then(|i| LOUNGE_SEATS.get(i).copied()) else {
+            return false;
+        };
+        player.salon = None;
+        player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
+        player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+        player.anim = "idle";
+        player.last_move_at = now;
+        true
+    }
+
     pub fn handle_stand(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        if self.release_salon(player_id, now) {
+            return self.build_state_broadcast().into_iter().collect();
+        }
         let Some((masa, seat_idx, player_name, player_tx)) = self
             .players
             .get(player_id)
@@ -775,6 +843,8 @@ impl World {
             player.kick_tx = None;
             player.disconnected_at = Some(now);
         }
+        // Salon yeri kopmada hemen boşalır (okey oturumu yok, devam beklemeye gerek yok)
+        self.release_salon(player_id, now);
 
         if let Some(masa) = self.okey_table_of(player_id) {
             if let Some(session) = self.tables[masa].okey.as_mut() {
@@ -1776,6 +1846,7 @@ impl World {
                 tea_given: p.tea_given,
                 seat: p.seat.map(|(_, koltuk)| koltuk),
                 koltuk: p.seat.map(|(masa, koltuk)| SeatRef { masa, koltuk }),
+                salon: p.salon,
                 away: p.disconnected_at.is_some(),
                 avatar: p.avatar.clone(),
             });
@@ -1979,6 +2050,111 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    fn join_plain(world: &mut World, name: &str, now: Instant) -> (String, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel(32);
+        let (kick_tx, _kick_rx) = oneshot::channel();
+        let cid = world.next_conn_id();
+        let (pid, _) = world
+            .handle_join(cid, Some(name), None, None, None, tx, kick_tx, now)
+            .expect("oyuncu katılımı");
+        (pid, rx)
+    }
+
+    fn place(world: &mut World, pid: &str, x: f64, z: f64) {
+        let p = world.players.get_mut(pid).expect("oyuncu");
+        p.x = x;
+        p.z = z;
+    }
+
+    fn snapshot_salon(d: &Delivery, pid: &str) -> Value {
+        let v: Value = serde_json::from_str(&d.payload).expect("state JSON");
+        v["players"]
+            .as_array()
+            .expect("players")
+            .iter()
+            .find(|p| p["id"] == pid)
+            .expect("oyuncu snapshot")["salon"]
+            .clone()
+    }
+
+    #[test]
+    fn salon_oturma_kalkma_ve_kopmada_birakma() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (a, _rxa) = join_plain(&mut world, "A", now);
+        let s = LOUNGE_SEATS[4];
+        place(&mut world, &a, s.stand_x, s.stand_z);
+        let d = world.handle_sit_salon(&a, 4).expect("salon oturma");
+        assert_eq!(snapshot_salon(&d, &a), 4);
+        let p = &world.players[&a];
+        assert_eq!((p.x, p.z, p.anim), (s.x, s.z, "sit"));
+        // Otururken move yok sayılır
+        world.handle_move(&a, 0.0, 0.0, 0.0, "walk", now + Duration::from_secs(1));
+        assert_eq!(world.players[&a].x, s.x);
+        // İkinci kez oturma reddi
+        assert!(world.handle_sit_salon(&a, 3).is_none());
+        // Kalk: kalkış noktası, okey akışı yok
+        let dels = world.handle_stand(&a, now);
+        assert_eq!(dels.len(), 1);
+        assert_eq!(snapshot_salon(&dels[0], &a), Value::Null);
+        let p = &world.players[&a];
+        assert_eq!((p.x, p.z, p.salon, p.anim), (s.stand_x, s.stand_z, None, "idle"));
+        // Kopmada yer bırakılır
+        place(&mut world, &a, s.stand_x, s.stand_z);
+        assert!(world.handle_sit_salon(&a, 4).is_some());
+        let cid = world.players[&a].conn_id.expect("bağlantı");
+        world.mark_disconnected(&a, cid, now);
+        assert_eq!(world.players[&a].salon, None);
+        let (b, _rxb) = join_plain(&mut world, "B", now);
+        place(&mut world, &b, s.stand_x, s.stand_z);
+        assert!(world.handle_sit_salon(&b, 4).is_some());
+    }
+
+    #[test]
+    fn salon_dolu_mesafe_ve_okey_cakisma_reddi() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (a, _rxa) = join_plain(&mut world, "A", now);
+        let (b, _rxb) = join_plain(&mut world, "B", now);
+        let s = LOUNGE_SEATS[1];
+        // Mesafe reddi
+        place(&mut world, &a, 0.0, 10.0);
+        assert!(world.handle_sit_salon(&a, 1).is_none());
+        // Geçersiz dizin
+        assert!(world.handle_sit_salon(&a, LOUNGE_SEAT_COUNT).is_none());
+        // Dolu reddi
+        place(&mut world, &a, s.stand_x, s.stand_z);
+        place(&mut world, &b, s.stand_x, s.stand_z);
+        assert!(world.handle_sit_salon(&a, 1).is_some());
+        assert!(world.handle_sit_salon(&b, 1).is_none());
+        // Salondaki oyuncu okey koltuğuna oturamaz
+        let o = world.tables[0].seats[0];
+        place(&mut world, &a, o.stand_x, o.stand_z);
+        assert!(world.handle_sit(&a, 0, 0).is_none());
+        assert!(world.tables[0].occupants[0].is_none());
+        // Okey koltuğundaki oyuncu salona oturamaz; kalkınca okey kalkışı çalışır
+        place(&mut world, &b, o.stand_x, o.stand_z);
+        assert!(world.handle_sit(&b, 0, 0).is_some());
+        place(&mut world, &b, LOUNGE_SEATS[2].stand_x, LOUNGE_SEATS[2].stand_z);
+        assert!(world.handle_sit_salon(&b, 2).is_none());
+        world.handle_stand(&b, now);
+        assert!(world.tables[0].occupants[0].is_none());
+        assert_eq!(world.players[&b].salon, None);
+    }
+
+    #[test]
+    fn salon_kalkis_noktalari_engelsiz() {
+        let world = World::new();
+        for (i, s) in LOUNGE_SEATS.iter().enumerate() {
+            let (rx, rz) = resolve_boxes_and_clamp(&world.tables, s.stand_x, s.stand_z);
+            assert!(
+                (rx - s.stand_x).abs() < 1e-9 && (rz - s.stand_z).abs() < 1e-9,
+                "salon {i} kalkış noktası engelde"
+            );
+            assert!((s.x - s.stand_x).hypot(s.z - s.stand_z) <= SIT_RANGE);
+        }
+    }
 
     #[test]
     fn mekan_kalkis_ve_spawn_noktalari_engelsiz() {
