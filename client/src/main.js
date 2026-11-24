@@ -120,10 +120,12 @@ window.addEventListener('blur', () => {
 
 // --- Oyuncu Yönetimi ---
 function addPlayer(data) {
+  const isAway = Boolean(data.away);
   const avatar = createAvatar({
     name: data.name,
     color: data.color,
     teaGiven: data.teaGiven || 0,
+    away: isAway,
   });
   avatar.group.position.set(data.x, 0, data.z);
   avatar.group.rotation.y = data.ry || 0;
@@ -135,6 +137,7 @@ function addPlayer(data) {
     color: data.color,
     teaGiven: data.teaGiven || 0,
     seat: data.seat ?? null,
+    away: isAway,
     anim: data.anim || 'idle',
     x: data.x,
     z: data.z,
@@ -180,6 +183,9 @@ const net = createNetClient({
       ui.setReconnecting(true);
     }
   },
+  onReplaced() {
+    ui.setReplaced(true);
+  },
   onMessage(msg) {
     handleServerMessage(msg);
   },
@@ -213,7 +219,7 @@ function syncOkeySeats() {
   const seats = seatOccupied.map((pid) => {
     if (!pid) return null;
     const p = players.get(pid);
-    return p ? { id: p.id, name: p.name, color: p.color } : null;
+    return p ? { id: p.id, name: p.name, color: p.color, away: Boolean(p.away) } : null;
   });
   okeyUI.syncTable({
     myId,
@@ -224,6 +230,40 @@ function syncOkeySeats() {
 
 function handleServerMessage(msg) {
   if (msg.t === 'welcome') {
+    const isResume = msg.resumed === true;
+    if (isResume) {
+      // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle
+      myId = msg.id;
+      let me = players.get(myId);
+      if (!me) {
+        me = addPlayer({
+          id: msg.id,
+          name: msg.name,
+          color: msg.color,
+          x: msg.x,
+          z: msg.z,
+          ry: msg.ry || Math.PI,
+          anim: 'idle',
+          teaGiven: 0,
+          seat: null,
+          away: false,
+        });
+        camTarget.set(me.x, 1.3, me.z);
+        ui.setPlayerCount(players.size);
+        syncOkeySeats();
+      } else {
+        me.name = msg.name;
+        me.away = false;
+        if (me.seat === null) {
+          me.x = msg.x;
+          me.z = msg.z;
+          me.ry = msg.ry || Math.PI;
+        }
+        me.avatar.setLabel(me.name, me.teaGiven, false, false);
+      }
+      return;
+    }
+
     clearAllPlayers();
     okeyUI.resetOnDisconnect();
     myId = msg.id;
@@ -237,6 +277,7 @@ function handleServerMessage(msg) {
       anim: 'idle',
       teaGiven: 0,
       seat: null,
+      away: false,
     });
     camTarget.set(me.x, 1.3, me.z);
     ui.setPlayerCount(players.size);
@@ -265,6 +306,7 @@ function handleServerMessage(msg) {
         }
         me.name = sp.name;
         me.teaGiven = sp.teaGiven || 0;
+        me.away = Boolean(sp.away);
 
         // Oturma/kalkma durumu sunucudan senkronlanır
         if (sp.seat !== me.seat) {
@@ -278,7 +320,7 @@ function handleServerMessage(msg) {
             me.anim = 'idle';
           }
         }
-        me.avatar.setLabel(me.name, me.teaGiven, false);
+        me.avatar.setLabel(me.name, me.teaGiven, false, me.away);
         continue;
       }
 
@@ -289,6 +331,7 @@ function handleServerMessage(msg) {
         remote.name = sp.name;
         remote.teaGiven = sp.teaGiven || 0;
         remote.seat = sp.seat ?? null;
+        remote.away = Boolean(sp.away);
         remote.anim = sp.anim || 'idle';
 
         // Büyük sıçramalarda doğrudan konumlandır, küçük farklarda yumuşat
@@ -533,9 +576,9 @@ function updateInteractions(me) {
     return;
   }
 
-  // En yakın oyuncuyu bul (<= 3 birim)
+  // En yakın oyuncuyu bul (<= 3 birim; away oyuncular hedef alınmaz)
   for (const p of players.values()) {
-    if (p.id === myId) continue;
+    if (p.id === myId || p.away) continue;
     const d = Math.hypot(p.x - me.x, p.z - me.z);
     if (d <= INTERACT.HIGHLIGHT_RANGE && d < nearestPlayerDist) {
       nearestPlayerDist = d;
@@ -546,7 +589,12 @@ function updateInteractions(me) {
   // Vurgulama etiketlerini güncelle
   for (const p of players.values()) {
     if (p.id === myId) continue;
-    p.avatar.setLabel(p.name, p.teaGiven, nearestPlayer !== null && p.id === nearestPlayer.id);
+    p.avatar.setLabel(
+      p.name,
+      p.teaGiven,
+      nearestPlayer !== null && p.id === nearestPlayer.id,
+      p.away
+    );
   }
 
   ui.setOkeyPanel(false, seatedCount);

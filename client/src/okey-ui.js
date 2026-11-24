@@ -1010,6 +1010,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
     sendHamle({ YeniDizi: { taslar: picked } });
   }
 
+  function isSeatAway(seatIdx) {
+    return Boolean(lobbySeats[seatIdx] && lobbySeats[seatIdx].away);
+  }
+
   // --- Render: Puan Defteri ---
   function renderScorebook() {
     const visible = Boolean(defter && (mySeat !== null || isSpectatorMode()));
@@ -1022,11 +1026,13 @@ export function createOkeyUI({ send, showToast, onStand }) {
       return;
     }
 
+    const awayFlags = [0, 1, 2, 3].map((s) => isSeatAway(s));
     const sig = JSON.stringify({
       collapsed: scorebookCollapsed,
       el_sayisi: defter.el_sayisi,
       aktif_el_no: defter.aktif_el_no,
       oyuncu_adlari: defter.oyuncu_adlari,
+      away: awayFlags,
       el_gecmisi: defter.el_gecmisi,
       toplamlar: defter.toplamlar,
       aktif_cezalar: defter.aktif_cezalar,
@@ -1081,7 +1087,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     for (let s = 0; s < 4; s++) {
       const col = document.createElement('div');
       col.className = 'scorebook-cell';
-      col.textContent = defter.oyuncu_adlari[s] || `O${s + 1}`;
+      const base = defter.oyuncu_adlari[s] || `O${s + 1}`;
+      col.textContent = awayFlags[s] ? `${base} (uzakta)` : base;
       headerRow.appendChild(col);
     }
     body.appendChild(headerRow);
@@ -1209,7 +1216,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
       seatCard.className = 'okey-lobby-seat';
       if (!p) seatCard.classList.add('empty');
       if (s === mySeat) seatCard.classList.add('me');
-      seatCard.textContent = p ? `${s + 1}. ${p.name}` : `${s + 1}. Boş`;
+      if (p && p.away) seatCard.classList.add('away');
+      seatCard.textContent = p
+        ? `${s + 1}. ${p.name}${p.away ? ' (uzakta)' : ''}`
+        : `${s + 1}. Boş`;
       seatsGrid.appendChild(seatCard);
     }
     rootEl.appendChild(seatsGrid);
@@ -1245,10 +1255,14 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
   // --- Render: Oyuncu Rozeti + Açılmış Dizileri ---
   function createPlayerBadge(seatIdx, masa, names, isMine) {
+    const away = isSeatAway(seatIdx);
     const badge = document.createElement('div');
     badge.className = 'okey-player-badge';
     if (masa.durum === 'DevamEdiyor' && masa.sira === seatIdx) {
       badge.classList.add('active-turn');
+    }
+    if (away) {
+      badge.classList.add('away');
     }
 
     const nameEl = document.createElement('span');
@@ -1256,6 +1270,13 @@ export function createOkeyUI({ send, showToast, onStand }) {
     const baseName = (names && names[seatIdx]) || `Oyuncu ${seatIdx + 1}`;
     nameEl.textContent = isMine ? `${baseName} (Sen)` : baseName;
     badge.appendChild(nameEl);
+
+    if (away) {
+      const awayTag = document.createElement('span');
+      awayTag.className = 'okey-badge-tag away-tag';
+      awayTag.textContent = '(uzakta)';
+      badge.appendChild(awayTag);
+    }
 
     const countEl = document.createElement('span');
     countEl.className = 'okey-player-count';
@@ -1362,14 +1383,21 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
     const statusPill = document.createElement('div');
     statusPill.className = 'okey-status-pill';
+    const turnAway = masa.durum === 'DevamEdiyor' && isSeatAway(masa.sira);
+    const turnName = names[masa.sira] || `Oyuncu ${masa.sira + 1}`;
+
     if (defter.oyun_bitti && gameOverInfo) {
       statusPill.textContent = `Oyun Bitti · Kazanan: ${gameOverInfo.kazanan_adi}`;
       statusPill.classList.add('my-turn');
     } else if (masa.durum !== 'DevamEdiyor') {
       const bitis = masa.durum && masa.durum.Bitti;
       statusPill.textContent = `${bitisSummaryText(bitis, names)} · Yeni el 3 sn içinde…`;
+    } else if (turnAway) {
+      statusPill.classList.add('away-wait');
+      statusPill.textContent = spectator
+        ? `İzleyici Modu · ${turnName}'in bağlantısı koptu, bekleniyor…`
+        : `${turnName}'in bağlantısı koptu, bekleniyor…`;
     } else if (spectator) {
-      const turnName = names[masa.sira] || `Oyuncu ${masa.sira + 1}`;
       statusPill.textContent = `İzleyici Modu · Sıra: ${turnName}`;
     } else if (myTurn) {
       statusPill.classList.add('my-turn');
@@ -1383,7 +1411,6 @@ export function createOkeyUI({ send, showToast, onStand }) {
         statusPill.textContent = 'Sıra SENDE — Aç / İşle ve 1 taş at';
       }
     } else {
-      const turnName = names[masa.sira] || `Oyuncu ${masa.sira + 1}`;
       statusPill.textContent = `Sıra: ${turnName} (${masa.tur_asamasi === 'Cekme' ? 'çekiyor' : 'oynuyor'})`;
     }
     topbar.appendChild(statusPill);
@@ -1911,7 +1938,9 @@ export function createOkeyUI({ send, showToast, onStand }) {
   // --- Dış API ---
   function syncTable({ myId: nextId, mySeat: nextSeat, seats }) {
     const normalizedSeat = Number.isInteger(nextSeat) ? nextSeat : null;
-    const seatSig = seats.map((s) => (s ? `${s.id}:${s.name}` : '-')).join('|');
+    const seatSig = seats
+      .map((s) => (s ? `${s.id}:${s.name}:${s.away ? 1 : 0}` : '-'))
+      .join('|');
     const sig = `${nextId ?? ''}|${normalizedSeat ?? 'none'}|${seatSig}`;
     if (sig === lastTableSyncSig) return;
     lastTableSyncSig = sig;
@@ -1980,9 +2009,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
   function handleOkeyIptal(msg) {
     const reason = (msg && msg.neden) || 'Bir oyuncu masadan ayrıldığı için oyun iptal edildi.';
+    const hadGame = hasActiveGame();
     const wasWatchingOrSeated = mySeat !== null || spectating;
     clearGameState();
-    if (wasWatchingOrSeated) {
+    if (hadGame && wasWatchingOrSeated) {
       showToast(reason, 'error');
     }
     render();

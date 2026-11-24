@@ -10,20 +10,20 @@ const results = [];
 const ok = (name, cond, extra = '') => results.push(`${cond ? 'GEÇTİ' : 'KALDI'}  ${name} ${extra}`);
 process.on('uncaughtException', (e) => { console.log(results.join('\n')); console.log('\nÇÖKTÜ:', e.message); process.exit(1); });
 
-function client(name) {
+function client(name, resume) {
   const ws = new WebSocket(URL);
   const c = { ws, id: null, events: [], last: null, okey: null, raw: [] };
   ws.on('message', (d) => {
     const s = d.toString();
     const m = JSON.parse(s);
-    if (m.t === 'welcome') c.id = m.id;
+    if (m.t === 'welcome') { c.id = m.id; c.resume = m.resume; c.resumed = m.resumed; }
     if (m.t === 'state') { c.last = m; return; }
     if (m.t === 'okey_durum') { c.okey = m; c.raw.push(s); }
     c.events.push(m);
   });
   c.closed = false;
   ws.on('close', () => { c.closed = true; });
-  c.ready = new Promise((r) => ws.on('open', () => { ws.send(JSON.stringify({ t: 'join', name })); r(); }));
+  c.ready = new Promise((r) => ws.on('open', () => { ws.send(JSON.stringify(resume ? { t: 'join', name, resume } : { t: 'join', name })); r(); }));
   c.send = (o) => ws.send(JSON.stringify(o));
   c.me = () => c.last?.players.find((p) => p.id === c.id);
   c.walk = async (x, z) => { for (let i = 0; i < 200; i++) { const m = c.me(); if (!m) { await sleep(70); continue; } const dx = x - m.x, dz = z - m.z, d = Math.hypot(dx, dz); if (d < 0.05) return; const s = Math.min(0.35, d); c.send({ t: 'move', x: m.x + dx / d * s, z: m.z + dz / d * s, ry: 0, anim: 'walk' }); await sleep(80); } };
@@ -141,6 +141,26 @@ P[1].send({ t: 'okey_sync' }); geç.send({ t: 'okey_sync' }); await sleep(300);
 ok('okey_sync oyuncuya kendi görünümü', P[1].raw.length === n1 + 1 && P[1].okey.rol === 'oyuncu' && P[1].okey.gorunum.oyuncu === 1);
 ok('okey_sync yalnız isteyene', P[0].raw.length === n0);
 ok('okey_sync izleyiciye izleyici görünümü', geç.raw.length === nG + 1 && geç.okey.rol === 'izleyici');
+
+// Oturum sürdürme: kopan oyuncu 120 sn içinde aynı jetonla dönerse oyun sürer
+ok('welcome devam jetonu', typeof P[2].resume === 'string' && /^[0-9a-f]{32}$/.test(P[2].resume), String(P[2].resume));
+const eskiId = P[2].id, jeton = P[2].resume;
+P[2].ws.terminate(); await sleep(1200);
+const awayP = P[0].last.players.find((p) => p.id === eskiId);
+ok('kopan oyuncu dünyada away', awayP?.away === true && awayP?.seat === 2, JSON.stringify(awayP));
+ok('kopmada okey iptal edilmedi', ![P[0], P[1], P[3], izci].some((c) => c.events.some((e) => e.t === 'okey_iptal')));
+const kotu = client('Sahte', 'f'.repeat(32)); await kotu.ready; await sleep(400);
+ok('yanlış jetonla devralınamaz', kotu.id !== eskiId && kotu.okey?.rol !== 'oyuncu' && kotu.resumed === false);
+kotu.ws.close();
+const donen = client('Ayse', jeton); await donen.ready; await sleep(500);
+ok('aynı jetonla aynı kimlik', donen.id === eskiId && donen.resumed === true, `${eskiId} -> ${donen.id} resumed=${donen.resumed}`);
+ok('dönünce aynı koltuk ve el', donen.okey?.rol === 'oyuncu' && donen.okey.gorunum.oyuncu === 2 && donen.me()?.seat === 2);
+ok('dönünce away kalktı', P[0].last.players.find((p) => p.id === eskiId)?.away !== true);
+P[2] = donen;
+// Aynı jetonla ikinci sekme: eskisine 'replaced' gider, yenisi devralır
+const ikinci = client('Ayse', jeton); await ikinci.ready; await sleep(500);
+ok('ikinci sekme devralır, eskisine replaced', ikinci.id === eskiId && donen.events.some((e) => e.t === 'replaced'));
+P[2] = ikinci;
 
 // Oyun sürerken kalkma → iptal
 P[3].send({ t: 'stand' }); await sleep(300);

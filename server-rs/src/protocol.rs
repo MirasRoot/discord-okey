@@ -6,6 +6,7 @@ use serde_json::Value;
 pub enum ClientMsg {
     Join {
         name: Option<String>,
+        resume: Option<String>,
     },
     Move {
         x: f64,
@@ -40,6 +41,17 @@ pub struct WelcomeMsg<'a> {
     pub x: f64,
     pub z: f64,
     pub ry: f64,
+    pub resume: &'a str,
+    pub resumed: bool,
+}
+
+#[derive(Serialize)]
+pub struct ReplacedMsg {
+    pub t: &'static str,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize)]
@@ -54,6 +66,8 @@ pub struct PlayerSnapshot {
     #[serde(rename = "teaGiven")]
     pub tea_given: u32,
     pub seat: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub away: bool,
 }
 
 #[derive(Serialize)]
@@ -93,7 +107,14 @@ pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
     match msg_type {
         "join" => {
             let name = obj.get("name").and_then(Value::as_str).map(str::to_owned);
-            Some(ClientMsg::Join { name })
+            let resume = obj
+                .get("resume")
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .map(str::to_ascii_lowercase);
+            Some(ClientMsg::Join { name, resume })
         }
         "move" => {
             let x = obj.get("x").and_then(Value::as_f64)?;

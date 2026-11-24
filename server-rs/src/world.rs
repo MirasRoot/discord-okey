@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
+use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use okey_kural::{
@@ -7,19 +8,22 @@ use okey_kural::{
 };
 use rand::Rng;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::okey::{
     DefterSnapshot, OkeyBittiMsg, OkeyDurumIzleyiciMsg, OkeyDurumOyuncuMsg, OkeyHataMsg,
     OkeyIptalMsg, OkeySession,
 };
-use crate::protocol::{LeftMsg, PlayerSnapshot, PunchedMsg, StateMsg, TeaMsg, WelcomeMsg};
+use crate::protocol::{
+    LeftMsg, PlayerSnapshot, PunchedMsg, ReplacedMsg, StateMsg, TeaMsg, WelcomeMsg,
+};
 
 pub const MAP_LIMIT: f64 = 14.0;
 pub const TICK_MS: u64 = 67; // Math.round(1000 / 15) ≈ 15 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
 pub const MAX_PLAYERS: usize = 64;
+pub const MAX_AWAY: usize = 16;
 pub const SEAT_COUNT: usize = SEATS.len();
 
 const MAX_SPEED: f64 = 6.8; // İstemcideki koşu hızı (client/src/main.js)
@@ -32,6 +36,7 @@ const SIT_RANGE: f64 = 2.5;
 const PUNCH_COOLDOWN: Duration = Duration::from_millis(1000);
 const TEA_COOLDOWN: Duration = Duration::from_millis(3000);
 const KNOCKBACK_LOCK: Duration = Duration::from_millis(220);
+pub const RESUME_GRACE: Duration = Duration::from_secs(120);
 
 // Oyunculara sırayla atanan sabit renk paleti
 const COLOR_PALETTE: [&str; 10] = [
@@ -112,7 +117,11 @@ pub struct Delivery {
 
 struct Player {
     id: String,
-    tx: mpsc::Sender<String>,
+    tx: Option<mpsc::Sender<String>>,
+    conn_id: Option<u64>,
+    kick_tx: Option<oneshot::Sender<()>>,
+    resume_token: String,
+    disconnected_at: Option<Instant>,
     name: String,
     color: &'static str,
     x: f64,
@@ -132,6 +141,7 @@ pub struct World {
     players: HashMap<String, Player>,
     seats: [Option<String>; SEAT_COUNT],
     next_player_num: u64,
+    next_conn_id: u64,
     next_color_idx: usize,
     okey: Option<OkeySession>,
     next_okey_session_id: u64,
@@ -143,29 +153,149 @@ impl World {
             players: HashMap::new(),
             seats: [None, None, None, None],
             next_player_num: 1,
+            next_conn_id: 1,
             next_color_idx: 0,
             okey: None,
             next_okey_session_id: 1,
         }
     }
 
-    /// Yeni bağlantı için sıralı oyuncu numarası ve kimliği üretir
-    pub fn next_client_id(&mut self) -> (u64, String) {
+    /// Her WebSocket bağlantısı için benzersiz bağlantı kimliği üretir
+    pub fn next_conn_id(&mut self) -> u64 {
+        let id = self.next_conn_id;
+        self.next_conn_id = self.next_conn_id.wrapping_add(1);
+        id
+    }
+
+    pub fn is_current_conn(&self, player_id: &str, conn_id: u64) -> bool {
+        matches!(
+            self.players.get(player_id).and_then(|p| p.conn_id),
+            Some(active_id) if active_id == conn_id
+        )
+    }
+
+    /// Yeni oyuncu için sıralı oyuncu numarası ve kimliği üretir
+    fn next_client_id(&mut self) -> (u64, String) {
         let num = self.next_player_num;
         self.next_player_num = self.next_player_num.wrapping_add(1);
         (num, format!("p{num}"))
     }
 
+    fn generate_unique_resume_token(&self) -> String {
+        loop {
+            let bytes: [u8; 16] = rand::thread_rng().gen();
+            let mut token = String::with_capacity(32);
+            for b in bytes {
+                let _ = write!(&mut token, "{b:02x}");
+            }
+            if !self.players.values().any(|p| p.resume_token == token) {
+                return token;
+            }
+        }
+    }
+
+    fn oldest_away_id(&self) -> Option<String> {
+        self.players
+            .values()
+            .filter_map(|p| p.disconnected_at.map(|ts| (ts, &p.id)))
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
+            .map(|(_, id)| id.clone())
+    }
+
     pub fn handle_join(
         &mut self,
-        client_id: String,
-        client_num: u64,
+        conn_id: u64,
         raw_name: Option<&str>,
+        resume_token: Option<&str>,
         tx: mpsc::Sender<String>,
+        kick_tx: oneshot::Sender<()>,
         now: Instant,
-    ) -> Option<Vec<Delivery>> {
-        // Oyuncu sınırı (64) doluysa veya kimlik zaten varsa join reddedilir
-        if self.players.contains_key(&client_id) || self.players.len() >= MAX_PLAYERS {
+    ) -> Option<(String, Vec<Delivery>)> {
+        // Geçerli devam jetonu mevcut bir oyuncuyla eşleşiyorsa oturumu devral
+        if let Some(tok) = resume_token {
+            let matched_id = self
+                .players
+                .values()
+                .find(|p| p.resume_token == tok)
+                .map(|p| p.id.clone());
+
+            if let Some(existing_id) = matched_id {
+                let (welcome_raw, old_tx, old_kick) = {
+                    let player = self.players.get_mut(&existing_id)?;
+                    let old_tx = player.tx.replace(tx.clone());
+                    let old_kick = player.kick_tx.replace(kick_tx);
+                    player.conn_id = Some(conn_id);
+                    player.disconnected_at = None;
+                    player.last_move_at = now;
+
+                    let raw = serde_json::to_string(&WelcomeMsg {
+                        t: "welcome",
+                        id: &player.id,
+                        name: &player.name,
+                        color: player.color,
+                        x: round3(player.x),
+                        z: round3(player.z),
+                        ry: round3(player.ry),
+                        resume: &player.resume_token,
+                        resumed: true,
+                    })
+                    .ok();
+                    (raw, old_tx, old_kick)
+                };
+
+                // Aynı jetonla önceki aktif bağlantı varsa önce replaced bildir, sonra kapat
+                if let Some(prev_tx) = old_tx {
+                    if let Ok(replaced_raw) = serde_json::to_string(&ReplacedMsg { t: "replaced" })
+                    {
+                        let _ = prev_tx.try_send(replaced_raw);
+                    }
+                }
+                if let Some(prev_kick) = old_kick {
+                    let _ = prev_kick.send(());
+                }
+
+                let mut deliveries = Vec::with_capacity(3);
+                if let Some(raw) = welcome_raw {
+                    deliveries.push(Delivery {
+                        recipients: vec![tx.clone()],
+                        payload: raw,
+                    });
+                }
+                if let Some(state_delivery) = self.build_state_broadcast() {
+                    deliveries.push(state_delivery);
+                }
+                let in_okey_session = self
+                    .okey
+                    .as_ref()
+                    .map_or(false, |session| session.seat_of(&existing_id).is_some());
+                if in_okey_session {
+                    if let Some(okey_delivery) = self.handle_okey_sync(&existing_id) {
+                        deliveries.push(okey_delivery);
+                    }
+                } else if let Ok(raw) = serde_json::to_string(&OkeyIptalMsg {
+                    t: "okey_iptal",
+                    neden: "Sen yokken oyun sona erdi.",
+                }) {
+                    deliveries.push(Delivery {
+                        recipients: vec![tx],
+                        payload: raw,
+                    });
+                }
+                return Some((existing_id, deliveries));
+            }
+        }
+
+        // Oyuncu sınırı (64) doluysa en eski away oyuncuyu normal silme akışıyla çıkar; yoksa reddet
+        let mut deliveries = Vec::with_capacity(3);
+        while self.players.len() >= MAX_PLAYERS {
+            let Some(oldest_id) = self.oldest_away_id() else {
+                return None;
+            };
+            deliveries.extend(self.remove_player(&oldest_id));
+        }
+
+        let (client_num, client_id) = self.next_client_id();
+        if self.players.contains_key(&client_id) {
             return None;
         }
 
@@ -173,6 +303,7 @@ impl World {
         let color = COLOR_PALETTE[self.next_color_idx % COLOR_PALETTE.len()];
         self.next_color_idx = self.next_color_idx.wrapping_add(1);
         let (x, z, ry) = pick_spawn_position();
+        let resume = self.generate_unique_resume_token();
 
         let welcome_raw = serde_json::to_string(&WelcomeMsg {
             t: "welcome",
@@ -182,12 +313,18 @@ impl World {
             x,
             z,
             ry,
+            resume: &resume,
+            resumed: false,
         })
         .ok();
 
         let player = Player {
             id: client_id.clone(),
-            tx: tx.clone(),
+            tx: Some(tx.clone()),
+            conn_id: Some(conn_id),
+            kick_tx: Some(kick_tx),
+            resume_token: resume,
+            disconnected_at: None,
             name,
             color,
             x,
@@ -201,9 +338,8 @@ impl World {
             last_tea_at: None,
             knockback_lock_until: None,
         };
-        self.players.insert(client_id, player);
+        self.players.insert(client_id.clone(), player);
 
-        let mut deliveries = Vec::with_capacity(3);
         if let Some(raw) = welcome_raw {
             deliveries.push(Delivery {
                 recipients: vec![tx.clone()],
@@ -216,7 +352,7 @@ impl World {
         if let Some(okey_delivery) = self.build_spectator_okey_delivery(tx) {
             deliveries.push(okey_delivery);
         }
-        Some(deliveries)
+        Some((client_id, deliveries))
     }
 
     pub fn handle_move(
@@ -296,7 +432,7 @@ impl World {
 
         let (tx, tz) = {
             let target = self.players.get(target_id)?;
-            if target.seat.is_some() {
+            if target.seat.is_some() || target.disconnected_at.is_some() {
                 return None;
             }
             (target.x, target.z)
@@ -361,6 +497,9 @@ impl World {
 
         let (tx, tz) = {
             let target = self.players.get(target_id)?;
+            if target.disconnected_at.is_some() {
+                return None;
+            }
             (target.x, target.z)
         };
 
@@ -437,6 +576,65 @@ impl World {
         }
         if let Some(d) = self.cancel_okey_if_participant(player_id, &player_name) {
             deliveries.push(d);
+        }
+        deliveries
+    }
+
+    pub fn mark_disconnected(
+        &mut self,
+        player_id: &str,
+        conn_id: u64,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        {
+            let Some(player) = self.players.get_mut(player_id) else {
+                return Vec::new();
+            };
+            if player.conn_id != Some(conn_id) {
+                return Vec::new();
+            }
+            player.conn_id = None;
+            player.tx = None;
+            player.kick_tx = None;
+            player.disconnected_at = Some(now);
+        }
+
+        let mut deliveries = Vec::new();
+        while self
+            .players
+            .values()
+            .filter(|p| p.disconnected_at.is_some())
+            .count()
+            > MAX_AWAY
+        {
+            let Some(oldest_id) = self.oldest_away_id() else {
+                break;
+            };
+            deliveries.extend(self.remove_player(&oldest_id));
+        }
+
+        if let Some(d) = self.build_state_broadcast() {
+            deliveries.push(d);
+        }
+        deliveries
+    }
+
+    pub fn expire_disconnected(&mut self, now: Instant) -> Vec<Delivery> {
+        let expired_ids: Vec<String> = self
+            .players
+            .values()
+            .filter_map(|p| {
+                let disc_at = p.disconnected_at?;
+                (now.saturating_duration_since(disc_at) >= RESUME_GRACE).then(|| p.id.clone())
+            })
+            .collect();
+        if expired_ids.is_empty() {
+            return Vec::new();
+        }
+
+        let mut deliveries = Vec::new();
+        for id in expired_ids {
+            deliveries.extend(self.remove_player(&id));
         }
         deliveries
     }
@@ -660,23 +858,25 @@ impl World {
     pub fn handle_okey_sync(&self, player_id: &str) -> Option<Delivery> {
         let session = self.okey.as_ref()?;
         let player = self.players.get(player_id)?;
+        let tx = player.tx.as_ref()?.clone();
         if let Some(seat) = session.seat_of(player_id) {
             let defter = session.build_defter();
-            Self::build_player_okey_delivery(session, seat, &defter, player.tx.clone())
+            Self::build_player_okey_delivery(session, seat, &defter, tx)
         } else {
-            self.build_spectator_okey_delivery(player.tx.clone())
+            self.build_spectator_okey_delivery(tx)
         }
     }
 
     pub fn make_okey_error(&self, player_id: &str, mesaj: &str) -> Option<Delivery> {
         let player = self.players.get(player_id)?;
+        let tx = player.tx.as_ref()?.clone();
         let raw = serde_json::to_string(&OkeyHataMsg {
             t: "okey_hata",
             mesaj,
         })
         .ok()?;
         Some(Delivery {
-            recipients: vec![player.tx.clone()],
+            recipients: vec![tx],
             payload: raw,
         })
     }
@@ -754,14 +954,17 @@ impl World {
         let mut spectator_txs = Vec::new();
 
         for player in self.players.values() {
+            let Some(tx) = player.tx.as_ref() else {
+                continue;
+            };
             if let Some(seat) = session.seat_of(&player.id) {
                 if let Some(delivery) =
-                    Self::build_player_okey_delivery(session, seat, &defter, player.tx.clone())
+                    Self::build_player_okey_delivery(session, seat, &defter, tx.clone())
                 {
                     deliveries.push(delivery);
                 }
             } else {
-                spectator_txs.push(player.tx.clone());
+                spectator_txs.push(tx.clone());
             }
         }
 
@@ -784,7 +987,7 @@ impl World {
     }
 
     pub fn build_state_broadcast(&self) -> Option<Delivery> {
-        if self.players.is_empty() {
+        if self.players.is_empty() || !self.players.values().any(|p| p.tx.is_some()) {
             return None;
         }
 
@@ -800,6 +1003,7 @@ impl World {
                 anim: p.anim,
                 tea_given: p.tea_given,
                 seat: p.seat,
+                away: p.disconnected_at.is_some(),
             });
         }
 
@@ -819,11 +1023,15 @@ impl World {
     }
 
     fn make_broadcast<T: Serialize>(&self, payload: &T) -> Option<Delivery> {
-        if self.players.is_empty() {
+        let recipients: Vec<mpsc::Sender<String>> = self
+            .players
+            .values()
+            .filter_map(|p| p.tx.as_ref().cloned())
+            .collect();
+        if recipients.is_empty() {
             return None;
         }
         let raw = serde_json::to_string(payload).ok()?;
-        let recipients = self.players.values().map(|p| p.tx.clone()).collect();
         Some(Delivery {
             recipients,
             payload: raw,

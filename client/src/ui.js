@@ -1,6 +1,8 @@
 // Güvenli DOM yönetimi (kullanıcı verisi asla innerHTML ile yazılmaz)
 
 const NAME_STORAGE_KEY = 'kahvehane_player_name';
+const RECONNECT_BANNER_TEXT = 'Bağlantı koptu, yeniden bağlanılıyor…';
+const REPLACED_BANNER_TEXT = 'Bu oturum başka bir sekmede açıldı.';
 
 export function createUI({ onJoin }) {
   const loginOverlay = document.getElementById('login-overlay');
@@ -11,6 +13,7 @@ export function createUI({ onJoin }) {
   const okeyPanel = document.getElementById('okey-panel');
   const hintBar = document.getElementById('hint-bar');
   const playerCountEl = document.getElementById('player-count');
+  let isReplaced = false;
 
   // Kayıtlı ismi localStorage'dan oku (try/catch ile güvenli)
   try {
@@ -36,7 +39,20 @@ export function createUI({ onJoin }) {
   });
 
   function setReconnecting(visible) {
+    if (isReplaced) return;
+    reconnectBanner.textContent = RECONNECT_BANNER_TEXT;
     reconnectBanner.classList.toggle('hidden', !visible);
+  }
+
+  function setReplaced(visible) {
+    isReplaced = Boolean(visible);
+    if (isReplaced) {
+      reconnectBanner.textContent = REPLACED_BANNER_TEXT;
+      reconnectBanner.classList.remove('hidden');
+    } else {
+      reconnectBanner.textContent = RECONNECT_BANNER_TEXT;
+      reconnectBanner.classList.add('hidden');
+    }
   }
 
   function setPlayerCount(count) {
@@ -94,6 +110,7 @@ export function createUI({ onJoin }) {
 
   return {
     setReconnecting,
+    setReplaced,
     setPlayerCount,
     setHint,
     setOkeyPanel,

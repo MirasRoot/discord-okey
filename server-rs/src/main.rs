@@ -13,7 +13,7 @@ use axum::routing::get;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::MissedTickBehavior;
 
 use crate::protocol::{parse_client_msg, ClientMsg};
@@ -30,18 +30,22 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
 async fn main() {
     let state = Arc::new(Mutex::new(World::new()));
 
-    // 15 Hz durum yayını görevi
+    // 15 Hz durum yayını ve süre dolan bekleyen oyuncuları temizleme görevi
     let tick_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let delivery = {
-                let world = tick_state.lock().await;
-                world.build_state_broadcast()
+            let deliveries = {
+                let mut world = tick_state.lock().await;
+                let mut out = world.expire_disconnected(Instant::now());
+                if let Some(d) = world.build_state_broadcast() {
+                    out.push(d);
+                }
+                out
             };
-            if let Some(d) = delivery {
+            for d in deliveries {
                 deliver(d);
             }
         }
@@ -85,14 +89,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
     let (tx, mut rx) = mpsc::channel::<String>(CLIENT_CHANNEL_CAP);
 
     // İstemciye giden mesajları sırayla yaz ve 15 sn'de bir WebSocket Ping gönder
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ping_interval.tick().await;
         loop {
             tokio::select! {
+                biased;
                 maybe_text = rx.recv() => {
                     let Some(text) = maybe_text else {
+                        let _ = ws_sender.send(Message::Close(None)).await;
                         break;
                     };
                     if ws_sender.send(Message::Text(text.into())).await.is_err() {
@@ -108,12 +114,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
         }
     });
 
-    let (client_num, client_id) = {
+    let (kick_tx, mut kick_rx) = oneshot::channel::<()>();
+    let mut pending_kick_tx = Some(kick_tx);
+
+    let conn_id = {
         let mut world = state.lock().await;
-        world.next_client_id()
+        world.next_conn_id()
     };
 
-    let mut joined = false;
+    let mut player_id: Option<String> = None;
+    let mut kicked = false;
     let mut msg_times: VecDeque<Instant> = VecDeque::with_capacity(MAX_MSG_PER_SEC);
     // Bağlantıdan sonra 10 sn içinde join gelmezse soket kapatılır
     let join_deadline = tokio::time::Instant::now() + JOIN_TIMEOUT;
@@ -122,16 +132,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
 
     loop {
         let read_deadline = last_activity + READ_TIMEOUT;
-        let deadline = if !joined && join_deadline < read_deadline {
+        let deadline = if player_id.is_none() && join_deadline < read_deadline {
             join_deadline
         } else {
             read_deadline
         };
 
         let next_msg = tokio::select! {
-            msg = ws_receiver.next() => msg,
-            _ = tokio::time::sleep_until(deadline) => break,
+            biased;
+            res = &mut kick_rx => {
+                kicked = res.is_ok();
+                break;
+            }
             _ = tx.closed() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            msg = ws_receiver.next() => msg,
         };
 
         let Some(Ok(msg)) = next_msg else {
@@ -172,116 +187,91 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                 };
 
                 match parsed {
-                    ClientMsg::Join { name } => {
-                        if joined {
+                    ClientMsg::Join { name, resume } => {
+                        if player_id.is_some() {
                             continue;
                         }
-                        let deliveries = {
+                        let Some(kick_tx) = pending_kick_tx.take() else {
+                            break;
+                        };
+                        let join_res = {
                             let mut world = state.lock().await;
                             world.handle_join(
-                                client_id.clone(),
-                                client_num,
+                                conn_id,
                                 name.as_deref(),
+                                resume.as_deref(),
                                 tx.clone(),
+                                kick_tx,
                                 now,
                             )
                         };
-                        let Some(deliveries) = deliveries else {
+                        let Some((assigned_id, deliveries)) = join_res else {
                             // Sunucu dolu (en fazla 64 oyuncu); join reddedilip soket kapatılır
                             break;
                         };
-                        joined = true;
+                        player_id = Some(assigned_id);
                         for d in deliveries {
                             deliver(d);
                         }
                     }
-                    ClientMsg::Move { x, z, ry, anim } => {
-                        if !joined {
+                    other => {
+                        let Some(pid) = player_id.as_deref() else {
                             continue;
-                        }
-                        let mut world = state.lock().await;
-                        world.handle_move(&client_id, x, z, ry, anim, now);
-                    }
-                    ClientMsg::Punch { target } => {
-                        if !joined {
-                            continue;
-                        }
-                        let delivery = {
+                        };
+                        let (still_active, deliveries, next_hand_timer) = {
                             let mut world = state.lock().await;
-                            world.handle_punch(&client_id, &target, now)
+                            if !world.is_current_conn(pid, conn_id) {
+                                (false, Vec::new(), None)
+                            } else {
+                                match other {
+                                    ClientMsg::Join { .. } => unreachable!(),
+                                    ClientMsg::Move { x, z, ry, anim } => {
+                                        world.handle_move(pid, x, z, ry, anim, now);
+                                        (true, Vec::new(), None)
+                                    }
+                                    ClientMsg::Punch { target } => (
+                                        true,
+                                        world.handle_punch(pid, &target, now).into_iter().collect(),
+                                        None,
+                                    ),
+                                    ClientMsg::Tea { target } => (
+                                        true,
+                                        world.handle_tea(pid, &target, now).into_iter().collect(),
+                                        None,
+                                    ),
+                                    ClientMsg::Sit { seat } => (
+                                        true,
+                                        world.handle_sit(pid, seat).into_iter().collect(),
+                                        None,
+                                    ),
+                                    ClientMsg::Stand => (true, world.handle_stand(pid, now), None),
+                                    ClientMsg::OkeyStart => {
+                                        (true, world.handle_okey_start(pid), None)
+                                    }
+                                    ClientMsg::OkeySync => (
+                                        true,
+                                        world.handle_okey_sync(pid).into_iter().collect(),
+                                        None,
+                                    ),
+                                    ClientMsg::Okey { hamle } => {
+                                        let (d, timer) = world.handle_okey_hamle(pid, hamle);
+                                        (true, d, timer)
+                                    }
+                                    ClientMsg::OkeyInvalid => (
+                                        true,
+                                        world
+                                            .make_okey_error(pid, "Geçersiz hamle biçimi.")
+                                            .into_iter()
+                                            .collect(),
+                                        None,
+                                    ),
+                                }
+                            }
                         };
-                        if let Some(d) = delivery {
-                            deliver(d);
+                        if !still_active {
+                            kicked = true;
+                            break;
                         }
-                    }
-                    ClientMsg::Tea { target } => {
-                        if !joined {
-                            continue;
-                        }
-                        let delivery = {
-                            let mut world = state.lock().await;
-                            world.handle_tea(&client_id, &target, now)
-                        };
-                        if let Some(d) = delivery {
-                            deliver(d);
-                        }
-                    }
-                    ClientMsg::Sit { seat } => {
-                        if !joined {
-                            continue;
-                        }
-                        let delivery = {
-                            let mut world = state.lock().await;
-                            world.handle_sit(&client_id, seat)
-                        };
-                        if let Some(d) = delivery {
-                            deliver(d);
-                        }
-                    }
-                    ClientMsg::Stand => {
-                        if !joined {
-                            continue;
-                        }
-                        let deliveries = {
-                            let mut world = state.lock().await;
-                            world.handle_stand(&client_id, now)
-                        };
-                        for d in deliveries {
-                            deliver(d);
-                        }
-                    }
-                    ClientMsg::OkeyStart => {
-                        if !joined {
-                            continue;
-                        }
-                        let deliveries = {
-                            let mut world = state.lock().await;
-                            world.handle_okey_start(&client_id)
-                        };
-                        for d in deliveries {
-                            deliver(d);
-                        }
-                    }
-                    ClientMsg::OkeySync => {
-                        if !joined {
-                            continue;
-                        }
-                        let delivery = {
-                            let world = state.lock().await;
-                            world.handle_okey_sync(&client_id)
-                        };
-                        if let Some(d) = delivery {
-                            deliver(d);
-                        }
-                    }
-                    ClientMsg::Okey { hamle } => {
-                        if !joined {
-                            continue;
-                        }
-                        let (deliveries, next_hand_timer) = {
-                            let mut world = state.lock().await;
-                            world.handle_okey_hamle(&client_id, hamle)
-                        };
                         for d in deliveries {
                             deliver(d);
                         }
@@ -299,30 +289,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                             });
                         }
                     }
-                    ClientMsg::OkeyInvalid => {
-                        if !joined {
-                            continue;
-                        }
-                        let delivery = {
-                            let world = state.lock().await;
-                            world.make_okey_error(&client_id, "Geçersiz hamle biçimi.")
-                        };
-                        if let Some(d) = delivery {
-                            deliver(d);
-                        }
-                    }
                 }
             }
-            Message::Ping(_) | Message::Pong(_) => {}
+            Message::Ping(_) | Message::Pong(_) => {
+                if !rate_limited {
+                    last_activity = tokio::time::Instant::now();
+                }
+            }
             Message::Close(_) => break,
         }
     }
 
-    // Bağlantı kapandığında sandalyeyi boşalt ve ayrılış bildirimi gönder
-    if joined {
+    // Bağlantı kapandığında/zaman aşımında oyuncuyu hemen silme; bekleme süresine al
+    if let Some(pid) = player_id.as_deref() {
         let deliveries = {
             let mut world = state.lock().await;
-            world.remove_player(&client_id)
+            world.mark_disconnected(pid, conn_id, Instant::now())
         };
         for d in deliveries {
             deliver(d);
@@ -330,7 +312,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
     }
 
     drop(tx);
-    writer_task.abort();
+    if kicked {
+        // Eski bağlantıya kuyruklanan `replaced` mesajının ve Close çerçevesinin gönderilmesini bekle
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
+    } else {
+        writer_task.abort();
+    }
 }
 
 /// Mesajları kilit dışında, engellemeden tüm alıcı kanallarına iletir

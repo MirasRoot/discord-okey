@@ -69,7 +69,8 @@ b.send({ t: 'move', x: 99, z: 0, ry: 0, anim: 'walk' }); await sleep(300);
 ok('sınır clamp', (b.me()?.x ?? 0) <= 14, `bx=${b.me()?.x}`);
 
 b.ws.close(); await sleep(400);
-ok('ayrılma olayı', a.events.some((e) => e.t === 'left' && e.id === b.id));
+// fix2: kapanan bağlantı 120 sn 'away' bekler, 'left' süre dolunca gelir
+ok('ayrılınca away', a.last?.players.find((p) => p.id === b.id)?.away === true);
 console.log(results.join('\n'));
 a.ws.close();
 process.exit(0);

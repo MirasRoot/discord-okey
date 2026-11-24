@@ -75,13 +75,14 @@ function createPofTexture() {
 
 const sharedPofTexture = createPofTexture();
 
-// İsim + çay sayacı etiketini yalnızca veri değiştiğinde canvas'a çizer
-function drawNameplate(canvas, ctx, name, teaGiven, highlighted) {
+// İsim + çay sayacı + uzakta etiketini yalnızca veri değiştiğinde canvas'a çizer
+function drawNameplate(canvas, ctx, name, teaGiven, highlighted, away) {
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
-  const label = teaGiven > 0 ? `${name}  🍵×${teaGiven}` : name;
+  const displayName = away ? `${name} (uzakta)` : name;
+  const label = teaGiven > 0 ? `${displayName}  🍵×${teaGiven}` : displayName;
 
   ctx.font = '700 30px "Segoe UI", system-ui, sans-serif';
   const metrics = ctx.measureText(label);
@@ -105,20 +106,28 @@ function drawNameplate(canvas, ctx, name, teaGiven, highlighted) {
   ctx.quadraticCurveTo(pillX, pillY, pillX + radius, pillY);
   ctx.closePath();
 
-  ctx.fillStyle = highlighted ? 'rgba(54, 38, 10, 0.86)' : 'rgba(22, 15, 11, 0.68)';
+  ctx.fillStyle = highlighted
+    ? 'rgba(54, 38, 10, 0.86)'
+    : away
+      ? 'rgba(42, 24, 20, 0.72)'
+      : 'rgba(22, 15, 11, 0.68)';
   ctx.fill();
 
   ctx.lineWidth = highlighted ? 4 : 2;
-  ctx.strokeStyle = highlighted ? '#ffe047' : 'rgba(255, 224, 180, 0.35)';
+  ctx.strokeStyle = highlighted
+    ? '#ffe047'
+    : away
+      ? 'rgba(240, 164, 130, 0.58)'
+      : 'rgba(255, 224, 180, 0.35)';
   ctx.stroke();
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = highlighted ? '#ffe45e' : '#fff8ef';
+  ctx.fillStyle = highlighted ? '#ffe45e' : away ? '#e2c5b5' : '#fff8ef';
   ctx.fillText(label, w * 0.5, h * 0.5 + 1, pillW - 18);
 }
 
-export function createAvatar({ name, color, teaGiven = 0 }) {
+export function createAvatar({ name, color, teaGiven = 0, away = false }) {
   const group = new THREE.Group();
   const bodyPivot = new THREE.Group();
   group.add(bodyPivot);
@@ -215,23 +224,27 @@ export function createAvatar({ name, color, teaGiven = 0 }) {
   let cachedName = '';
   let cachedTea = -1;
   let cachedHighlighted = null;
+  let cachedAway = null;
 
-  function setLabel(nextName, nextTeaGiven, highlighted) {
+  function setLabel(nextName, nextTeaGiven, highlighted, nextAway = false) {
+    const isAway = Boolean(nextAway);
     if (
       nextName === cachedName &&
       nextTeaGiven === cachedTea &&
-      highlighted === cachedHighlighted
+      highlighted === cachedHighlighted &&
+      isAway === cachedAway
     ) {
       return;
     }
     cachedName = nextName;
     cachedTea = nextTeaGiven;
     cachedHighlighted = highlighted;
-    drawNameplate(nameCanvas, nameCtx, nextName, nextTeaGiven, highlighted);
+    cachedAway = isAway;
+    drawNameplate(nameCanvas, nameCtx, nextName, nextTeaGiven, highlighted, isAway);
     nameTexture.needsUpdate = true;
   }
 
-  setLabel(name, teaGiven, false);
+  setLabel(name, teaGiven, false, away);
 
   // Prosedürel animasyon durumları
   let walkPhase = 0;

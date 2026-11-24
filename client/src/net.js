@@ -1,19 +1,64 @@
 // Göreli /ws bağlantısı ve otomatik yeniden bağlanma yöneticisi
 
 const KEEPALIVE_MOVE_MS = 10000;
-const RECV_TIMEOUT_MS = 6000;
+const RECV_TIMEOUT_MS = 15000;
 const WATCHDOG_TICK_MS = 500;
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 5000];
+const RESUME_STORAGE_KEY = 'kahvehane_resume_token';
+
+function loadResumeToken() {
+  try {
+    const tok = sessionStorage.getItem(RESUME_STORAGE_KEY);
+    if (typeof tok === 'string' && /^[0-9a-f]{1,64}$/i.test(tok)) {
+      return tok;
+    }
+  } catch {
+    // Depolama erişilemezse yok say
+  }
+  return null;
+}
+
+function saveResumeToken(tok) {
+  if (typeof tok !== 'string' || !tok) return;
+  try {
+    sessionStorage.setItem(RESUME_STORAGE_KEY, tok);
+  } catch {
+    // Depolama yazılamazsa yok say
+  }
+}
+
+function clearResumeToken() {
+  try {
+    sessionStorage.removeItem(RESUME_STORAGE_KEY);
+  } catch {
+    // Depolama erişilemezse yok say
+  }
+}
 
 export function createNetClient(handlers) {
   let ws = null;
   let playerName = '';
   let started = false;
+  let replaced = false;
   let reconnectTimer = null;
+  let reconnectAttempt = 0;
   let watchdogTimer = null;
   let myId = null;
+  let resumeToken = loadResumeToken();
   let lastMove = null;
   let lastMoveSentAt = 0;
   let lastRecvAt = 0;
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        lastRecvAt = Date.now();
+        if (ws && ws.readyState === WebSocket.OPEN && lastMove) {
+          send(lastMove);
+        }
+      }
+    });
+  }
 
   function buildWsUrl() {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -37,11 +82,12 @@ export function createNetClient(handlers) {
   function startWatchdog(socket) {
     clearWatchdog();
     watchdogTimer = setInterval(() => {
-      if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (replaced || ws !== socket || socket.readyState !== WebSocket.OPEN) return;
       const now = Date.now();
+      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
 
-      // 6 sn hiç mesaj gelmezse soketi kapatıp yeniden bağlanmayı tetikle
-      if (now - lastRecvAt >= RECV_TIMEOUT_MS) {
+      // Arka planda zamanlayıcılar kısıldığı için yalnızca sekme görünürken zaman aşımı kontrol et
+      if (!isHidden && now - lastRecvAt >= RECV_TIMEOUT_MS) {
         clearWatchdog();
         ws = null;
         try {
@@ -62,15 +108,18 @@ export function createNetClient(handlers) {
   }
 
   function scheduleReconnect() {
-    if (!started || reconnectTimer !== null) return;
+    if (!started || replaced || reconnectTimer !== null) return;
+    const delay =
+      RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+    reconnectAttempt += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       openSocket();
-    }, 2000);
+    }, delay);
   }
 
   function openSocket() {
-    if (!started) return;
+    if (!started || replaced) return;
     clearReconnectTimer();
     clearWatchdog();
 
@@ -93,7 +142,10 @@ export function createNetClient(handlers) {
       lastRecvAt = now;
       startWatchdog(socket);
       handlers.onConnected?.();
-      send({ t: 'join', name: playerName });
+      const joinPayload = resumeToken
+        ? { t: 'join', name: playerName, resume: resumeToken }
+        : { t: 'join', name: playerName };
+      send(joinPayload);
     });
 
     socket.addEventListener('message', (event) => {
@@ -108,8 +160,30 @@ export function createNetClient(handlers) {
       }
       if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return;
 
+      if (msg.t === 'replaced') {
+        replaced = true;
+        started = false;
+        resumeToken = null;
+        clearResumeToken();
+        clearReconnectTimer();
+        clearWatchdog();
+        ws = null;
+        handlers.onReplaced?.();
+        try {
+          socket.close();
+        } catch {
+          // Kapatma hatasını yok say
+        }
+        return;
+      }
+
       if (msg.t === 'welcome') {
+        reconnectAttempt = 0;
         myId = msg.id;
+        if (typeof msg.resume === 'string' && msg.resume) {
+          resumeToken = msg.resume;
+          saveResumeToken(msg.resume);
+        }
         lastMove = {
           t: 'move',
           x: msg.x,
@@ -126,7 +200,7 @@ export function createNetClient(handlers) {
     });
 
     socket.addEventListener('close', () => {
-      if (ws !== socket) return;
+      if (ws !== socket || replaced) return;
       clearWatchdog();
       ws = null;
       handlers.onDisconnected?.();
@@ -141,6 +215,8 @@ export function createNetClient(handlers) {
   function connect(name) {
     playerName = name;
     started = true;
+    replaced = false;
+    reconnectAttempt = 0;
     openSocket();
   }
 
