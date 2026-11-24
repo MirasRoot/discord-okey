@@ -55,32 +55,33 @@ struct SeatDef {
 
 // Okey masası (0, -2) etrafındaki 4 sandalye — istemci constants.js ile birebir eşleşir
 const SEATS: [SeatDef; 4] = [
+    // Sıra 0→1→2→3 saat yönünün tersine: sıradaki oyuncu oturanın sağında (istemci constants.js ile aynı)
     SeatDef {
         x: 0.0,
-        z: -3.65,
+        z: -4.0,
         ry: 0.0,
         stand_x: 0.0,
-        stand_z: -4.55,
+        stand_z: -4.9,
     },
     SeatDef {
-        x: 1.65,
+        x: -2.0,
         z: -2.0,
-        ry: -FRAC_PI_2,
-        stand_x: 2.55,
+        ry: FRAC_PI_2,
+        stand_x: -2.9,
         stand_z: -2.0,
     },
     SeatDef {
         x: 0.0,
-        z: -0.35,
+        z: 0.0,
         ry: PI,
         stand_x: 0.0,
-        stand_z: 0.55,
+        stand_z: 0.9,
     },
     SeatDef {
-        x: -1.65,
+        x: 2.0,
         z: -2.0,
-        ry: FRAC_PI_2,
-        stand_x: -2.55,
+        ry: -FRAC_PI_2,
+        stand_x: 2.9,
         stand_z: -2.0,
     },
 ];
@@ -98,8 +99,8 @@ const STATIC_BOXES: [StaticBox; 2] = [
     StaticBox {
         x: 0.0,
         z: -2.0,
-        half_w: 1.2,
-        half_d: 1.2,
+        half_w: 1.5,
+        half_d: 1.5,
     }, // Okey masası
     StaticBox {
         x: -8.5,

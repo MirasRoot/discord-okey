@@ -199,22 +199,22 @@
       }
 
       /* ================================================================
-         101 OKEY 2D MASA ARAYÜZÜ (ekranın alt yarısı, ahşap + yeşil çuha)
+         101 OKEY LOBİ KARTI VE İNCE 3D HUD (#okey-root, #okey-hud)
          ================================================================ */
       #okey-root {
         position: fixed;
         left: 10px;
         right: 10px;
-        bottom: 8px;
-        max-width: 1320px;
+        bottom: 12px;
+        max-width: 720px;
         margin: 0 auto;
         z-index: 18;
         border-radius: 16px;
-        background: linear-gradient(180deg, rgba(84, 50, 26, 0.93), rgba(52, 30, 15, 0.95));
+        background: linear-gradient(180deg, rgba(84, 50, 26, 0.92), rgba(52, 30, 15, 0.94));
         border: 2px solid rgba(214, 162, 102, 0.48);
-        box-shadow: 0 -8px 34px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 226, 178, 0.25);
+        box-shadow: 0 8px 34px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 226, 178, 0.25);
         backdrop-filter: blur(6px);
-        padding: 8px;
+        padding: 12px 16px;
         display: flex;
         flex-direction: column;
         gap: 6px;
@@ -223,35 +223,6 @@
 
       #okey-root.hidden {
         display: none;
-      }
-
-      #okey-root.okey-lobby {
-        max-width: 720px;
-        padding: 12px 16px;
-      }
-
-      #okey-root.okey-game {
-        height: min(56vh, 520px);
-        min-height: 390px;
-      }
-
-      #okey-root.okey-spectator {
-        height: min(44vh, 360px);
-        min-height: 270px;
-      }
-
-      .okey-felt {
-        flex: 1;
-        min-height: 0;
-        border-radius: 11px;
-        background: radial-gradient(ellipse at 50% 42%, rgba(33, 114, 65, 0.92), rgba(16, 66, 36, 0.95));
-        border: 1px solid rgba(152, 224, 172, 0.28);
-        box-shadow: inset 0 0 28px rgba(0, 0, 0, 0.42);
-        padding: 7px 10px;
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        overflow: hidden;
       }
 
       /* Lobi (4 sandalye bekleme çubuğu) */
@@ -273,7 +244,7 @@
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
         gap: 8px;
-        margin-top: 8px;
+        margin-top: 6px;
       }
 
       .okey-lobby-seat {
@@ -310,7 +281,7 @@
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        margin-top: 8px;
+        margin-top: 6px;
         flex-wrap: wrap;
       }
 
@@ -319,26 +290,105 @@
         color: #d9edd9;
       }
 
-      /* Üst durum çubuğu (oyun içi) */
-      .okey-topbar {
+      /* İnce 3D Oyun HUD'u */
+      #okey-hud {
+        position: fixed;
+        inset: 0;
+        z-index: 18;
+        pointer-events: none;
+      }
+
+      #okey-hud.hidden {
+        display: none;
+      }
+
+      .okey-hud-top {
+        position: fixed;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: min(920px, calc(100vw - 24px));
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 6px 12px;
+        border-radius: 999px;
+        background: rgba(28, 17, 11, 0.84);
+        border: 1px solid rgba(226, 176, 112, 0.42);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+        backdrop-filter: blur(6px);
+        pointer-events: auto;
+      }
+
+      .okey-hud-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .okey-hud-info {
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: #f0dec2;
+        white-space: nowrap;
+      }
+
+      .okey-hud-btn {
+        padding: 4px 10px;
+        font-size: 0.76rem;
+      }
+
+      .okey-hud-bottom {
+        position: fixed;
+        bottom: 10px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: min(1120px, calc(100vw - 20px));
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        font-size: 0.82rem;
-        min-height: 24px;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding: 6px 12px;
+        border-radius: 12px;
+        background: rgba(34, 20, 12, 0.86);
+        border: 1px solid rgba(220, 170, 108, 0.42);
+        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.48);
+        backdrop-filter: blur(6px);
+        pointer-events: auto;
+      }
+
+      .okey-hud-tip {
+        font-size: 0.78rem;
+        color: #d6ead7;
+        white-space: nowrap;
+      }
+
+      .okey-hud-gameover {
+        position: fixed;
+        top: 66px;
+        left: 50%;
+        transform: translateX(-50%);
+        max-width: min(620px, calc(100vw - 28px));
+        pointer-events: auto;
+        box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
       }
 
       .okey-status-pill {
         padding: 3px 11px;
         border-radius: 999px;
-        background: rgba(14, 34, 22, 0.78);
-        border: 1px solid rgba(190, 235, 200, 0.3);
+        background: rgba(14, 34, 22, 0.82);
+        border: 1px solid rgba(190, 235, 200, 0.32);
+        font-size: 0.82rem;
         font-weight: 600;
         color: #e9ffe8;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        max-width: min(460px, 84vw);
       }
 
       .okey-status-pill.my-turn {
@@ -352,424 +402,6 @@
         background: rgba(138, 48, 32, 0.88);
         border-color: rgba(255, 180, 150, 0.65);
         color: #fff2ec;
-      }
-
-      .okey-topbar-meta {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        color: #d8ebd9;
-        font-size: 0.78rem;
-      }
-
-      /* Masa gövdesi: üst (karşı oyuncu), orta (sol + merkez + sağ), alt (benim dizilerim) */
-      .okey-arena {
-        flex: 1;
-        min-height: 0;
-        display: grid;
-        grid-template-rows: auto 1fr auto;
-        gap: 5px;
-      }
-
-      .okey-seat-zone {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        min-height: 0;
-        min-width: 0;
-      }
-
-      .okey-seat-top {
-        justify-content: center;
-      }
-
-      .okey-arena-mid {
-        display: grid;
-        grid-template-columns: minmax(150px, 1fr) auto minmax(150px, 1fr);
-        gap: 8px;
-        align-items: center;
-        min-height: 0;
-      }
-
-      .okey-seat-side {
-        flex-direction: column;
-        align-items: stretch;
-        gap: 4px;
-        max-height: 100%;
-        overflow: hidden;
-      }
-
-      .okey-player-badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 3px 9px;
-        border-radius: 999px;
-        background: rgba(15, 36, 23, 0.78);
-        border: 1px solid rgba(180, 224, 192, 0.28);
-        font-size: 0.78rem;
-        white-space: nowrap;
-        max-width: 100%;
-      }
-
-      .okey-player-badge.active-turn {
-        border-color: #ffd65c;
-        background: rgba(126, 86, 12, 0.82);
-        box-shadow: 0 0 10px rgba(255, 214, 92, 0.45);
-      }
-
-      .okey-player-badge.away {
-        opacity: 0.78;
-        border-style: dashed;
-        border-color: rgba(255, 175, 130, 0.65);
-      }
-
-      .okey-player-name {
-        font-weight: 700;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        max-width: 105px;
-      }
-
-      .okey-player-count {
-        padding: 1px 6px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.14);
-        font-size: 0.72rem;
-        font-weight: 700;
-      }
-
-      .okey-badge-tag {
-        font-size: 0.68rem;
-        padding: 1px 5px;
-        border-radius: 5px;
-        background: rgba(255, 214, 92, 0.25);
-        color: #ffe8a3;
-        font-weight: 700;
-      }
-
-      .okey-badge-tag.away-tag {
-        background: rgba(180, 68, 44, 0.45);
-        color: #ffd5c2;
-      }
-
-      .okey-melds-strip {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 5px;
-        align-items: center;
-        overflow-y: auto;
-        max-height: 78px;
-        padding: 2px;
-      }
-
-      .okey-seat-mine {
-        justify-content: flex-start;
-        padding-top: 2px;
-        border-top: 1px dashed rgba(176, 232, 192, 0.22);
-      }
-
-      .okey-seat-mine .okey-melds-strip {
-        max-height: 52px;
-        flex: 1;
-      }
-
-      .okey-meld-group {
-        display: inline-flex;
-        align-items: center;
-        gap: 2px;
-        padding: 2px 4px;
-        border-radius: 6px;
-        background: rgba(11, 40, 22, 0.65);
-        border: 1px solid rgba(188, 238, 200, 0.26);
-        transition: border-color 0.15s ease, transform 0.12s ease, background 0.15s ease;
-      }
-
-      .okey-meld-group.can-meld {
-        cursor: pointer;
-        border-color: rgba(128, 240, 166, 0.55);
-      }
-
-      .okey-meld-group.can-meld:hover,
-      .okey-meld-group.drop-active {
-        border-color: #ffe270;
-        background: rgba(98, 92, 20, 0.72);
-        transform: translateY(-1px);
-      }
-
-      .okey-meld-cift {
-        border-style: dotted;
-        opacity: 0.92;
-      }
-
-      /* Orta alan: soldan atık, deste, gösterge, at alanı */
-      .okey-center-cluster {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 10px;
-        padding: 6px 12px;
-        border-radius: 12px;
-        background: rgba(12, 46, 26, 0.58);
-        border: 1px solid rgba(176, 230, 190, 0.24);
-      }
-
-      .okey-pile-box {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 3px;
-        font-size: 0.7rem;
-        color: #cde8d2;
-      }
-
-      .okey-pile-label {
-        font-weight: 600;
-        letter-spacing: 0.2px;
-      }
-
-      .okey-deck-btn {
-        width: 50px;
-        height: 64px;
-        border-radius: 8px;
-        border: 2px solid #d5bf95;
-        background: linear-gradient(155deg, #f3e4c3, #d3bc8c);
-        color: #3f2814;
-        font-weight: 800;
-        font-size: 1.05rem;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        box-shadow: 0 4px 0 #9f865a, 0 6px 14px rgba(0, 0, 0, 0.36);
-        cursor: default;
-        transition: transform 0.12s ease, box-shadow 0.15s ease;
-      }
-
-      .okey-deck-btn small {
-        font-size: 0.62rem;
-        font-weight: 700;
-        text-transform: uppercase;
-        color: #6b4827;
-      }
-
-      .okey-deck-btn.clickable {
-        cursor: pointer;
-        border-color: #ffe066;
-        box-shadow: 0 4px 0 #9f865a, 0 0 14px rgba(255, 224, 102, 0.65);
-      }
-
-      .okey-deck-btn.clickable:hover {
-        transform: translateY(-2px);
-      }
-
-      .okey-discard-slot {
-        min-width: 54px;
-        min-height: 64px;
-        padding: 4px;
-        border-radius: 9px;
-        border: 2px dashed rgba(215, 240, 218, 0.35);
-        background: rgba(10, 32, 18, 0.45);
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        font-size: 0.68rem;
-        color: #b7d7be;
-        transition: border-color 0.15s ease, background 0.15s ease;
-      }
-
-      .okey-discard-slot.clickable {
-        cursor: pointer;
-        border-style: solid;
-        border-color: #ffcf56;
-        box-shadow: 0 0 12px rgba(255, 207, 86, 0.55);
-      }
-
-      .okey-discard-slot.clickable:hover {
-        background: rgba(120, 88, 16, 0.45);
-      }
-
-      .okey-discard-slot.drop-ready {
-        border-color: rgba(255, 214, 130, 0.62);
-      }
-
-      .okey-discard-slot.drop-active {
-        border-color: #ffe066;
-        background: rgba(180, 128, 22, 0.45);
-        color: #fff6db;
-      }
-
-      /* Okey Taşları (Istaka & Masa) */
-      .okey-tile {
-        position: relative;
-        width: 40px;
-        height: 54px;
-        border-radius: 7px;
-        background: linear-gradient(180deg, #fdf8eb 0%, #f1e4c6 100%);
-        border: 1px solid #cbb78e;
-        box-shadow: 0 3px 0 #b29a6f, 0 4px 7px rgba(0, 0, 0, 0.32);
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        font-weight: 800;
-        cursor: grab;
-        transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
-        flex-shrink: 0;
-      }
-
-      .okey-tile:active {
-        cursor: grabbing;
-      }
-
-      .okey-tile.tile-sm {
-        width: 28px;
-        height: 38px;
-        border-radius: 5px;
-        box-shadow: 0 2px 0 #b29a6f, 0 2px 4px rgba(0, 0, 0, 0.28);
-        cursor: default;
-      }
-
-      .okey-tile.tile-md {
-        width: 38px;
-        height: 52px;
-        cursor: default;
-      }
-
-      .okey-tile-num {
-        font-size: 1.18rem;
-        line-height: 1;
-        letter-spacing: -0.5px;
-      }
-
-      .okey-tile.tile-sm .okey-tile-num {
-        font-size: 0.86rem;
-      }
-
-      .okey-tile-dot {
-        width: 7px;
-        height: 7px;
-        border-radius: 50%;
-        margin-top: 3px;
-        opacity: 0.88;
-      }
-
-      .okey-tile.tile-sm .okey-tile-dot {
-        width: 4px;
-        height: 4px;
-        margin-top: 2px;
-      }
-
-      .tile-color-Sari .okey-tile-num {
-        color: #c77c00;
-      }
-      .tile-color-Sari .okey-tile-dot {
-        background: #d98e04;
-      }
-
-      .tile-color-Mavi .okey-tile-num {
-        color: #135eb8;
-      }
-      .tile-color-Mavi .okey-tile-dot {
-        background: #1769cc;
-      }
-
-      .tile-color-Siyah .okey-tile-num {
-        color: #1e1f24;
-      }
-      .tile-color-Siyah .okey-tile-dot {
-        background: #23242a;
-      }
-
-      .tile-color-Kirmizi .okey-tile-num {
-        color: #c62828;
-      }
-      .tile-color-Kirmizi .okey-tile-dot {
-        background: #d32f2f;
-      }
-
-      .okey-tile.tile-okey {
-        background: linear-gradient(180deg, #fff8d6 0%, #f8df8c 100%);
-        border-color: #d99a16;
-        box-shadow: 0 3px 0 #b87e0e, 0 0 10px rgba(255, 210, 70, 0.55);
-      }
-
-      .okey-tile-badge {
-        position: absolute;
-        top: 1px;
-        right: 2px;
-        font-size: 0.62rem;
-        line-height: 1;
-        font-weight: 800;
-      }
-
-      .okey-tile-okey-star {
-        color: #b46d00;
-        font-size: 0.72rem;
-      }
-
-      .okey-tile-sub {
-        font-size: 0.54rem;
-        line-height: 1;
-        font-weight: 800;
-        opacity: 0.8;
-        margin-top: 1px;
-      }
-
-      .okey-tile.tile-sahte {
-        background: linear-gradient(180deg, #f8f2e8 0%, #e5d8c3 100%);
-      }
-
-      .okey-tile.tile-selected {
-        transform: translateY(-8px);
-        border: 2px solid #ffd43b;
-        box-shadow: 0 6px 0 #b29a6f, 0 0 12px rgba(255, 212, 59, 0.72);
-        z-index: 2;
-      }
-
-      .okey-tile.tile-in-draft {
-        border: 2px solid #59d98e;
-        box-shadow: 0 3px 0 #3a8c5d, 0 0 8px rgba(89, 217, 142, 0.45);
-      }
-
-      .okey-tile.tile-left-pending {
-        border: 2px solid #40d9ff;
-        box-shadow: 0 3px 0 #1f8ea8, 0 0 11px rgba(64, 217, 255, 0.72);
-      }
-
-      .okey-tile-flag {
-        position: absolute;
-        top: -6px;
-        left: 2px;
-        padding: 1px 4px;
-        border-radius: 4px;
-        font-size: 0.54rem;
-        font-weight: 800;
-        background: #1785a8;
-        color: #ffffff;
-        letter-spacing: 0.2px;
-      }
-
-      .okey-tile-flag.flag-draft {
-        background: #1f8a4c;
-      }
-
-      .okey-tile.tile-dragging {
-        opacity: 0.45;
-      }
-
-      /* Açma / İşleme / Sıralama araç çubuğu */
-      .okey-controls-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        flex-wrap: wrap;
-        padding: 4px 8px;
-        border-radius: 9px;
-        background: rgba(45, 26, 14, 0.85);
-        border: 1px solid rgba(215, 168, 112, 0.3);
       }
 
       .okey-btn-group {
@@ -875,44 +507,7 @@
         color: #ffecea;
       }
 
-      /* 2 Sıralı Ahşap Istaka */
-      .okey-rack {
-        border-radius: 10px;
-        background: linear-gradient(180deg, #9d683b 0%, #7d4e29 48%, #633b1c 100%);
-        border: 2px solid #be8754;
-        box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.45), 0 3px 10px rgba(0, 0, 0, 0.4);
-        padding: 6px 8px;
-        display: flex;
-        flex-direction: column;
-        gap: 5px;
-      }
-
-      .okey-rack-row {
-        display: grid;
-        grid-template-columns: repeat(13, minmax(0, 1fr));
-        gap: 4px;
-        padding: 3px 4px;
-        border-radius: 6px;
-        background: rgba(42, 22, 10, 0.42);
-        border-bottom: 2px solid rgba(226, 178, 124, 0.32);
-      }
-
-      .okey-rack-slot {
-        height: 56px;
-        border-radius: 7px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        border: 1px dashed rgba(255, 224, 180, 0.12);
-        transition: background 0.12s ease, border-color 0.12s ease;
-      }
-
-      .okey-rack-slot.drop-active {
-        background: rgba(255, 220, 110, 0.25);
-        border-color: #ffe066;
-      }
-
-      /* Oyun Bitti Özeti (masa içinde) */
+      /* Oyun Bitti Özeti */
       .okey-gameover-banner {
         display: flex;
         flex-direction: column;
@@ -920,14 +515,14 @@
         justify-content: center;
         gap: 8px;
         padding: 12px 16px;
-        border-radius: 10px;
-        background: rgba(24, 48, 30, 0.92);
+        border-radius: 12px;
+        background: rgba(24, 48, 30, 0.94);
         border: 1px solid #ffd86b;
         text-align: center;
       }
 
       .okey-gameover-title {
-        font-size: 1.15rem;
+        font-size: 1.1rem;
         font-weight: 800;
         color: #ffe285;
       }
@@ -1145,29 +740,25 @@
         gap: 10px;
       }
 
-      /* Küçük / 2x2 bölünmüş pencereler için kompakt taş ve defter ölçeği */
+      /* Küçük / 2x2 bölünmüş pencereler için kompakt HUD ve defter ölçeği */
       @media (max-width: 960px), (max-height: 700px) {
-        #okey-root.okey-game {
-          height: min(62vh, 470px);
-          min-height: 330px;
-          padding: 5px;
+        .okey-hud-top {
+          top: 8px;
+          padding: 5px 9px;
+          gap: 6px;
+          border-radius: 14px;
         }
-        .okey-rack-slot {
-          height: 46px;
+        .okey-hud-bottom {
+          bottom: 6px;
+          padding: 5px 8px;
+          gap: 6px;
         }
-        .okey-tile {
-          width: 32px;
-          height: 44px;
+        .okey-btn {
+          padding: 4px 8px;
+          font-size: 0.74rem;
         }
-        .okey-tile-num {
-          font-size: 0.98rem;
-        }
-        .okey-deck-btn,
-        .okey-discard-slot {
-          min-width: 44px;
-          width: 44px;
-          min-height: 52px;
-          height: 52px;
+        .okey-hud-tip {
+          display: none;
         }
         #okey-scorebook {
           width: min(300px, calc(100vw - 24px));
@@ -1213,6 +804,7 @@
     <div id="toast-container"></div>
     <div id="okey-panel" class="hidden"></div>
     <div id="okey-scorebook" class="hidden"></div>
+    <div id="okey-hud" class="hidden"></div>
     <div id="okey-root" class="hidden"></div>
     <div id="okey-modal" class="hidden"></div>
     <div id="hint-bar" class="hidden"></div>

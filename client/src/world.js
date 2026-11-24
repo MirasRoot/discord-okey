@@ -195,7 +195,10 @@ export function buildWorld(scene) {
     }
   }
 
-  // Masada dekoratif ıstakalar ve okey taşları
+  // Masada dekoratif ıstakalar ve okey taşları (aktif oyunda gizlenir)
+  const okeyDecorGroup = new THREE.Group();
+  tableGroup.add(okeyDecorGroup);
+
   const rackGeo = new THREE.BoxGeometry(0.82, 0.06, 0.08);
   const tileStackGeo = new THREE.BoxGeometry(0.08, 0.1, 0.06);
   const tileMat = new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.45 });
@@ -205,13 +208,13 @@ export function buildWorld(scene) {
     const angle = (i * Math.PI) / 2;
     rack.position.set(Math.sin(angle) * 0.72, OKEY_TABLE.height + 0.055, Math.cos(angle) * 0.72);
     rack.rotation.y = angle;
-    tableGroup.add(rack);
+    okeyDecorGroup.add(rack);
   }
 
   for (let i = -1; i <= 1; i++) {
     const stack = new THREE.Mesh(tileStackGeo, tileMat);
     stack.position.set(i * 0.16, OKEY_TABLE.height + 0.07, 0);
-    tableGroup.add(stack);
+    okeyDecorGroup.add(stack);
   }
 
   // 4 Sandalye (paylaşılan geometriler)
@@ -423,4 +426,10 @@ export function buildWorld(scene) {
   addStringLights([-12.2, 4.2, 0.2], [11.2, 4.2, 10.2], 11, 1.1);
   addStringLights([12.2, 4.2, 0.2], [-11.2, 4.2, 10.2], 11, 1.1);
   addStringLights([-11.2, 4.2, 10.2], [11.2, 4.2, 10.2], 10, 0.85);
+
+  return {
+    setOkeyDecorVisible(visible) {
+      okeyDecorGroup.visible = Boolean(visible);
+    },
+  };
 }

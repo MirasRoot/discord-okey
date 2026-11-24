@@ -1,5 +1,8 @@
-// 101 Okey 2D masa arayüzü, 2 sıralı sürükle-bırak ıstaka, açma/işleme ve el yazısı puan defteri.
+// 101 Okey durum denetleyicisi (controller): kural yardımcıları, ıstaka/taslak yönetimi,
+// lobi, el yazısı puan defteri ve 3D masa / ince HUD için viewModel + niyet işleyici.
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
+
+import { createOkeyHUD } from './okey-hud.js';
 
 const RACK_ROWS = 2;
 const RACK_COLS = 13;
@@ -231,94 +234,6 @@ function orderTableMeldTiles(md, okey) {
   return ordered;
 }
 
-function createTileElement(ft, okey, options = {}) {
-  const { size = 'rack', rep = null, isSelected = false, draftIndex = -1, isLeftPending = false } = options;
-  const el = document.createElement('div');
-  el.className = 'okey-tile';
-  if (size === 'sm') el.classList.add('tile-sm');
-  if (size === 'md') el.classList.add('tile-md');
-
-  const isOkey = isOkeyTile(ft.tas, okey);
-  const isSahte = ft.tas === 'SahteOkey';
-
-  if (isOkey) {
-    el.classList.add('tile-okey');
-    const colorClass = okey ? `tile-color-${okey.renk}` : 'tile-color-Siyah';
-    el.classList.add(colorClass);
-
-    const star = document.createElement('span');
-    star.className = 'okey-tile-badge okey-tile-okey-star';
-    star.textContent = '★';
-    el.appendChild(star);
-
-    const num = document.createElement('span');
-    num.className = 'okey-tile-num';
-    num.textContent = rep ? `★${rep.sayi}` : '★';
-    el.appendChild(num);
-
-    const sub = document.createElement('span');
-    sub.className = 'okey-tile-sub';
-    sub.textContent = okey ? `${okey.sayi}` : 'OKEY';
-    el.appendChild(sub);
-    el.title = okey ? `Okey (Joker) — ${RENK_LABELS[okey.renk]} ${okey.sayi}` : 'Okey (Joker)';
-  } else if (isSahte) {
-    el.classList.add('tile-sahte');
-    const colorClass = okey ? `tile-color-${okey.renk}` : 'tile-color-Siyah';
-    el.classList.add(colorClass);
-
-    const num = document.createElement('span');
-    num.className = 'okey-tile-num';
-    num.textContent = '♣';
-    el.appendChild(num);
-
-    const sub = document.createElement('span');
-    sub.className = 'okey-tile-sub';
-    sub.textContent = okey ? `${okey.sayi}` : 'S';
-    el.appendChild(sub);
-    el.title = okey
-      ? `Sahte Okey (${RENK_LABELS[okey.renk]} ${okey.sayi} yerine geçer)`
-      : 'Sahte Okey';
-  } else if (ft.tas && ft.tas.Normal) {
-    const { renk, sayi } = ft.tas.Normal;
-    el.classList.add(`tile-color-${renk}`);
-
-    const num = document.createElement('span');
-    num.className = 'okey-tile-num';
-    num.textContent = String(sayi);
-    el.appendChild(num);
-
-    const dot = document.createElement('span');
-    dot.className = 'okey-tile-dot';
-    el.appendChild(dot);
-    el.title = `${RENK_LABELS[renk] || renk} ${sayi}`;
-  }
-
-  if (isSelected) el.classList.add('tile-selected');
-  if (draftIndex >= 0) {
-    el.classList.add('tile-in-draft');
-    const flag = document.createElement('span');
-    flag.className = 'okey-tile-flag flag-draft';
-    flag.textContent = `G${draftIndex + 1}`;
-    el.appendChild(flag);
-  } else if (isLeftPending) {
-    el.classList.add('tile-left-pending');
-    const flag = document.createElement('span');
-    flag.className = 'okey-tile-flag';
-    flag.textContent = 'SOL';
-    el.appendChild(flag);
-  }
-
-  return el;
-}
-
-function createGostergeTileElement(gostergeDegeri) {
-  const ft = {
-    id: -1,
-    tas: { Normal: { renk: gostergeDegeri.renk, sayi: gostergeDegeri.sayi } },
-  };
-  return createTileElement(ft, null, { size: 'md' });
-}
-
 // Grupları 2x13=26 yuvaya yerleştirir; sığarsa gruplar arasına 1 boşluk koyar
 function placeGroupsIntoRack(groups) {
   const slots = new Array(RACK_SIZE).fill(null);
@@ -508,16 +423,24 @@ export function createOkeyUI({ send, showToast, onStand }) {
   const selectedIds = new Set();
   let draftGroups = []; // TasId[][]
 
-  // Sürükle-bırak ve çift tıkla atma durumu
-  let draggedTileId = null;
-  let dragSourceSlot = -1;
+  // Çift tıkla atma durumu
   let lastClickedTileId = null;
   let lastClickTime = 0;
 
-  // Puan defteri animasyon & katlama durumu
-  let scorebookCollapsed = false;
+  // Puan defteri animasyon & katlama durumu (3D masada varsayılan katlı)
+  let scorebookCollapsed = true;
   let animatedRowCount = 0;
   let lastScorebookSig = '';
+
+  // ViewModel sürüm önbelleği (table3d her karede gereksiz diff yapmasın)
+  let vmVersion = 0;
+  let cachedVm = null;
+  let cachedVmVersion = -1;
+
+  // İnce DOM HUD
+  const hud = createOkeyHUD({
+    onIntent: (intent) => handleIntent(intent),
+  });
 
   // Onay modalı durumu
   let pendingModalConfirm = null;
@@ -546,8 +469,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     spectating = false;
     rackSlots = new Array(RACK_SIZE).fill(null);
     lastHandKey = '';
-    draggedTileId = null;
-    dragSourceSlot = -1;
+    lastClickedTileId = null;
+    lastClickTime = 0;
     animatedRowCount = 0;
     lastScorebookSig = '';
     clearDraftAndSelection();
@@ -1066,7 +989,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     toggleBtn.textContent = scorebookCollapsed ? 'Aç' : 'Küçült';
     toggleBtn.addEventListener('click', () => {
       scorebookCollapsed = !scorebookCollapsed;
-      renderScorebook();
+      render();
     });
     head.appendChild(toggleBtn);
     scorebookEl.appendChild(head);
@@ -1253,680 +1176,415 @@ export function createOkeyUI({ send, showToast, onStand }) {
     rootEl.appendChild(footer);
   }
 
-  // --- Render: Oyuncu Rozeti + Açılmış Dizileri ---
-  function createPlayerBadge(seatIdx, masa, names, isMine) {
-    const away = isSeatAway(seatIdx);
-    const badge = document.createElement('div');
-    badge.className = 'okey-player-badge';
-    if (masa.durum === 'DevamEdiyor' && masa.sira === seatIdx) {
-      badge.classList.add('active-turn');
-    }
-    if (away) {
-      badge.classList.add('away');
-    }
+  // --- Saf ViewModel (3D masa + ince HUD ortak kaynağı) ---
+  function computeViewModel() {
+    const active = hasActiveGame();
+    const playerMode = isPlayerMode();
+    const spectatorMode = isSpectatorMode();
+    const phase = playerMode
+      ? 'game'
+      : spectatorMode
+        ? 'spectate'
+        : mySeat !== null
+          ? 'lobby'
+          : 'idle';
 
-    const nameEl = document.createElement('span');
-    nameEl.className = 'okey-player-name';
-    const baseName = (names && names[seatIdx]) || `Oyuncu ${seatIdx + 1}`;
-    nameEl.textContent = isMine ? `${baseName} (Sen)` : baseName;
-    badge.appendChild(nameEl);
-
-    if (away) {
-      const awayTag = document.createElement('span');
-      awayTag.className = 'okey-badge-tag away-tag';
-      awayTag.textContent = '(uzakta)';
-      badge.appendChild(awayTag);
-    }
-
-    const countEl = document.createElement('span');
-    countEl.className = 'okey-player-count';
-    countEl.textContent = `${masa.el_sayilari[seatIdx] ?? 0} taş`;
-    badge.appendChild(countEl);
-
-    if (masa.dagitici === seatIdx) {
-      const dTag = document.createElement('span');
-      dTag.className = 'okey-badge-tag';
-      dTag.textContent = 'D';
-      dTag.title = 'Dağıtıcı';
-      badge.appendChild(dTag);
-    }
-
-    const acilis = masa.acilislar[seatIdx];
-    if (acilis === 'SeriVeyaPer' || acilis === 'Cift') {
-      const aTag = document.createElement('span');
-      aTag.className = 'okey-badge-tag';
-      aTag.textContent = acilis === 'Cift' ? 'Çift' : 'Açık';
-      badge.appendChild(aTag);
-    }
-
-    return badge;
-  }
-
-  function createMeldsStrip(seatIdx, masa, canMeldNow) {
-    const strip = document.createElement('div');
-    strip.className = 'okey-melds-strip';
-
-    const list = (masa.masa_dizileri || []).filter((md) => md.sahip === seatIdx);
-    for (let i = 0; i < list.length; i++) {
-      const md = list[i];
-      const groupEl = document.createElement('div');
-      groupEl.className = 'okey-meld-group';
-      const isCift = md.dizi && md.dizi.tur === 'Cift';
-      if (isCift) groupEl.classList.add('okey-meld-cift');
-
-      const acceptMeld = canMeldNow && !isCift;
-      if (acceptMeld) {
-        groupEl.classList.add('can-meld');
-        groupEl.title = 'Taşı buraya sürükle veya 1+ seçili taş varken tıkla (İşle)';
-
-        groupEl.addEventListener('dragover', (e) => {
-          if (draggedTileId === null) return;
-          e.preventDefault();
-          e.stopPropagation();
-          groupEl.classList.add('drop-active');
-        });
-        groupEl.addEventListener('dragleave', () => {
-          groupEl.classList.remove('drop-active');
-        });
-        groupEl.addEventListener('drop', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          groupEl.classList.remove('drop-active');
-          const id = draggedTileId !== null ? draggedTileId : Number(e.dataTransfer.getData('text/plain'));
-          if (Number.isInteger(id)) {
-            attemptMeldToTable(md.indeks, id);
-          }
-        });
-        groupEl.addEventListener('click', () => {
-          if (selectedIds.size === 0) return;
-          const firstId = Array.from(selectedIds)[0];
-          attemptMeldToTable(md.indeks, firstId);
-        });
-      }
-
-      const ordered = orderTableMeldTiles(md, masa.okey);
-      for (let ti = 0; ti < ordered.length; ti++) {
-        const { ft, rep } = ordered[ti];
-        groupEl.appendChild(createTileElement(ft, masa.okey, { size: 'sm', rep }));
-      }
-      strip.appendChild(groupEl);
-    }
-
-    return strip;
-  }
-
-  // --- Render: Oyun Masası (Oyuncu veya İzleyici) ---
-  function renderGame() {
-    const spectator = isSpectatorMode();
-    const masa = gorunum.masa;
-    const names = defter.oyuncu_adlari;
-    const perspectiveSeat = spectator ? 0 : gorunum.oyuncu;
+    const masa = active ? gorunum.masa : null;
+    const names = active && defter ? defter.oyuncu_adlari : null;
+    const perspectiveSeat = playerMode ? gorunum.oyuncu : 0;
     const rightSeat = (perspectiveSeat + 1) % 4;
-    const topSeat = (perspectiveSeat + 2) % 4;
     const leftSeat = (perspectiveSeat + 3) % 4;
 
+    const seats = [0, 1, 2, 3].map((s) => {
+      const lobbyP = lobbySeats[s];
+      const name = (names && names[s]) || (lobbyP && lobbyP.name) || `Oyuncu ${s + 1}`;
+      const occupied = Boolean(active || lobbyP);
+      return {
+        index: s,
+        occupied,
+        isMine: mySeat === s,
+        name,
+        handCount: masa ? (masa.el_sayilari[s] ?? 0) : 0,
+        openType: masa ? (masa.acilislar[s] || 'Acilmadi') : 'Acilmadi',
+        lastDiscard: masa ? (masa.son_atiklar[s] || null) : null,
+        discardCount: masa && Array.isArray(masa.atik_sayilari) ? (masa.atik_sayilari[s] ?? 0) : 0,
+        isTurn: Boolean(masa && masa.durum === 'DevamEdiyor' && masa.sira === s),
+        isDealer: Boolean(masa && masa.dagitici === s),
+        away: isSeatAway(s),
+      };
+    });
+
+    const tilesById = getHandMap();
     const myTurn = isMyTurn();
-    const drawPhase = canDrawNow();
-    const playPhase = canPlayNow();
-    const myOpened = !spectator && masa.acilislar[gorunum.oyuncu] !== 'Acilmadi';
-    const canMeldNow = playPhase && myOpened;
+    const canDraw = canDrawNow();
+    const canPlay = canPlayNow();
+    const myOpened = Boolean(playerMode && masa && masa.acilislar[gorunum.oyuncu] !== 'Acilmadi');
+    const myOpenType = playerMode && masa ? masa.acilislar[gorunum.oyuncu] : 'Acilmadi';
+    const canMeld = Boolean(canPlay && myOpened);
+    const leftTopTile = masa ? masa.son_atiklar[leftSeat] : null;
+    const canTakeLeft = Boolean(
+      playerMode && canDraw && leftTopTile && !gorunum.soldan_geri_birakti
+    );
+    const canReturnLeft = Boolean(playerMode && gorunum.soldan_geri_birakabilir);
+    const leftPendingId =
+      playerMode && gorunum.soldan_alinan_bekleyen !== null && gorunum.soldan_alinan_bekleyen !== undefined
+        ? gorunum.soldan_alinan_bekleyen
+        : null;
 
-    rootEl.className = spectator ? 'okey-spectator' : 'okey-game';
-    rootEl.replaceChildren();
+    const meldler = masa && Array.isArray(masa.masa_dizileri)
+      ? masa.masa_dizileri.map((md) => ({
+          indeks: md.indeks,
+          sahip: md.sahip,
+          taslar: md.taslar,
+          dizi: md.dizi,
+          ordered: orderTableMeldTiles(md, masa.okey),
+        }))
+      : [];
 
-    const felt = document.createElement('div');
-    felt.className = 'okey-felt';
+    // Üst durum çubuğu metni ve rengi
+    let statusText = '';
+    let statusVariant = 'normal';
+    let roundText = '';
+    let okeyText = '';
+    let gameOver = null;
 
-    // 1) Üst durum çubuğu
-    const topbar = document.createElement('div');
-    topbar.className = 'okey-topbar';
+    if (active && masa && defter) {
+      roundText = `El ${defter.aktif_el_no}/${defter.el_sayisi}`;
+      okeyText = masa.okey
+        ? `★ ${RENK_LABELS[masa.okey.renk] || masa.okey.renk} ${masa.okey.sayi}`
+        : '';
 
-    const statusPill = document.createElement('div');
-    statusPill.className = 'okey-status-pill';
-    const turnAway = masa.durum === 'DevamEdiyor' && isSeatAway(masa.sira);
-    const turnName = names[masa.sira] || `Oyuncu ${masa.sira + 1}`;
+      const turnAway = masa.durum === 'DevamEdiyor' && isSeatAway(masa.sira);
+      const turnName = (names && names[masa.sira]) || `Oyuncu ${masa.sira + 1}`;
 
-    if (defter.oyun_bitti && gameOverInfo) {
-      statusPill.textContent = `Oyun Bitti · Kazanan: ${gameOverInfo.kazanan_adi}`;
-      statusPill.classList.add('my-turn');
-    } else if (masa.durum !== 'DevamEdiyor') {
-      const bitis = masa.durum && masa.durum.Bitti;
-      statusPill.textContent = `${bitisSummaryText(bitis, names)} · Yeni el 3 sn içinde…`;
-    } else if (turnAway) {
-      statusPill.classList.add('away-wait');
-      statusPill.textContent = spectator
-        ? `İzleyici Modu · ${turnName}'in bağlantısı koptu, bekleniyor…`
-        : `${turnName}'in bağlantısı koptu, bekleniyor…`;
-    } else if (spectator) {
-      statusPill.textContent = `İzleyici Modu · Sıra: ${turnName}`;
-    } else if (myTurn) {
-      statusPill.classList.add('my-turn');
-      if (drawPhase) {
-        statusPill.textContent = gorunum.soldan_geri_birakti
-          ? 'Sıra SENDE — Desteden taş çekmelisin'
-          : 'Sıra SENDE — Desteden çek veya soldan al';
-      } else if (gorunum.soldan_alinan_bekleyen !== null && gorunum.soldan_alinan_bekleyen !== undefined) {
-        statusPill.textContent = 'Sıra SENDE — Soldan alınan taşı dizide kullan (veya Geri Bırak)';
+      if (defter.oyun_bitti) {
+        const wSeat = gameOverInfo ? gameOverInfo.kazanan : defter.siralama[0];
+        const wName =
+          (gameOverInfo && gameOverInfo.kazanan_adi) ||
+          (names && names[wSeat]) ||
+          `Oyuncu ${wSeat + 1}`;
+        statusText = `Oyun Bitti · Kazanan: ${wName}`;
+        statusVariant = 'my-turn';
+      } else if (masa.durum !== 'DevamEdiyor') {
+        const bitis = masa.durum && masa.durum.Bitti;
+        statusText = `${bitisSummaryText(bitis, names)} · Yeni el 3 sn içinde…`;
+      } else if (turnAway) {
+        statusVariant = 'away-wait';
+        statusText = spectatorMode
+          ? `İzleyici Modu · ${turnName}'in bağlantısı koptu, bekleniyor…`
+          : `${turnName}'in bağlantısı koptu, bekleniyor…`;
+      } else if (spectatorMode) {
+        statusText = `İzleyici Modu · Sıra: ${turnName}`;
+      } else if (myTurn) {
+        statusVariant = 'my-turn';
+        if (canDraw) {
+          statusText = gorunum.soldan_geri_birakti
+            ? 'Sıra SENDE — Desteden taş çekmelisin'
+            : 'Sıra SENDE — Desteden çek veya soldan al';
+        } else if (leftPendingId !== null) {
+          statusText = 'Sıra SENDE — Soldan alınan taşı dizide kullan (veya Geri Bırak)';
+        } else {
+          statusText = 'Sıra SENDE — Aç / İşle ve 1 taş at';
+        }
       } else {
-        statusPill.textContent = 'Sıra SENDE — Aç / İşle ve 1 taş at';
+        statusText = `Sıra: ${turnName} (${masa.tur_asamasi === 'Cekme' ? 'çekiyor' : 'oynuyor'})`;
       }
-    } else {
-      statusPill.textContent = `Sıra: ${turnName} (${masa.tur_asamasi === 'Cekme' ? 'çekiyor' : 'oynuyor'})`;
+
+      if (defter.oyun_bitti) {
+        const winnerSeat = gameOverInfo ? gameOverInfo.kazanan : defter.siralama[0];
+        const winnerName =
+          (gameOverInfo && gameOverInfo.kazanan_adi) ||
+          (names && names[winnerSeat]) ||
+          `Oyuncu ${winnerSeat + 1}`;
+        const order = defter.siralama || [0, 1, 2, 3];
+        const ranks = order.map((s, idx) => ({
+          place: idx + 1,
+          name: (names && names[s]) || `O${s + 1}`,
+          total: defter.toplamlar[s] ?? 0,
+          isWinner: idx === 0,
+        }));
+        gameOver = {
+          winnerName,
+          ranks,
+          canRestart: Boolean(!spectatorMode && mySeat === 0 && lobbySeats.every(Boolean)),
+        };
+      }
     }
-    topbar.appendChild(statusPill);
 
-    const meta = document.createElement('div');
-    meta.className = 'okey-topbar-meta';
-    const okeyInfo = document.createElement('span');
-    okeyInfo.textContent = `El ${defter.aktif_el_no}/${defter.el_sayisi} · Okey: ★ ${RENK_LABELS[masa.okey.renk]} ${masa.okey.sayi}`;
-    meta.appendChild(okeyInfo);
+    // Taslak açma özeti ve seçili taş önizlemesi
+    const draftEval = playerMode && !myOpened ? evaluateDraftOpening() : null;
+    const draftSummaries =
+      playerMode && !myOpened && masa
+        ? draftGroups.map((g, gi) => {
+            const taslar = g.map((id) => tilesById.get(id)?.tas).filter(Boolean);
+            const ev = evalDizi(taslar, masa.okey);
+            const label =
+              ev && ev.tur === 'Cift'
+                ? `G${gi + 1}: Çift`
+                : `G${gi + 1}: ${ev ? ev.deger : '?'}`;
+            return { index: gi, label };
+          })
+        : [];
 
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'okey-btn';
-    if (spectator) {
-      closeBtn.textContent = 'İzlemeyi Kapat (Esc)';
-      closeBtn.addEventListener('click', () => {
-        spectating = false;
+    let selectedPreview = null;
+    if (playerMode && !myOpened && draftGroups.length === 0 && selectedIds.size >= 2 && masa) {
+      const selTaslar = Array.from(selectedIds)
+        .map((id) => tilesById.get(id)?.tas)
+        .filter(Boolean);
+      const selEv = evalDizi(selTaslar, masa.okey);
+      if (selEv) {
+        selectedPreview =
+          selEv.tur === 'Cift' ? 'Seçili: Çift' : `Seçili: ${selEv.tur} (${selEv.deger})`;
+      }
+    }
+
+    return {
+      version: vmVersion,
+      phase,
+      hasActiveGame: active,
+      mySeat,
+      perspectiveSeat,
+      leftSeat,
+      rightSeat,
+      seats,
+      myRack: rackSlots.slice(),
+      tilesById,
+      okey: masa ? masa.okey : null,
+      gosterge: masa ? masa.gosterge : null,
+      desteSayisi: masa ? (masa.deste_sayisi ?? 0) : 0,
+      meldler,
+      selectedIds: new Set(selectedIds),
+      draftGroups: draftGroups.map((g) => g.slice()),
+      draftEval,
+      draftSummaries,
+      selectedPreview,
+      canDraw,
+      canPlay,
+      canTakeLeft,
+      canReturnLeft,
+      canMeld,
+      myOpened,
+      myOpenType,
+      leftPendingId,
+      statusText,
+      statusVariant,
+      roundText,
+      okeyText,
+      gameOver,
+      scorebookCollapsed,
+      hasScorebook: Boolean(defter && (mySeat !== null || spectatorMode)),
+    };
+  }
+
+  function buildViewModel() {
+    if (cachedVmVersion !== vmVersion || !cachedVm) {
+      cachedVm = computeViewModel();
+      cachedVmVersion = vmVersion;
+    }
+    return cachedVm;
+  }
+
+  // --- Kullanıcı Niyeti İşleyici (3D Masa + İnce HUD) ---
+  function handleIntent(intent) {
+    if (!intent || !intent.type) return;
+
+    switch (intent.type) {
+      case 'clickTile': {
+        if (!isPlayerMode()) return;
+        const tasId = intent.tasId;
+        const handMap = getHandMap();
+        const ft = handMap.get(tasId);
+        if (!ft) return;
+
+        const draftIdx = findDraftGroupOf(tasId);
+        if (draftIdx >= 0) {
+          showToast(`Bu taş G${draftIdx + 1} taslağında; çıkarmak için × simgesine tıkla.`);
+          return;
+        }
+
+        const now = performance.now();
+        if (lastClickedTileId === tasId && now - lastClickTime < 350) {
+          lastClickedTileId = null;
+          lastClickTime = 0;
+          selectedIds.delete(tasId);
+          if (canPlayNow()) {
+            attemptDiscard(ft);
+          } else {
+            render();
+          }
+          return;
+        }
+        lastClickedTileId = tasId;
+        lastClickTime = now;
+        if (selectedIds.has(tasId)) selectedIds.delete(tasId);
+        else selectedIds.add(tasId);
         render();
-      });
-    } else {
-      closeBtn.textContent = 'Kalk (Esc)';
-      closeBtn.addEventListener('click', () => requestStand());
-    }
-    meta.appendChild(closeBtn);
-    topbar.appendChild(meta);
-    felt.appendChild(topbar);
-
-    // Oyun bitti özeti (5 el tamamlandıysa)
-    if (defter.oyun_bitti) {
-      const banner = document.createElement('div');
-      banner.className = 'okey-gameover-banner';
-
-      const winnerSeat = gameOverInfo ? gameOverInfo.kazanan : defter.siralama[0];
-      const winnerName =
-        (gameOverInfo && gameOverInfo.kazanan_adi) || names[winnerSeat] || `Oyuncu ${winnerSeat + 1}`;
-      const gTitle = document.createElement('div');
-      gTitle.className = 'okey-gameover-title';
-      gTitle.textContent = `🏆 5 El Tamamlandı — Kazanan: ${winnerName}`;
-      banner.appendChild(gTitle);
-
-      const ranks = document.createElement('div');
-      ranks.className = 'okey-gameover-ranks';
-      const order = defter.siralama || [0, 1, 2, 3];
-      for (let i = 0; i < order.length; i++) {
-        const s = order[i];
-        const pill = document.createElement('span');
-        pill.className = i === 0 ? 'okey-rank-pill winner' : 'okey-rank-pill';
-        pill.textContent = `${i + 1}. ${names[s] || `O${s + 1}`}: ${defter.toplamlar[s]}`;
-        ranks.appendChild(pill);
+        return;
       }
-      banner.appendChild(ranks);
 
-      if (!spectator && mySeat === 0 && lobbySeats.every(Boolean)) {
-        const restartBtn = document.createElement('button');
-        restartBtn.type = 'button';
-        restartBtn.className = 'okey-btn okey-btn-primary';
-        restartBtn.textContent = 'Yeni Oyun Başlat';
-        restartBtn.addEventListener('click', () => send({ t: 'okey_start' }));
-        banner.appendChild(restartBtn);
+      case 'moveRackTile': {
+        if (!isPlayerMode()) return;
+        const { fromSlot, toSlot } = intent;
+        if (
+          !Number.isInteger(fromSlot) ||
+          !Number.isInteger(toSlot) ||
+          fromSlot < 0 ||
+          fromSlot >= RACK_SIZE ||
+          toSlot < 0 ||
+          toSlot >= RACK_SIZE ||
+          fromSlot === toSlot
+        ) {
+          return;
+        }
+        if (rackSlots[fromSlot] === null) return;
+        const tmp = rackSlots[toSlot];
+        rackSlots[toSlot] = rackSlots[fromSlot];
+        rackSlots[fromSlot] = tmp;
+        render();
+        return;
       }
-      felt.appendChild(banner);
-    }
 
-    // 2) Masa alanı (karşı + sol/merkez/sağ + benim dizilerim)
-    const arena = document.createElement('div');
-    arena.className = 'okey-arena';
+      case 'discardTile': {
+        if (!isPlayerMode()) return;
+        const ft = getHandMap().get(intent.tasId);
+        if (ft) attemptDiscard(ft);
+        return;
+      }
 
-    // Karşı oyuncu
-    const topZone = document.createElement('div');
-    topZone.className = 'okey-seat-zone okey-seat-top';
-    topZone.appendChild(createPlayerBadge(topSeat, masa, names, false));
-    topZone.appendChild(createMeldsStrip(topSeat, masa, canMeldNow));
-    arena.appendChild(topZone);
+      case 'discardSelected': {
+        if (!isPlayerMode() || selectedIds.size !== 1) return;
+        const singleId = Array.from(selectedIds)[0];
+        const ft = getHandMap().get(singleId);
+        if (ft) attemptDiscard(ft);
+        return;
+      }
 
-    // Orta satır: Sol oyuncu | Merkez (Soldan Al + Deste + Gösterge + At) | Sağ oyuncu
-    const midRow = document.createElement('div');
-    midRow.className = 'okey-arena-mid';
+      case 'meldToTable': {
+        if (!isPlayerMode()) return;
+        const masaDizi = intent.masaDizi;
+        if (!Number.isInteger(masaDizi)) return;
+        if (intent.tasId !== undefined && intent.tasId !== null) {
+          attemptMeldToTable(masaDizi, intent.tasId);
+        } else if (selectedIds.size > 0) {
+          const firstId = Array.from(selectedIds)[0];
+          attemptMeldToTable(masaDizi, firstId);
+        }
+        return;
+      }
 
-    const leftZone = document.createElement('div');
-    leftZone.className = 'okey-seat-zone okey-seat-side';
-    leftZone.appendChild(createPlayerBadge(leftSeat, masa, names, false));
-    leftZone.appendChild(createMeldsStrip(leftSeat, masa, canMeldNow));
-    midRow.appendChild(leftZone);
+      case 'drawDeck': {
+        if (!canDrawNow()) return;
+        sendHamle('DestedenCek');
+        return;
+      }
 
-    // Merkez kümesi
-    const center = document.createElement('div');
-    center.className = 'okey-center-cluster';
+      case 'takeLeft': {
+        if (!canDrawNow() || gorunum.soldan_geri_birakti) return;
+        const leftSeat = (gorunum.oyuncu + 3) % 4;
+        if (!gorunum.masa.son_atiklar[leftSeat]) return;
+        sendHamle('SoldanAl');
+        return;
+      }
 
-    // Sol oyuncunun son atığı (SoldanAl)
-    const leftDiscardBox = document.createElement('div');
-    leftDiscardBox.className = 'okey-pile-box';
-    const leftDiscardSlot = document.createElement('div');
-    leftDiscardSlot.className = 'okey-discard-slot';
-    const leftTopTile = masa.son_atiklar[leftSeat];
-    const canTakeLeft =
-      drawPhase && !spectator && Boolean(leftTopTile) && !gorunum.soldan_geri_birakti;
-
-    if (canTakeLeft) {
-      leftDiscardSlot.classList.add('clickable');
-      leftDiscardSlot.title = 'Soldaki oyuncunun attığı taşı al (bu tur dizide kullanmalısın)';
-      leftDiscardSlot.addEventListener('click', () => sendHamle('SoldanAl'));
-    }
-    if (leftTopTile) {
-      leftDiscardSlot.appendChild(createTileElement(leftTopTile, masa.okey, { size: 'md' }));
-    } else {
-      leftDiscardSlot.textContent = 'Boş';
-    }
-    leftDiscardBox.appendChild(leftDiscardSlot);
-    const leftLbl = document.createElement('span');
-    leftLbl.className = 'okey-pile-label';
-    leftLbl.textContent = canTakeLeft ? 'Soldan Al' : `${names[leftSeat] || 'Sol'} atığı`;
-    leftDiscardBox.appendChild(leftLbl);
-
-    // Geri Bırak düğmesi (yalnız gerektiğinde)
-    if (!spectator && gorunum.soldan_geri_birakabilir) {
-      const returnBtn = document.createElement('button');
-      returnBtn.type = 'button';
-      returnBtn.className = 'okey-btn okey-btn-danger';
-      returnBtn.textContent = 'Geri Bırak (+101)';
-      returnBtn.addEventListener('click', () => {
+      case 'returnLeft': {
+        if (!isPlayerMode() || !gorunum.soldan_geri_birakabilir) return;
         openConfirmModal(
           'Taşı Geri Bırak (+101 Ceza)',
           'Soldan aldığın taşı kullanamadığın için geri bırakırsan +101 ceza alırsın ve desteden çekmen gerekir. Emin misin?',
           'Geri Bırak (+101)',
           () => sendHamle('SoldanGeriBirak')
         );
-      });
-      leftDiscardBox.appendChild(returnBtn);
-    }
-    center.appendChild(leftDiscardBox);
+        return;
+      }
 
-    // Ortadaki Deste (DestedenCek)
-    const deckBox = document.createElement('div');
-    deckBox.className = 'okey-pile-box';
-    const deckBtn = document.createElement('button');
-    deckBtn.type = 'button';
-    deckBtn.className = 'okey-deck-btn';
-    if (drawPhase && !spectator) {
-      deckBtn.classList.add('clickable');
-      deckBtn.title = 'Desteden taş çek';
-      deckBtn.addEventListener('click', () => sendHamle('DestedenCek'));
-    } else {
-      deckBtn.disabled = true;
-    }
-    const deckNum = document.createElement('span');
-    deckNum.textContent = String(masa.deste_sayisi ?? 0);
-    deckBtn.appendChild(deckNum);
-    const deckSub = document.createElement('small');
-    deckSub.textContent = 'Deste';
-    deckBtn.appendChild(deckSub);
-    deckBox.appendChild(deckBtn);
-    const deckLbl = document.createElement('span');
-    deckLbl.className = 'okey-pile-label';
-    deckLbl.textContent = drawPhase && !spectator ? 'Çek (Tıkla)' : 'Deste';
-    deckBox.appendChild(deckLbl);
-    center.appendChild(deckBox);
-
-    // Gösterge taşı
-    const gostBox = document.createElement('div');
-    gostBox.className = 'okey-pile-box';
-    if (Array.isArray(masa.gosterge) && masa.gosterge[1]) {
-      gostBox.appendChild(createGostergeTileElement(masa.gosterge[1]));
-    }
-    const gostLbl = document.createElement('span');
-    gostLbl.className = 'okey-pile-label';
-    gostLbl.textContent = 'Gösterge';
-    gostBox.appendChild(gostLbl);
-    center.appendChild(gostBox);
-
-    // At alanı (benim atığım / sürükle-bırak hedefi)
-    const discardBox = document.createElement('div');
-    discardBox.className = 'okey-pile-box';
-    const discardSlot = document.createElement('div');
-    discardSlot.className = 'okey-discard-slot';
-    if (playPhase && !spectator) {
-      discardSlot.classList.add('drop-ready');
-      discardSlot.title = 'Taş atmak için buraya sürükle (veya ıstakadaki taşa çift tıkla)';
-      discardSlot.addEventListener('dragover', (e) => {
-        if (draggedTileId === null) return;
-        e.preventDefault();
-        e.stopPropagation();
-        discardSlot.classList.add('drop-active');
-      });
-      discardSlot.addEventListener('dragleave', () => {
-        discardSlot.classList.remove('drop-active');
-      });
-      discardSlot.addEventListener('drop', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        discardSlot.classList.remove('drop-active');
-        const id = draggedTileId !== null ? draggedTileId : Number(e.dataTransfer.getData('text/plain'));
-        const handMap = getHandMap();
-        if (Number.isInteger(id) && handMap.has(id)) {
-          attemptDiscard(handMap.get(id));
-        }
-      });
-    }
-    const myTopDiscard = masa.son_atiklar[perspectiveSeat];
-    if (myTopDiscard) {
-      discardSlot.appendChild(createTileElement(myTopDiscard, masa.okey, { size: 'md' }));
-    } else {
-      discardSlot.textContent = playPhase && !spectator ? 'Buraya At' : 'Atık';
-    }
-    discardBox.appendChild(discardSlot);
-    const discardLbl = document.createElement('span');
-    discardLbl.className = 'okey-pile-label';
-    discardLbl.textContent = playPhase && !spectator ? 'At (Sürükle)' : `${names[perspectiveSeat] || 'Atık'} atığı`;
-    discardBox.appendChild(discardLbl);
-    center.appendChild(discardBox);
-
-    midRow.appendChild(center);
-
-    // Sağ oyuncu
-    const rightZone = document.createElement('div');
-    rightZone.className = 'okey-seat-zone okey-seat-side';
-    rightZone.appendChild(createPlayerBadge(rightSeat, masa, names, false));
-    rightZone.appendChild(createMeldsStrip(rightSeat, masa, canMeldNow));
-    midRow.appendChild(rightZone);
-
-    arena.appendChild(midRow);
-
-    // Alt satır: Benim (veya 1. sandalyenin) rozeti ve açılmış dizileri
-    const mineZone = document.createElement('div');
-    mineZone.className = 'okey-seat-zone okey-seat-mine';
-    mineZone.appendChild(createPlayerBadge(perspectiveSeat, masa, names, !spectator));
-    mineZone.appendChild(createMeldsStrip(perspectiveSeat, masa, canMeldNow));
-    arena.appendChild(mineZone);
-
-    felt.appendChild(arena);
-    rootEl.appendChild(felt);
-
-    // İzleyici modunda araç çubuğu ve ıstaka gösterilmez
-    if (spectator) return;
-
-    // 3) Araç çubuğu (Sırala, Grup yap / Aç / Yeni dizi / At)
-    const handMap = getHandMap();
-    const controls = document.createElement('div');
-    controls.className = 'okey-controls-bar';
-
-    const leftBtns = document.createElement('div');
-    leftBtns.className = 'okey-btn-group';
-
-    const seriBtn = document.createElement('button');
-    seriBtn.type = 'button';
-    seriBtn.className = 'okey-btn';
-    seriBtn.textContent = 'Seri diz';
-    seriBtn.addEventListener('click', () => {
-      rackSlots = sortRackAsSeri(gorunum.el, masa.okey);
-      render();
-    });
-    leftBtns.appendChild(seriBtn);
-
-    const ciftBtn = document.createElement('button');
-    ciftBtn.type = 'button';
-    ciftBtn.className = 'okey-btn';
-    ciftBtn.textContent = 'Çift diz';
-    ciftBtn.addEventListener('click', () => {
-      rackSlots = sortRackAsCift(gorunum.el, masa.okey);
-      render();
-    });
-    leftBtns.appendChild(ciftBtn);
-
-    if (selectedIds.size > 0) {
-      const clearSelBtn = document.createElement('button');
-      clearSelBtn.type = 'button';
-      clearSelBtn.className = 'okey-btn';
-      clearSelBtn.textContent = `Seçimi temizle (${selectedIds.size})`;
-      clearSelBtn.addEventListener('click', () => {
-        selectedIds.clear();
+      case 'sortSeri': {
+        if (!isPlayerMode()) return;
+        rackSlots = sortRackAsSeri(gorunum.el, gorunum.masa.okey);
         render();
-      });
-      leftBtns.appendChild(clearSelBtn);
-    }
-    controls.appendChild(leftBtns);
-
-    // Orta: Açma taslağı veya İşleme / Yeni dizi
-    const midBtns = document.createElement('div');
-    midBtns.className = 'okey-btn-group';
-
-    if (!myOpened) {
-      const groupBtn = document.createElement('button');
-      groupBtn.type = 'button';
-      groupBtn.className = 'okey-btn okey-btn-gold';
-      groupBtn.textContent = 'Grup yap';
-      groupBtn.disabled = selectedIds.size < 2;
-      groupBtn.addEventListener('click', handleCreateDraftGroup);
-      midBtns.appendChild(groupBtn);
-
-      // Taslak gruplarını chip olarak göster
-      if (draftGroups.length > 0) {
-        const tray = document.createElement('div');
-        tray.className = 'okey-draft-tray';
-        for (let gi = 0; gi < draftGroups.length; gi++) {
-          const g = draftGroups[gi];
-          const chip = document.createElement('span');
-          chip.className = 'okey-draft-chip';
-          const taslar = g.map((id) => handMap.get(id)?.tas).filter(Boolean);
-          const ev = evalDizi(taslar, masa.okey);
-          const txt = document.createElement('span');
-          txt.textContent =
-            ev && ev.tur === 'Cift'
-              ? `G${gi + 1}: Çift`
-              : `G${gi + 1}: ${ev ? ev.deger : '?'}`;
-          chip.appendChild(txt);
-
-          const rem = document.createElement('button');
-          rem.type = 'button';
-          rem.className = 'okey-draft-remove';
-          rem.textContent = '×';
-          rem.title = 'Grubu boz';
-          rem.addEventListener('click', () => {
-            draftGroups.splice(gi, 1);
-            render();
-          });
-          chip.appendChild(rem);
-          tray.appendChild(chip);
-        }
-        midBtns.appendChild(tray);
+        return;
       }
 
-      const ev = evaluateDraftOpening();
-      if (ev.mode !== 'empty') {
-        const meter = document.createElement('span');
-        meter.className = 'okey-live-meter';
-        if (ev.mode === 'cift') {
-          meter.textContent = ev.reason
-            ? `Çift: ${ev.count}/5 · ${ev.reason}`
-            : `Çift: ${ev.count}/5${ev.meetsThreshold ? ' ✓' : ''}`;
-          if (ev.valid) meter.classList.add('ready');
-          else if (ev.reason) meter.classList.add('warn');
-        } else if (ev.mode === 'seri') {
-          meter.textContent = ev.reason
-            ? `Toplam: ${ev.total}/101 · ${ev.reason}`
-            : `Toplam: ${ev.total}/101${ev.meetsThreshold ? ' ✓' : ''}`;
-          if (ev.valid) meter.classList.add('ready');
-          else if (ev.reason) meter.classList.add('warn');
-        } else {
-          meter.textContent = ev.reason || 'Geçersiz taslak';
-          meter.classList.add('warn');
-        }
-        midBtns.appendChild(meter);
-      } else if (selectedIds.size >= 2) {
-        const selTaslar = Array.from(selectedIds)
-          .map((id) => handMap.get(id)?.tas)
-          .filter(Boolean);
-        const selEv = evalDizi(selTaslar, masa.okey);
-        if (selEv) {
-          const preview = document.createElement('span');
-          preview.className = 'okey-live-meter';
-          preview.textContent =
-            selEv.tur === 'Cift' ? 'Seçili: Çift' : `Seçili: ${selEv.tur} (${selEv.deger})`;
-          midBtns.appendChild(preview);
-        }
+      case 'sortCift': {
+        if (!isPlayerMode()) return;
+        rackSlots = sortRackAsCift(gorunum.el, gorunum.masa.okey);
+        render();
+        return;
       }
 
-      const openBtn = document.createElement('button');
-      openBtn.type = 'button';
-      openBtn.className = 'okey-btn okey-btn-primary';
-      openBtn.textContent = 'Aç';
-      openBtn.disabled = !(playPhase && ev.valid);
-      openBtn.addEventListener('click', handleOpenMelds);
-      midBtns.appendChild(openBtn);
-    } else {
-      if (masa.acilislar[gorunum.oyuncu] === 'SeriVeyaPer') {
-        const newSetBtn = document.createElement('button');
-        newSetBtn.type = 'button';
-        newSetBtn.className = 'okey-btn okey-btn-primary';
-        newSetBtn.textContent = 'Yeni dizi';
-        newSetBtn.disabled = !(playPhase && selectedIds.size >= 3);
-        newSetBtn.addEventListener('click', handleNewMeld);
-        midBtns.appendChild(newSetBtn);
+      case 'clearSelection': {
+        clearSelection();
+        return;
       }
-      const meldTip = document.createElement('span');
-      meldTip.className = 'okey-lobby-note';
-      meldTip.textContent = playPhase
-        ? 'İşlemek için taşı masadaki diziye sürükle (veya seçip diziye tıkla)'
-        : 'Sıra sende değil';
-      midBtns.appendChild(meldTip);
-    }
-    controls.appendChild(midBtns);
 
-    // Sağ: Tek seçili taş varsa hızlı At düğmesi
-    const rightBtns = document.createElement('div');
-    rightBtns.className = 'okey-btn-group';
-    const singleSelectedId = selectedIds.size === 1 ? Array.from(selectedIds)[0] : null;
-    const discardBtn = document.createElement('button');
-    discardBtn.type = 'button';
-    discardBtn.className = 'okey-btn okey-btn-gold';
-    discardBtn.textContent = 'Seçili Taşı At';
-    discardBtn.disabled = !(playPhase && singleSelectedId !== null && handMap.has(singleSelectedId));
-    discardBtn.addEventListener('click', () => {
-      if (singleSelectedId !== null && handMap.has(singleSelectedId)) {
-        attemptDiscard(handMap.get(singleSelectedId));
+      case 'createDraftGroup': {
+        handleCreateDraftGroup();
+        return;
       }
-    });
-    rightBtns.appendChild(discardBtn);
-    controls.appendChild(rightBtns);
 
-    rootEl.appendChild(controls);
-
-    // 4) İki sıralı ahşap ıstaka (sürükle-bırak sıralama, seçim, çift tık atma)
-    const rack = document.createElement('div');
-    rack.className = 'okey-rack';
-
-    for (let r = 0; r < RACK_ROWS; r++) {
-      const rowEl = document.createElement('div');
-      rowEl.className = 'okey-rack-row';
-
-      for (let c = 0; c < RACK_COLS; c++) {
-        const slotIdx = r * RACK_COLS + c;
-        const slotEl = document.createElement('div');
-        slotEl.className = 'okey-rack-slot';
-
-        slotEl.addEventListener('dragover', (e) => {
-          if (draggedTileId === null) return;
-          e.preventDefault();
-          e.stopPropagation();
-          slotEl.classList.add('drop-active');
-        });
-        slotEl.addEventListener('dragleave', () => {
-          slotEl.classList.remove('drop-active');
-        });
-        slotEl.addEventListener('drop', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          slotEl.classList.remove('drop-active');
-          if (
-            draggedTileId === null ||
-            dragSourceSlot < 0 ||
-            dragSourceSlot === slotIdx ||
-            rackSlots[dragSourceSlot] !== draggedTileId
-          ) {
-            return;
-          }
-          const tmp = rackSlots[slotIdx];
-          rackSlots[slotIdx] = rackSlots[dragSourceSlot];
-          rackSlots[dragSourceSlot] = tmp;
-          draggedTileId = null;
-          dragSourceSlot = -1;
+      case 'removeDraftGroup': {
+        if (Number.isInteger(intent.index) && intent.index >= 0 && intent.index < draftGroups.length) {
+          draftGroups.splice(intent.index, 1);
           render();
-        });
-
-        const tasId = rackSlots[slotIdx];
-        if (tasId !== null && handMap.has(tasId)) {
-          const ft = handMap.get(tasId);
-          const draftIdx = findDraftGroupOf(tasId);
-          const isLeftPending =
-            gorunum.soldan_alinan_bekleyen !== null &&
-            gorunum.soldan_alinan_bekleyen !== undefined &&
-            gorunum.soldan_alinan_bekleyen === tasId;
-
-          const tileEl = createTileElement(ft, masa.okey, {
-            size: 'rack',
-            isSelected: selectedIds.has(tasId),
-            draftIndex: draftIdx,
-            isLeftPending,
-          });
-          tileEl.draggable = true;
-
-          tileEl.addEventListener('dragstart', (e) => {
-            draggedTileId = tasId;
-            dragSourceSlot = slotIdx;
-            tileEl.classList.add('tile-dragging');
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', String(tasId));
-          });
-          tileEl.addEventListener('dragend', () => {
-            draggedTileId = null;
-            dragSourceSlot = -1;
-            tileEl.classList.remove('tile-dragging');
-          });
-          tileEl.addEventListener('click', () => {
-            if (draftIdx >= 0) {
-              showToast(`Bu taş G${draftIdx + 1} taslağında; çıkarmak için × simgesine tıkla.`);
-              return;
-            }
-            const now = performance.now();
-            if (lastClickedTileId === tasId && now - lastClickTime < 360) {
-              lastClickedTileId = null;
-              lastClickTime = 0;
-              selectedIds.delete(tasId);
-              if (canPlayNow()) {
-                attemptDiscard(ft);
-              } else {
-                render();
-              }
-              return;
-            }
-            lastClickedTileId = tasId;
-            lastClickTime = now;
-            if (selectedIds.has(tasId)) selectedIds.delete(tasId);
-            else selectedIds.add(tasId);
-            render();
-          });
-
-          slotEl.appendChild(tileEl);
         }
-
-        rowEl.appendChild(slotEl);
+        return;
       }
 
-      rack.appendChild(rowEl);
-    }
+      case 'openMelds': {
+        handleOpenMelds();
+        return;
+      }
 
-    rootEl.appendChild(rack);
+      case 'newMeld': {
+        handleNewMeld();
+        return;
+      }
+
+      case 'toggleScorebook': {
+        scorebookCollapsed = !scorebookCollapsed;
+        render();
+        return;
+      }
+
+      case 'stand': {
+        requestStand();
+        return;
+      }
+
+      case 'stopSpectating': {
+        setSpectating(false);
+        return;
+      }
+
+      case 'restartGame': {
+        if (mySeat === 0 && lobbySeats.every(Boolean)) {
+          send({ t: 'okey_start' });
+        }
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+
+  function hasSelection() {
+    return selectedIds.size > 0;
+  }
+
+  function clearSelection() {
+    if (selectedIds.size === 0) return false;
+    selectedIds.clear();
+    render();
+    return true;
   }
 
   function render() {
+    vmVersion += 1;
     renderScorebook();
+    const vm = buildViewModel();
+    hud.update(vm);
 
-    if (isPlayerMode() || isSpectatorMode()) {
-      renderGame();
-      return;
-    }
-
-    if (mySeat !== null) {
+    if (vm.phase === 'lobby') {
       renderLobby();
       return;
     }
@@ -1970,8 +1628,6 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
   function handleOkeyDurum(msg) {
     if (!msg || !msg.gorunum || !msg.defter) return;
-    draggedTileId = null;
-    dragSourceSlot = -1;
     role = msg.rol || (Array.isArray(msg.gorunum.el) ? 'oyuncu' : 'izleyici');
     gorunum = msg.gorunum;
     defter = msg.defter;
@@ -2041,6 +1697,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
     handleOkeyBitti,
     handleOkeyIptal,
     resetOnDisconnect,
+    buildViewModel,
+    handleIntent,
+    hasSelection,
+    clearSelection,
     hasActiveGame,
     isSpectating: () => spectating,
     setSpectating,

@@ -7,17 +7,18 @@ export const PLAYER_RADIUS = 0.42;
 export const OKEY_TABLE = {
   x: 0,
   z: -2.0,
-  width: 2.2,
-  depth: 2.2,
+  width: 2.8,
+  depth: 2.8,
   height: 0.85,
 };
 
 // 4 sandalye: sunucuyla aynı konum, yön ve kalkış noktası
 export const SEATS = [
-  { index: 0, x: 0, z: -3.65, ry: 0, standX: 0, standZ: -4.55 },
-  { index: 1, x: 1.65, z: -2.0, ry: -Math.PI / 2, standX: 2.55, standZ: -2.0 },
-  { index: 2, x: 0, z: -0.35, ry: Math.PI, standX: 0, standZ: 0.55 },
-  { index: 3, x: -1.65, z: -2.0, ry: Math.PI / 2, standX: -2.55, standZ: -2.0 },
+  // Sıra (kural motoru 0→1→2→3) saat yönünün tersine: sıradaki oyuncu oturanın SAĞINDA.
+  { index: 0, x: 0, z: -4.0, ry: 0, standX: 0, standZ: -4.9 },
+  { index: 1, x: -2.0, z: -2.0, ry: Math.PI / 2, standX: -2.9, standZ: -2.0 },
+  { index: 2, x: 0, z: 0.0, ry: Math.PI, standX: 0, standZ: 0.9 },
+  { index: 3, x: 2.0, z: -2.0, ry: -Math.PI / 2, standX: 2.9, standZ: -2.0 },
 ];
 
 // Köşedeki semaver tezgâhı
@@ -54,7 +55,7 @@ export const TREES = [
 
 // AABB çarpışma kutuları
 export const BOX_COLLIDERS = [
-  { x: OKEY_TABLE.x, z: OKEY_TABLE.z, halfW: 1.2, halfD: 1.2 },
+  { x: OKEY_TABLE.x, z: OKEY_TABLE.z, halfW: 1.5, halfD: 1.5 },
   { x: SEMAVER_COUNTER.x, z: SEMAVER_COUNTER.z, halfW: 1.9, halfD: 0.75 },
 ];
 

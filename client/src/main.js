@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
 import { INTERACT, OKEY_TABLE, SEATS } from './constants.js';
 import { createNetClient } from './net.js';
+import { createOkeyTable3D } from './okey-table3d.js';
+import { TABLE_Y, getSeatedCameraPose } from './okey-tiles.js';
 import { createOkeyUI } from './okey-ui.js';
 import { createTeaFlightManager } from './tea.js';
 import { createUI } from './ui.js';
@@ -29,7 +31,7 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 120);
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -37,7 +39,7 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 container.appendChild(renderer.domElement);
 
-buildWorld(scene);
+const world = buildWorld(scene);
 const teaFlights = createTeaFlightManager(scene);
 
 // --- Oyun Durumu ---
@@ -75,23 +77,46 @@ let activeCamDist = 8.4;
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
 const camTarget = new THREE.Vector3(OKEY_TABLE.x, 1.1, OKEY_TABLE.z);
 const desiredLookAt = new THREE.Vector3();
+const desiredCamPos = new THREE.Vector3();
+const seatedCamPos = new THREE.Vector3();
+const seatedLookAt = new THREE.Vector3();
+const camForward = new THREE.Vector3();
+const camRight = new THREE.Vector3();
+const camUp = new THREE.Vector3(0, 1, 0);
+
+let parallaxX = 0;
+let parallaxY = 0;
+
+let table3d = null;
 
 renderer.domElement.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
+  const me = myId ? players.get(myId) : null;
+  // Oturmuşken kamera fareyle dönmez; okey nesnesi üstünde de kamera sürüklemesi başlamaz
+  if (me && me.seat !== null) return;
+  if (table3d && table3d.pick(e.clientX, e.clientY) !== null) return;
   isDragging = true;
   lastMouseX = e.clientX;
   lastMouseY = e.clientY;
 });
 
 window.addEventListener('mousemove', (e) => {
-  if (!isDragging) return;
-  const dx = e.clientX - lastMouseX;
-  const dy = e.clientY - lastMouseY;
-  lastMouseX = e.clientX;
-  lastMouseY = e.clientY;
+  if (isDragging) {
+    const dx = e.clientX - lastMouseX;
+    const dy = e.clientY - lastMouseY;
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
 
-  camYaw -= dx * 0.006;
-  camPitch = clamp(camPitch + dy * 0.005, 0.22, 1.15);
+    camYaw -= dx * 0.006;
+    camPitch = clamp(camPitch + dy * 0.005, 0.22, 1.15);
+    return;
+  }
+
+  // Oturmuşken hafif parallax (kamera dönmez)
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  parallaxX = clamp((e.clientX / w) * 2 - 1, -1, 1);
+  parallaxY = clamp(-((e.clientY / h) * 2 - 1), -1, 1);
 });
 
 window.addEventListener('mouseup', () => {
@@ -101,6 +126,8 @@ window.addEventListener('mouseup', () => {
 renderer.domElement.addEventListener(
   'wheel',
   (e) => {
+    const me = myId ? players.get(myId) : null;
+    if (me && me.seat !== null) return;
     e.preventDefault();
     camDistance = clamp(camDistance + e.deltaY * 0.005, 4.5, 14.0);
   },
@@ -116,6 +143,7 @@ window.addEventListener('resize', () => {
 window.addEventListener('blur', () => {
   keys.clear();
   isDragging = false;
+  table3d?.cancelDrag();
 });
 
 // --- Oyuncu Yönetimi ---
@@ -202,6 +230,13 @@ const okeyUI = createOkeyUI({
   send: (payload) => net.send(payload),
   showToast: (message, variant) => ui.showToast(message, variant),
   onStand: () => net.send({ t: 'stand' }),
+});
+
+table3d = createOkeyTable3D({
+  scene,
+  camera,
+  domElement: renderer.domElement,
+  onIntent: (intent) => okeyUI.handleIntent(intent),
 });
 
 window.addEventListener('focus', () => {
@@ -440,6 +475,13 @@ window.addEventListener('keydown', (e) => {
     if (e.code === 'Escape' && okeyUI.closeModal()) {
       return;
     }
+    if (e.code === 'Escape' && table3d && table3d.cancelDrag()) {
+      return;
+    }
+    if (e.code === 'Escape' && okeyUI.hasSelection()) {
+      okeyUI.clearSelection();
+      return;
+    }
     if (okeyUI.isSpectating()) {
       okeyUI.setSpectating(false);
       return;
@@ -653,6 +695,7 @@ function updateInteractions(me) {
 
 function updateCamera(me, dt) {
   const damp = 1 - Math.exp(-8 * dt);
+  let targetFov = 55;
 
   if (!me) {
     // Giriş ekranı arkasında yavaş dönen manzara kamerası
@@ -660,23 +703,58 @@ function updateCamera(me, dt) {
     desiredLookAt.set(OKEY_TABLE.x, 1.2, OKEY_TABLE.z);
     camTarget.lerp(desiredLookAt, damp);
     activeCamDist += (11.5 - activeCamDist) * damp;
+
+    const horizDist = Math.cos(camPitch) * activeCamDist;
+    desiredCamPos.set(
+      camTarget.x + Math.sin(camYaw) * horizDist,
+      camTarget.y + Math.sin(camPitch) * activeCamDist,
+      camTarget.z + Math.cos(camYaw) * horizDist
+    );
+    camera.position.copy(desiredCamPos);
   } else if (me.seat !== null) {
-    // Oturunca kamera okey masasına yaklaşır
-    desiredLookAt.set(OKEY_TABLE.x, 1.05, OKEY_TABLE.z);
+    // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)
+    targetFov = 62;
+    getSeatedCameraPose(me.seat, seatedCamPos, seatedLookAt);
+    camForward.subVectors(seatedLookAt, seatedCamPos).normalize();
+    camRight.crossVectors(camForward, camUp).normalize();
+    desiredCamPos.copy(seatedCamPos).addScaledVector(camRight, parallaxX * 0.025);
+    desiredCamPos.y += parallaxY * 0.015;
+
+    camera.position.lerp(desiredCamPos, damp);
+    camTarget.lerp(seatedLookAt, damp);
+  } else if (okeyUI.isSpectating()) {
+    // İzleyici kamerası: masaya ~45° yukarıdan bakar
+    const specPitch = Math.PI / 4;
+    const specDist = 3.3;
+    desiredLookAt.set(OKEY_TABLE.x, TABLE_Y, OKEY_TABLE.z);
     camTarget.lerp(desiredLookAt, damp);
-    activeCamDist += (4.6 - activeCamDist) * damp;
+    const specHoriz = Math.cos(specPitch) * specDist;
+    desiredCamPos.set(
+      camTarget.x + Math.sin(camYaw) * specHoriz,
+      camTarget.y + Math.sin(specPitch) * specDist,
+      camTarget.z + Math.cos(camYaw) * specHoriz
+    );
+    camera.position.lerp(desiredCamPos, damp);
   } else {
+    // Ayakta yürürken normal takip kamerası
     desiredLookAt.set(me.x, 1.35, me.z);
     camTarget.lerp(desiredLookAt, damp);
     activeCamDist += (camDistance - activeCamDist) * damp;
+
+    const horizDist = Math.cos(camPitch) * activeCamDist;
+    desiredCamPos.set(
+      camTarget.x + Math.sin(camYaw) * horizDist,
+      camTarget.y + Math.sin(camPitch) * activeCamDist,
+      camTarget.z + Math.cos(camYaw) * horizDist
+    );
+    camera.position.lerp(desiredCamPos, damp);
   }
 
-  const horizDist = Math.cos(camPitch) * activeCamDist;
-  const camX = camTarget.x + Math.sin(camYaw) * horizDist;
-  const camY = camTarget.y + Math.sin(camPitch) * activeCamDist;
-  const camZ = camTarget.z + Math.cos(camYaw) * horizDist;
+  if (Math.abs(camera.fov - targetFov) > 0.02) {
+    camera.fov += (targetFov - camera.fov) * damp;
+    camera.updateProjectionMatrix();
+  }
 
-  camera.position.set(camX, camY, camZ);
   camera.lookAt(camTarget);
 }
 
@@ -704,10 +782,20 @@ function animate(now) {
 
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
+    // Otururken kendi avatarım birinci şahıs kamerasını kapatmasın diye gizlenir
+    p.avatar.group.visible = !(p.id === myId && p.seat !== null);
     p.avatar.update(dt, p.anim, p.speed);
   }
 
   updateInteractions(me);
+
+  const okeyVm = okeyUI.buildViewModel();
+  world.setOkeyDecorVisible(!okeyVm.hasActiveGame);
+  if (table3d) {
+    table3d.setSeatedView(Boolean(me && me.seat !== null));
+    table3d.update(okeyVm, dt);
+  }
+
   teaFlights.update(dt, getAvatarById);
   updateCamera(me, dt);
 

@@ -38,7 +38,7 @@ await Promise.all([...P, izci].map((c) => c.ready));
 await sleep(400);
 // Sunucudaki SEATS stand_x/stand_z (server-rs/src/world.rs); izleyici masanın yanında durur.
 // Masa kutusu düz yolu kestiği için yol noktalarıyla etrafından dolaşılır.
-const YOL = [[[-3.5, 1.5], [-3.5, -4.55], [0, -4.55]], [[2.55, 1.5], [2.55, -2.0]], [[0, 0.55]], [[-2.55, 1.5], [-2.55, -2.0]], [[1.5, 0.6]]];
+const YOL = [[[-3.8, 1.5], [-3.8, -4.9], [0, -4.9]], [[-2.9, 1.5], [-2.9, -2.0]], [[0, 0.9]], [[2.9, 1.5], [2.9, -2.0]], [[1.5, 0.6]]];
 await Promise.all([...P, izci].map(async (c, i) => { for (const [x, z] of YOL[i]) await c.walk(x, z); }));
 await sleep(200);
 
