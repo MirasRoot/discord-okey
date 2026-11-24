@@ -9,9 +9,13 @@ export const TILE_H = 0.100;
 export const TILE_D = 0.026;
 
 export const RACK_ROWS = 2;
-export const RACK_COLS = 13;
+// 2x15 = 30 yuva: 22 taşta pereler arasına ~8 boşluk kalır (Miraç 11-24: 13 sütun dardı)
+export const RACK_COLS = 15;
 export const RACK_SIZE = RACK_ROWS * RACK_COLS;
 export const RACK_PITCH = 0.080;
+// Istaka gövde boyu: yuvalar + iki uçta 4 cm pay (13 sütunda 1.12 m idi)
+export const RACK_LEN = RACK_COLS * RACK_PITCH + 0.08;
+export const RACK_HALF_W = RACK_LEN / 2;
 export const RACK_TOP_Y = 0.030;
 export const RACK_TILT_X = -12 * (Math.PI / 180);
 
@@ -70,7 +74,7 @@ export function seatGroupRotationY(seatIndex) {
 export function slotPos(index, outVec = new THREE.Vector3()) {
   const col = index % RACK_COLS;
   const row = Math.floor(index / RACK_COLS);
-  const x = (col - 6) * RACK_PITCH;
+  const x = (col - (RACK_COLS - 1) / 2) * RACK_PITCH;
   const z = RACK_FRONT_Z - row * RACK_ROW_STEP;
   const y = RACK_TOP_Y + TILE_H * 0.5 + row * 0.035;
   return outVec.set(x, y, z);
@@ -901,15 +905,15 @@ function createWoodTextures() {
   map.colorSpace = THREE.SRGBColorSpace;
   map.wrapS = THREE.RepeatWrapping;
   map.wrapT = THREE.RepeatWrapping;
-  // Yan duvar UV'leri metre cinsinden (ExtrudeGeometry): profil ~0.23 m, boy 1.12 m
-  map.repeat.set(2.2, 0.85);
+  // Yan duvar UV'leri metre cinsinden (ExtrudeGeometry): profil ~0.23 m, boy RACK_LEN
+  map.repeat.set(2.2 * (RACK_LEN / 1.12), 0.85);
   map.anisotropy = 4;
 
   const bumpMap = new THREE.CanvasTexture(canvas);
   bumpMap.colorSpace = THREE.NoColorSpace;
   bumpMap.wrapS = THREE.RepeatWrapping;
   bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.repeat.set(2.2, 0.85);
+  bumpMap.repeat.set(2.2 * (RACK_LEN / 1.12), 0.85);
   bumpMap.anisotropy = 4;
 
   return { map, bumpMap };
@@ -942,7 +946,7 @@ function getRackGeometry() {
   shape.moveTo(P[0][0], P[0][1]);
   for (let i = 1; i < P.length; i++) shape.lineTo(P[i][0], P[i][1]);
   shape.closePath();
-  const len = 1.12;
+  const len = RACK_LEN;
   const geo = new THREE.ExtrudeGeometry(shape, {
     depth: len,
     bevelEnabled: true,

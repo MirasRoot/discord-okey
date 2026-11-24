@@ -10,6 +10,7 @@ import {
   PILE_SCALE,
   RACK_COLS,
   RACK_FRONT_Z,
+  RACK_HALF_W,
   RACK_SIZE,
   RACK_TILT_X,
   TABLE_HALF,
@@ -473,7 +474,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     });
   }
 
-  // --- Kendi Istaka Havuzu ve 26 Görünmez Yuva ---
+  // --- Kendi Istaka Havuzu ve RACK_SIZE Görünmez Yuva ---
   const myRackGroup = new THREE.Group();
   const rackTilePool = new Map(); // tasId -> { mesh, hitBox, slot }
   const slotPlanes = [];
@@ -780,7 +781,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   function findNearestRackSlot(localPt) {
     // Istaka bölgesinin dışındaysa slot eşleştirme yapma
     if (
-      Math.abs(localPt.x) > 0.64 ||
+      Math.abs(localPt.x) > RACK_HALF_W + 0.08 ||
       localPt.z < RACK_FRONT_Z - 0.30 ||
       localPt.z > RACK_FRONT_Z + 0.22
     ) {

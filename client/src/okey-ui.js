@@ -4,9 +4,8 @@
 
 import { createOkeyHUD } from './okey-hud.js';
 
-const RACK_ROWS = 2;
-const RACK_COLS = 13;
-const RACK_SIZE = RACK_ROWS * RACK_COLS; // 26 yuva (en fazla 22 taş + düzenleme boşlukları)
+// Istaka boyutu tek kaynaktan (2x15 = 30 yuva; en fazla 22 taş + düzenleme boşlukları)
+import { RACK_COLS, RACK_SIZE } from './okey-tiles.js';
 const MAX_MULTI_MELD = 10;
 const MELD_SEND_INTERVAL_MS = 80;
 
@@ -226,7 +225,7 @@ function orderTableMeldTiles(md, okey) {
   return ordered;
 }
 
-// Grupları 2x13=26 yuvaya yerleştirir; sığarsa gruplar arasına 1 boşluk koyar
+// Grupları 2xRACK_COLS yuvaya yerleştirir; sığarsa gruplar arasına 1 boşluk koyar
 function placeGroupsIntoRack(groups) {
   const slots = new Array(RACK_SIZE).fill(null);
   const flatCount = groups.reduce((acc, g) => acc + g.length, 0);
@@ -590,8 +589,12 @@ export function createOkeyUI({ send, showToast, onStand }) {
       rackSlots = new Array(RACK_SIZE).fill(null);
       // İlk dağıtımda 2 sıraya dengeli yerleştir (üst sıra en fazla 11, alt sıra kalan)
       const firstRowCount = Math.min(11, Math.ceil(handTiles.length / 2));
+      const secondRowCount = handTiles.length - firstRowCount;
+      // Rakip ıstakaları gibi ortalı: sağda/solda eşit boş yuva kalır
+      const row0Start = Math.max(0, Math.floor((RACK_COLS - firstRowCount) / 2));
+      const row1Start = Math.max(0, Math.floor((RACK_COLS - secondRowCount) / 2));
       for (let i = 0; i < handTiles.length; i++) {
-        const slotIdx = i < firstRowCount ? i : RACK_COLS + (i - firstRowCount);
+        const slotIdx = i < firstRowCount ? row0Start + i : RACK_COLS + row1Start + (i - firstRowCount);
         if (slotIdx < RACK_SIZE) {
           rackSlots[slotIdx] = handTiles[i].id;
         }
