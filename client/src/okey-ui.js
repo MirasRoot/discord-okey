@@ -412,6 +412,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
   // İstemci tarafı ıstaka ve açma taslağı durumu
   let rackSlots = new Array(RACK_SIZE).fill(null); // TasId | null
   let lastHandKey = '';
+  let activeHandKey = '';
   // Desteden/soldan sürükle-bırak ile çekilen taşın hedef yuvası.
   // { slot, tasId (soldan alınırken bilinir, desteden null), handIds (çekme anındaki el), at }
   let pendingDrawTarget = null;
@@ -465,6 +466,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     spectating = false;
     rackSlots = new Array(RACK_SIZE).fill(null);
     lastHandKey = '';
+    activeHandKey = '';
     pendingDrawTarget = null;
     lastClickedTileId = null;
     lastClickTime = 0;
@@ -1407,6 +1409,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
     return {
       version: vmVersion,
+      handKey: active ? activeHandKey : '',
       phase,
       hasActiveGame: active,
       mySeat,
@@ -1491,19 +1494,20 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
       case 'moveRackTile': {
         if (!isPlayerMode()) return;
-        const { fromSlot, toSlot } = intent;
+        const { tasId, toSlot } = intent;
         if (
-          !Number.isInteger(fromSlot) ||
+          tasId === null ||
+          tasId === undefined ||
           !Number.isInteger(toSlot) ||
-          fromSlot < 0 ||
-          fromSlot >= RACK_SIZE ||
           toSlot < 0 ||
-          toSlot >= RACK_SIZE ||
-          fromSlot === toSlot
+          toSlot >= RACK_SIZE
         ) {
           return;
         }
-        if (rackSlots[fromSlot] === null) return;
+        const fromSlot = rackSlots.indexOf(tasId);
+        if (fromSlot === -1 || fromSlot === toSlot) {
+          return;
+        }
         const tmp = rackSlots[toSlot];
         rackSlots[toSlot] = rackSlots[fromSlot];
         rackSlots[fromSlot] = tmp;
@@ -1683,6 +1687,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
         gorunum = null;
         defter = null;
         gameOverInfo = null;
+        activeHandKey = '';
       }
     }
 
@@ -1698,12 +1703,24 @@ export function createOkeyUI({ send, showToast, onStand }) {
       gameOverInfo = null;
     }
 
-    if (role === 'oyuncu' && Array.isArray(gorunum.el)) {
-      const masa = gorunum.masa;
+    const masa = gorunum.masa;
+    if (masa) {
       const gId = Array.isArray(masa.gosterge) ? masa.gosterge[0] : -1;
       const statusFlag = masa.durum === 'DevamEdiyor' ? 'A' : 'B';
-      const handKey = `${defter.el_gecmisi.length}:${statusFlag}:${gId}`;
-      syncRackWithHand(gorunum.el, handKey);
+      const gecmisLen = Array.isArray(defter.el_gecmisi) ? defter.el_gecmisi.length : 0;
+      const aktifEl = defter.aktif_el_no ?? 0;
+      const tamamlananEl = defter.tamamlanan_el ?? 0;
+
+      if (masa.durum === 'DevamEdiyor') {
+        activeHandKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${gId}`;
+      } else if (!activeHandKey) {
+        activeHandKey = `B:${aktifEl}:${tamamlananEl}:${gecmisLen}:${gId}`;
+      }
+
+      if (role === 'oyuncu' && Array.isArray(gorunum.el)) {
+        const handKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${statusFlag}:${gId}`;
+        syncRackWithHand(gorunum.el, handKey);
+      }
     }
 
     render();

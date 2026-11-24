@@ -54,7 +54,7 @@ const DECK_LAYERS_PER_COLUMN = 6;
 const MAX_DECK_STACK = DECK_LAYERS_PER_COLUMN * 2;
 const GOSTERGE_SCALE = 1.3;
 const DRAG_THRESHOLD_PX = 6;
-const DRAG_HOLD_MS = 150;
+const LAMP_INTENSITY = 2.4;
 
 // Her karede yeni nesne üretmemek için paylaşılan çalışma değişkenleri
 const _raycaster = new THREE.Raycaster();
@@ -266,6 +266,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   let seatedView = false;
   let lastVm = null;
   let lastVersion = -1;
+  let lastHandKey = '';
   let currentMySeatParent = -1;
 
   installSoundUnlock();
@@ -276,8 +277,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
 
   // Masanın üstünde ılık kahvehane lambası: yumuşak gölgeler yalnız masa çevresinde (1024 harita)
   // Menzil 2.5 m: ışık masa ve ıstakalarda kalır, zemine/sandalyelere ulaşmaz (dünyanın geri kalanı aynı)
-  const lamp = new THREE.SpotLight(0xffd6a0, 2.4, 2.5, 0.7, 0.75, 2);
-  lamp.position.set(0, 1.75, 0.05);
+  // Kalıcı olarak scene'de kalır; oyun yokken intensity = 0, castShadow sabit (shader derleme takılması yok)
+  const lamp = new THREE.SpotLight(0xffd6a0, 0, 2.5, 0.7, 0.75, 2);
+  lamp.position.set(OKEY_TABLE.x, TABLE_Y + 1.75, OKEY_TABLE.z + 0.05);
   lamp.castShadow = true;
   lamp.shadow.mapSize.set(1024, 1024);
   lamp.shadow.camera.near = 0.6;
@@ -285,8 +287,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   lamp.shadow.bias = -0.0004;
   lamp.shadow.normalBias = 0.006;
   const lampTarget = new THREE.Object3D();
-  group.add(lamp);
-  group.add(lampTarget);
+  lampTarget.position.set(OKEY_TABLE.x, TABLE_Y, OKEY_TABLE.z);
+  scene.add(lamp);
+  scene.add(lampTarget);
   lamp.target = lampTarget;
   let shadowsReduced = false;
   let perfEma = 1 / 60;
@@ -372,7 +375,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   const tileGeo = getTileGeometry();
   const backMat = getTileMaterial('back');
   const stackMat = getTileMaterial('stack');
-  lampTarget.position.set(0, 0, 0);
 
   // --- 4 Koltuk Grubu ---
   const seatNodes = [];
@@ -575,8 +577,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
 
   // Masa dizileri havuzu + vurgu kutuları
   const meldTilePool = new Map(); // tasId -> Mesh
-  let meldHitBoxes = []; // { hitBox, trayMesh, masaDizi, canAccept }
+  let meldHitBoxes = []; // { hitBox, trayMesh, masaDizi, canAccept, isCift }
   let meldTrayGeos = [];
+  let lastMeldSig = '';
 
   // Raycast hedefleri (vm güncellendiğinde yenilenir)
   let pickTargets = [];
@@ -588,21 +591,26 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     mode: 'IDLE', // 'IDLE' | 'PRESSED' | 'DRAGGING'
     source: null,
     pointerId: -1,
+    captured: false,
     startX: 0,
     startY: 0,
     hit: null,
     tasId: null,
-    fromSlot: -1,
-    holdTimer: null,
     hoverSlot: -1,
     hoverMeldIdx: -1,
     hoverDiscard: false,
   };
 
-  function clearHoldTimer() {
-    if (drag.holdTimer !== null) {
-      clearTimeout(drag.holdTimer);
-      drag.holdTimer = null;
+  function releasePointerCaptureIfHeld() {
+    if (!drag.captured || drag.pointerId < 0) return;
+    const pid = drag.pointerId;
+    drag.captured = false;
+    try {
+      if (domElement.releasePointerCapture) {
+        domElement.releasePointerCapture(pid);
+      }
+    } catch {
+      // ignore if capture was already released
     }
   }
 
@@ -678,16 +686,15 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   }
 
   function resetDragState() {
+    releasePointerCaptureIfHeld();
     drag.mode = 'IDLE';
     drag.source = null;
     drag.pointerId = -1;
     drag.hit = null;
     drag.tasId = null;
-    drag.fromSlot = -1;
   }
 
   function cancelDrag() {
-    clearHoldTimer();
     const wasDragging = drag.mode === 'DRAGGING';
     const prevTasId = drag.source === 'rack' ? drag.tasId : null;
     resetDragState();
@@ -734,16 +741,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     if (drag.mode !== 'PRESSED' || !drag.hit) return;
     const source = dragSourceOf(drag.hit);
     if (!source || !lastVm || lastVm.mySeat === null) return;
-    clearHoldTimer();
 
     if (source === 'rack') {
       drag.tasId = drag.hit.tasId;
-      drag.fromSlot = drag.hit.slot;
       setHoverTile(null);
       playOkeySound('select', { volume: 0.7 });
     } else {
       drag.tasId = null;
-      drag.fromSlot = -1;
       const seatGroup = seatNodes[lastVm.mySeat].seatGroup;
       if (source === 'deck') {
         seatGroup.add(deckGhost);
@@ -867,6 +871,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   }
 
   function onPointerDown(e) {
+    if (drag.mode !== 'IDLE' || !e.isPrimary) return;
     if (!lastVm || lastVm.phase !== 'game') return;
 
     if (e.button === 2) {
@@ -879,27 +884,29 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     const hit = pick(e.clientX, e.clientY);
     if (!hit) return;
 
-    clearHoldTimer();
     hideGhosts();
     drag.mode = 'PRESSED';
     drag.source = null;
     drag.pointerId = e.pointerId;
+    drag.captured = false;
     drag.startX = e.clientX;
     drag.startY = e.clientY;
     drag.hit = hit;
     drag.tasId = hit.hitKind === 'rackTile' ? hit.tasId : null;
-    drag.fromSlot = hit.hitKind === 'rackTile' ? hit.slot : -1;
 
-    if (hit.hitKind === 'rackTile') {
-      drag.holdTimer = setTimeout(() => {
-        drag.holdTimer = null;
-        beginDragging();
-      }, DRAG_HOLD_MS);
+    if (dragSourceOf(hit) && domElement.setPointerCapture) {
+      try {
+        domElement.setPointerCapture(e.pointerId);
+        drag.captured = true;
+      } catch {
+        drag.captured = false;
+      }
     }
   }
 
   function onPointerMove(e) {
     if (drag.mode === 'IDLE') {
+      if (!e.isPrimary) return;
       if (lastVm && lastVm.phase === 'game' && seatedView) {
         const hit = pick(e.clientX, e.clientY);
         setHoverTile(hit && hit.hitKind === 'rackTile' ? hit.tasId : null);
@@ -932,13 +939,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
 
   function onPointerUp(e) {
     if (drag.mode === 'IDLE' || e.pointerId !== drag.pointerId) return;
-    clearHoldTimer();
 
     const mode = drag.mode;
     const source = drag.source;
     const hit = drag.hit;
     const tasId = drag.tasId;
-    const fromSlot = drag.fromSlot;
     const hoverMeldIdx = drag.hoverMeldIdx;
     const hoverDiscard = drag.hoverDiscard;
     const hoverSlot = drag.hoverSlot;
@@ -1000,13 +1005,17 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
         onIntent?.({ type: 'meldToTable', masaDizi: hoverMeldIdx, tasId });
       } else if (hoverDiscard) {
         onIntent?.({ type: 'discardTile', tasId });
-      } else if (hoverSlot >= 0 && hoverSlot !== fromSlot) {
-        onIntent?.({ type: 'moveRackTile', fromSlot, toSlot: hoverSlot });
+      } else if (hoverSlot >= 0) {
+        const entry = rackTilePool.get(tasId);
+        if (!entry || hoverSlot !== entry.slot) {
+          onIntent?.({ type: 'moveRackTile', tasId, toSlot: hoverSlot });
+        }
       }
     }
   }
 
-  function onPointerCancel() {
+  function onPointerCancel(e) {
+    if (drag.mode === 'IDLE' || e.pointerId !== drag.pointerId) return;
     cancelDrag();
   }
 
@@ -1037,6 +1046,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
       meldTrayGeos[i].dispose();
     }
     meldTrayGeos = [];
+    lastMeldSig = '';
   }
 
   function updateOpponentRack(node, count, showBacks) {
@@ -1473,7 +1483,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
           canAccept,
         };
         seatNode.meldsGroup.add(hitBox);
-        meldHitBoxes.push({ hitBox, trayMesh, masaDizi: md.indeks, canAccept });
+        meldHitBoxes.push({ hitBox, trayMesh, masaDizi: md.indeks, canAccept, isCift });
 
         // Dizi içindeki taşlar (orderTableMeldTiles sırası)
         const tiles = md.ordered;
@@ -1539,12 +1549,43 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   }
 
   function updateMelds(vm) {
+    const meldler = Array.isArray(vm.meldler) ? vm.meldler : [];
+    const okeySig = vm.okey ? `${vm.okey.renk}:${vm.okey.sayi}` : '';
+    let meldSig = okeySig;
+    for (let i = 0; i < meldler.length; i++) {
+      const raw = meldler[i];
+      if (!raw || !Number.isInteger(raw.sahip) || raw.sahip < 0 || raw.sahip >= 4) continue;
+      const tur = raw.dizi ? raw.dizi.tur : '';
+      meldSig += `|${raw.indeks},${raw.sahip},${tur}:`;
+      const items = Array.isArray(raw.ordered) ? raw.ordered : raw.taslar || [];
+      for (let j = 0; j < items.length; j++) {
+        const { ft, rep } = normalizeMeldItem(items[j]);
+        if (!ft) continue;
+        meldSig += rep ? `${ft.id}@${rep.renk}${rep.sayi},` : `${ft.id},`;
+      }
+    }
+
+    if (meldSig === lastMeldSig) {
+      for (let i = 0; i < meldHitBoxes.length; i++) {
+        const m = meldHitBoxes[i];
+        const canAccept = Boolean(vm.canMeld && !m.isCift);
+        if (m.canAccept !== canAccept) {
+          m.canAccept = canAccept;
+          m.hitBox.userData.canAccept = canAccept;
+          if (drag.hoverMeldIdx !== m.masaDizi) {
+            m.trayMesh.material = canAccept ? meldTrayAcceptMat : meldTrayNormalMat;
+          }
+        }
+      }
+      return;
+    }
+
     clearMelds();
+    lastMeldSig = meldSig;
     meldNewCount = 0;
 
     const activeMeldTileIds = new Set();
     const bySeat = [[], [], [], []];
-    const meldler = Array.isArray(vm.meldler) ? vm.meldler : [];
     for (let i = 0; i < meldler.length; i++) {
       const raw = meldler[i];
       if (!raw || !Number.isInteger(raw.sahip) || raw.sahip < 0 || raw.sahip >= 4) continue;
@@ -1689,9 +1730,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     }
   }
 
-  function clearBoard() {
+  function resetHandState() {
     cancelDrag();
-    group.visible = false;
     clearMelds();
     for (const entry of rackTilePool.values()) {
       disposeTileProxy(entry.mesh);
@@ -1704,35 +1744,56 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     for (const f of flyers) disposeTileProxy(f);
     flyers.clear();
     hideGhosts();
+    if (leftGhost) {
+      tileRender.untrack(leftGhost);
+      leftGhost = null;
+      leftGhostId = null;
+    }
     motion.clear();
     departed.clear();
     pendingDrop.active = false;
     hoverTasId = null;
     prev.valid = false;
-    tileRender.sync();
-    leftLabel.sprite.visible = false;
-    leftLabelIdle.sprite.visible = false;
-    discardLabel.sprite.visible = false;
-    gostergeLabel.sprite.visible = false;
+    prev.deck = 0;
     for (let s = 0; s < 4; s++) {
+      prev.hand[s] = 0;
+      prev.discardCount[s] = 0;
+      prev.topId[s] = null;
+      takenTop[s] = null;
+      takenTopFt[s] = null;
       const node = seatNodes[s];
       node.oppTiles.count = 0;
       node.oppTiles.instanceMatrix.needsUpdate = true;
       node.discardUnderStack.count = 0;
       node.discardUnderStack.instanceMatrix.needsUpdate = true;
       node.discardGlow.visible = false;
-      node.dropZone.visible = false;
       if (node.discardTopMesh) {
         disposeTileProxy(node.discardTopMesh);
         node.discardTopMesh = null;
         node.discardTopKey = '';
         node.discardTopId = null;
+        node.discardTopFt = null;
       }
     }
     if (gostergeMesh) {
       disposeTileProxy(gostergeMesh);
       gostergeMesh = null;
       lastGostergeKey = '';
+    }
+  }
+
+  function clearBoard() {
+    resetHandState();
+    lastHandKey = '';
+    group.visible = false;
+    lamp.intensity = 0;
+    tileRender.sync();
+    leftLabel.sprite.visible = false;
+    leftLabelIdle.sprite.visible = false;
+    discardLabel.sprite.visible = false;
+    gostergeLabel.sprite.visible = false;
+    for (let s = 0; s < 4; s++) {
+      seatNodes[s].dropZone.visible = false;
     }
     pickTargets = [];
     acceptMeldTargets = [];
@@ -1782,11 +1843,20 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
 
   function applyViewModel(vm) {
     const isGame = vm.phase === 'game';
+    const nextHandKey = vm.handKey || '';
+    if (nextHandKey !== lastHandKey) {
+      resetHandState();
+      lastHandKey = nextHandKey;
+    }
+
     departed.clear();
     for (let s = 0; s < 4; s++) {
       takenTop[s] = null;
       takenTopFt[s] = null;
     }
+
+    // Deste ve gösterge önce güncellenir: yeni el dağıtımı destenin gerçek tepesinden başlar
+    updateCenter(vm);
 
     // 4 koltuk: rakip sırtları, atık yığınları, atık bırakma bölgesi, isim etiketleri
     for (let s = 0; s < 4; s++) {
@@ -1832,7 +1902,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     }
 
     updateMelds(vm);
-    updateCenter(vm);
     updatePileLabels(vm);
     rebuildPickTargets(vm);
 
@@ -1872,11 +1941,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
       if (group.visible) {
         clearBoard();
       }
+      lamp.intensity = 0;
       lastVersion = vm ? vm.version : -1;
       return;
     }
 
     group.visible = true;
+    lamp.intensity = LAMP_INTENSITY;
     animatePulse(_dt);
     if (vm.version !== lastVersion) {
       lastVersion = vm.version;
@@ -1945,7 +2016,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
     window.removeEventListener('pointercancel', onPointerCancel);
 
     tileRender.dispose();
-    group.remove(lamp);
+    scene.remove(lamp);
+    scene.remove(lampTarget);
     lamp.dispose();
     discardHitGeo.dispose();
     dropZoneGeo.dispose();

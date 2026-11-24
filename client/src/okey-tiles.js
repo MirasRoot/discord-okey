@@ -212,11 +212,11 @@ export function getTileMaterial(kind = 'body') {
   } else if (kind === 'stack') {
     mat = getTileMaterial('body');
   } else if (kind === 'rackWood') {
-    const tex = createWoodTexture();
+    const { map, bumpMap } = createWoodTextures();
     mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      map: tex,
-      bumpMap: tex,
+      map,
+      bumpMap,
       bumpScale: 0.35,
       roughness: 0.56,
       metalness: 0.0,
@@ -847,7 +847,7 @@ export function setPoseFromWorld(obj, worldMatrix) {
 // --- Ahşap Istaka ---
 
 // Prosedürel ceviz damarı (256x512, damar tuvalin dikey ekseni boyunca => ıstaka boyunca)
-function createWoodTexture() {
+function createWoodTextures() {
   const w = 256;
   const h = 512;
   const canvas = document.createElement('canvas');
@@ -897,14 +897,22 @@ function createWoodTexture() {
     }
   }
   ctx.putImageData(img, 0, 0);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
   // Yan duvar UV'leri metre cinsinden (ExtrudeGeometry): profil ~0.23 m, boy 1.12 m
-  tex.repeat.set(2.2, 0.85);
-  tex.anisotropy = 4;
-  return tex;
+  map.repeat.set(2.2, 0.85);
+  map.anisotropy = 4;
+
+  const bumpMap = new THREE.CanvasTexture(canvas);
+  bumpMap.colorSpace = THREE.NoColorSpace;
+  bumpMap.wrapS = THREE.RepeatWrapping;
+  bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(2.2, 0.85);
+  bumpMap.anisotropy = 4;
+
+  return { map, bumpMap };
 }
 
 let sharedRackGeo = null;
