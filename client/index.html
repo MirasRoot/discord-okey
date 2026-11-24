@@ -117,6 +117,50 @@
         transform: scale(0.98);
       }
 
+      .login-form.hidden,
+      .discord-status.hidden,
+      .discord-retry-btn.hidden {
+        display: none;
+      }
+
+      .discord-status {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        align-items: center;
+      }
+
+      .discord-status-text {
+        font-size: 0.96rem;
+        color: #ffefd9;
+        line-height: 1.4;
+      }
+
+      .discord-status-text.error {
+        color: #ffb8ad;
+      }
+
+      .discord-retry-btn {
+        width: 100%;
+        padding: 12px 16px;
+        border: none;
+        border-radius: 10px;
+        background: linear-gradient(135deg, #e07a3c, #c85527);
+        color: #fffaf3;
+        font-size: 1rem;
+        font-weight: 600;
+        cursor: pointer;
+        transition: transform 0.12s ease, filter 0.12s ease;
+      }
+
+      .discord-retry-btn:hover {
+        filter: brightness(1.08);
+      }
+
+      .discord-retry-btn:active {
+        transform: scale(0.98);
+      }
+
       /* Üst HUD */
       #player-count {
         position: fixed;
@@ -824,6 +868,12 @@
           />
           <button id="join-btn" type="submit">Gir</button>
         </form>
+        <div id="discord-status-box" class="discord-status hidden">
+          <div id="discord-status-text" class="discord-status-text">Discord'a bağlanılıyor…</div>
+          <button id="discord-retry-btn" type="button" class="discord-retry-btn hidden">
+            Tekrar dene
+          </button>
+        </div>
       </div>
     </div>
 

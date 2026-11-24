@@ -4,10 +4,13 @@ const NAME_STORAGE_KEY = 'kahvehane_player_name';
 const RECONNECT_BANNER_TEXT = 'Bağlantı koptu, yeniden bağlanılıyor…';
 const REPLACED_BANNER_TEXT = 'Bu oturum başka bir sekmede açıldı.';
 
-export function createUI({ onJoin }) {
+export function createUI({ onJoin, discordMode = false }) {
   const loginOverlay = document.getElementById('login-overlay');
   const loginForm = document.getElementById('login-form');
   const nameInput = document.getElementById('name-input');
+  const discordStatusBox = document.getElementById('discord-status-box');
+  const discordStatusText = document.getElementById('discord-status-text');
+  const discordRetryBtn = document.getElementById('discord-retry-btn');
   const reconnectBanner = document.getElementById('reconnect-banner');
   const toastContainer = document.getElementById('toast-container');
   const okeyPanel = document.getElementById('okey-panel');
@@ -15,15 +18,27 @@ export function createUI({ onJoin }) {
   const playerCountEl = document.getElementById('player-count');
   let isReplaced = false;
 
-  // Kayıtlı ismi localStorage'dan oku (try/catch ile güvenli)
-  try {
-    const saved = localStorage.getItem(NAME_STORAGE_KEY);
-    if (saved) nameInput.value = saved.slice(0, 20);
-  } catch {
-    // Depolama engelliyse sessizce devam et
+  if (discordMode) {
+    loginForm.classList.add('hidden');
+    discordStatusBox.classList.remove('hidden');
+    discordStatusText.textContent = "Discord'a bağlanılıyor…";
+    discordStatusText.classList.remove('error');
+    discordRetryBtn.classList.add('hidden');
+  } else {
+    // Kayıtlı ismi localStorage'dan oku (try/catch ile güvenli)
+    try {
+      const saved = localStorage.getItem(NAME_STORAGE_KEY);
+      if (saved) nameInput.value = saved.slice(0, 20);
+    } catch {
+      // Depolama engelliyse sessizce devam et
+    }
+
+    nameInput.focus();
   }
 
-  nameInput.focus();
+  discordRetryBtn.addEventListener('click', () => {
+    window.location.reload();
+  });
 
   loginForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -37,6 +52,28 @@ export function createUI({ onJoin }) {
     nameInput.blur();
     onJoin(rawName);
   });
+
+  function setDiscordStatus(message) {
+    loginForm.classList.add('hidden');
+    discordStatusBox.classList.remove('hidden');
+    discordStatusText.textContent = message;
+    discordStatusText.classList.remove('error');
+    discordRetryBtn.classList.add('hidden');
+    loginOverlay.classList.remove('hidden');
+  }
+
+  function setDiscordError(message) {
+    loginForm.classList.add('hidden');
+    discordStatusBox.classList.remove('hidden');
+    discordStatusText.textContent = message;
+    discordStatusText.classList.add('error');
+    discordRetryBtn.classList.remove('hidden');
+    loginOverlay.classList.remove('hidden');
+  }
+
+  function hideLoginOverlay() {
+    loginOverlay.classList.add('hidden');
+  }
 
   function setReconnecting(visible) {
     if (isReplaced) return;
@@ -115,5 +152,8 @@ export function createUI({ onJoin }) {
     setHint,
     setOkeyPanel,
     showToast,
+    setDiscordStatus,
+    setDiscordError,
+    hideLoginOverlay,
   };
 }

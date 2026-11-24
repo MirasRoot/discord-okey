@@ -4,11 +4,13 @@ const KEEPALIVE_MOVE_MS = 10000;
 const RECV_TIMEOUT_MS = 15000;
 const WATCHDOG_TICK_MS = 500;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 5000];
+const DISCORD_JOIN_RETRY_DELAYS_MS = [2000, 4000];
 const RESUME_STORAGE_KEY = 'kahvehane_resume_token';
+const DISCORD_RESUME_STORAGE_PREFIX = 'kahvehane_resume_token_d:';
 
-function loadResumeToken() {
+function loadResumeToken(storageKey) {
   try {
-    const tok = sessionStorage.getItem(RESUME_STORAGE_KEY);
+    const tok = sessionStorage.getItem(storageKey);
     if (typeof tok === 'string' && /^[0-9a-f]{1,64}$/i.test(tok)) {
       return tok;
     }
@@ -18,18 +20,18 @@ function loadResumeToken() {
   return null;
 }
 
-function saveResumeToken(tok) {
+function saveResumeToken(storageKey, tok) {
   if (typeof tok !== 'string' || !tok) return;
   try {
-    sessionStorage.setItem(RESUME_STORAGE_KEY, tok);
+    sessionStorage.setItem(storageKey, tok);
   } catch {
     // Depolama yazılamazsa yok say
   }
 }
 
-function clearResumeToken() {
+function clearResumeToken(storageKey) {
   try {
-    sessionStorage.removeItem(RESUME_STORAGE_KEY);
+    sessionStorage.removeItem(storageKey);
   } catch {
     // Depolama erişilemezse yok say
   }
@@ -37,14 +39,18 @@ function clearResumeToken() {
 
 export function createNetClient(handlers) {
   let ws = null;
+  let mode = 'web';
   let playerName = '';
+  let discordAuth = null;
+  let resumeStorageKey = RESUME_STORAGE_KEY;
   let started = false;
   let replaced = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
+  let joinErrorCount = 0;
   let watchdogTimer = null;
   let myId = null;
-  let resumeToken = loadResumeToken();
+  let resumeToken = loadResumeToken(resumeStorageKey);
   let lastMove = null;
   let lastMoveSentAt = 0;
   let lastRecvAt = 0;
@@ -142,9 +148,22 @@ export function createNetClient(handlers) {
       lastRecvAt = now;
       startWatchdog(socket);
       handlers.onConnected?.();
-      const joinPayload = resumeToken
-        ? { t: 'join', name: playerName, resume: resumeToken }
-        : { t: 'join', name: playerName };
+      let joinPayload;
+      if (mode === 'discord' && discordAuth) {
+        joinPayload = {
+          t: 'join',
+          mode: 'discord',
+          access_token: discordAuth.accessToken,
+          instance_id: discordAuth.instanceId,
+        };
+        if (resumeToken) {
+          joinPayload.resume = resumeToken;
+        }
+      } else {
+        joinPayload = resumeToken
+          ? { t: 'join', name: playerName, resume: resumeToken }
+          : { t: 'join', name: playerName };
+      }
       send(joinPayload);
     });
 
@@ -164,7 +183,7 @@ export function createNetClient(handlers) {
         replaced = true;
         started = false;
         resumeToken = null;
-        clearResumeToken();
+        clearResumeToken(resumeStorageKey);
         clearReconnectTimer();
         clearWatchdog();
         ws = null;
@@ -177,12 +196,42 @@ export function createNetClient(handlers) {
         return;
       }
 
+      if (msg.t === 'join_hata') {
+        const mesaj = typeof msg.mesaj === 'string' ? msg.mesaj : '';
+        if (mode === 'discord') {
+          clearWatchdog();
+          clearReconnectTimer();
+          ws = null;
+          try {
+            socket.close();
+          } catch {
+            // Kapatma hatasını yok say
+          }
+          joinErrorCount += 1;
+          const retryDelay = DISCORD_JOIN_RETRY_DELAYS_MS[joinErrorCount - 1];
+          if (retryDelay !== undefined) {
+            handlers.onJoinError?.(mesaj, { retrying: true, fatal: false, attempt: joinErrorCount });
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              openSocket();
+            }, retryDelay);
+          } else {
+            started = false;
+            handlers.onJoinError?.(mesaj, { retrying: false, fatal: true, attempt: joinErrorCount });
+          }
+          return;
+        }
+        handlers.onJoinError?.(mesaj, { retrying: false, fatal: false });
+        return;
+      }
+
       if (msg.t === 'welcome') {
         reconnectAttempt = 0;
+        joinErrorCount = 0;
         myId = msg.id;
         if (typeof msg.resume === 'string' && msg.resume) {
           resumeToken = msg.resume;
-          saveResumeToken(msg.resume);
+          saveResumeToken(resumeStorageKey, msg.resume);
         }
         lastMove = {
           t: 'move',
@@ -213,10 +262,28 @@ export function createNetClient(handlers) {
   }
 
   function connect(name) {
+    mode = 'web';
+    discordAuth = null;
     playerName = name;
+    resumeStorageKey = RESUME_STORAGE_KEY;
+    resumeToken = loadResumeToken(resumeStorageKey);
     started = true;
     replaced = false;
     reconnectAttempt = 0;
+    joinErrorCount = 0;
+    openSocket();
+  }
+
+  function connectDiscord({ accessToken, instanceId }) {
+    mode = 'discord';
+    playerName = '';
+    discordAuth = { accessToken, instanceId };
+    resumeStorageKey = `${DISCORD_RESUME_STORAGE_PREFIX}${instanceId}`;
+    resumeToken = loadResumeToken(resumeStorageKey);
+    started = true;
+    replaced = false;
+    reconnectAttempt = 0;
+    joinErrorCount = 0;
     openSocket();
   }
 
@@ -236,5 +303,5 @@ export function createNetClient(handlers) {
     }
   }
 
-  return { connect, send };
+  return { connect, connectDiscord, send };
 }

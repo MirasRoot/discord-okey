@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
 import { INTERACT, OKEY_TABLE, SEATS } from './constants.js';
+import { bootDiscord, isInDiscord } from './discord.js';
 import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
 import { TABLE_Y, getSeatedCameraPose } from './okey-tiles.js';
@@ -202,6 +203,8 @@ function getAvatarById(id) {
 }
 
 // --- Arayüz ve Ağ ---
+const inDiscord = isInDiscord();
+
 const net = createNetClient({
   onConnected() {
     ui.setReconnecting(false);
@@ -214,17 +217,52 @@ const net = createNetClient({
   onReplaced() {
     ui.setReplaced(true);
   },
+  onJoinError(mesaj, info) {
+    const text = mesaj || 'Sunucuya katılınamadı.';
+    if (inDiscord && info?.fatal) {
+      joined = false;
+      ui.setReconnecting(false);
+      ui.setDiscordError(text);
+      return;
+    }
+    ui.showToast(text, 'error');
+  },
   onMessage(msg) {
     handleServerMessage(msg);
   },
 });
 
 const ui = createUI({
+  discordMode: inDiscord,
   onJoin(name) {
     joined = true;
     net.connect(name);
   },
 });
+
+if (inDiscord) {
+  ui.setDiscordStatus("Discord'a bağlanılıyor…");
+  bootDiscord()
+    .then((session) => {
+      if (!session) return;
+      joined = true;
+      ui.hideLoginOverlay();
+      net.connectDiscord({
+        accessToken: session.accessToken,
+        instanceId: session.instanceId,
+      });
+    })
+    .catch((err) => {
+      const safeErr =
+        err instanceof Error
+          ? `${err.name}: ${err.message}`
+          : typeof err?.message === 'string'
+            ? err.message
+            : 'Bilinmeyen Discord hatası';
+      console.warn('Discord başlatma hatası:', safeErr);
+      ui.setDiscordError('Discord bağlantısı kurulamadı. Lütfen tekrar deneyin.');
+    });
+}
 
 const okeyUI = createOkeyUI({
   send: (payload) => net.send(payload),

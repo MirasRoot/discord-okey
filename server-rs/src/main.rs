@@ -44,7 +44,9 @@ const IP_RATE_LIMIT: usize = 20;
 const IP_RATE_MAX_ENTRIES: usize = 4096;
 const TOKEN_BAD_BODY_LIMIT: usize = 20;
 const CLIENT_IP_HEADER_ENV: &str = "KAHVEHANE_CLIENT_IP_HEADER";
+const WEB_MODE_ENV: &str = "KAHVEHANE_WEB_MODE";
 const JOIN_ERR_DISCORD: &str = "Discord doğrulaması başarısız.";
+const JOIN_ERR_WEB_DISABLED: &str = "Bu sunucu yalnız Discord üzerinden açılır.";
 
 struct RoomStore {
     rooms: HashMap<String, Arc<Mutex<World>>>,
@@ -172,6 +174,18 @@ fn client_ip_header_from_env() -> Option<HeaderName> {
     parse_client_ip_header(&val)
 }
 
+fn parse_web_mode(raw: &str) -> bool {
+    let normalized = raw.trim();
+    !(normalized.eq_ignore_ascii_case("0") || normalized.eq_ignore_ascii_case("off"))
+}
+
+fn web_mode_from_env() -> bool {
+    match std::env::var(WEB_MODE_ENV) {
+        Ok(val) => parse_web_mode(&val),
+        Err(_) => true,
+    }
+}
+
 fn extract_client_ip(
     headers: &HeaderMap,
     peer_addr: SocketAddr,
@@ -204,6 +218,7 @@ struct AppState {
     token_bad_body_limiter: Arc<Mutex<IpRateLimiter>>,
     client_ip_header: Option<HeaderName>,
     token_body_timeout: Duration,
+    web_mode: bool,
 }
 
 impl AppState {
@@ -218,6 +233,7 @@ impl AppState {
             ))),
             client_ip_header: None,
             token_body_timeout: TOKEN_BODY_TIMEOUT,
+            web_mode: true,
         }
     }
 }
@@ -251,6 +267,7 @@ async fn main() {
     let rooms = Arc::new(Mutex::new(RoomStore::new()));
     let mut state = AppState::new(Arc::clone(&rooms), discord);
     state.client_ip_header = client_ip_header_from_env();
+    state.web_mode = web_mode_from_env();
 
     // 15 Hz durum yayını, away süre aşımı, boş Discord odalarını ve IP hız sınırlarını temizleme görevi
     let tick_rooms = Arc::clone(&rooms);
@@ -688,7 +705,19 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         user.avatar,
                                     )
                                 }
-                                None | Some("web") => (WEB_ROOM_KEY.to_owned(), name, None, None),
+                                None | Some("web") => {
+                                    if !state.web_mode {
+                                        if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
+                                            t: "join_hata",
+                                            mesaj: JOIN_ERR_WEB_DISABLED,
+                                        }) {
+                                            let _ = tx.try_send(err_raw);
+                                        }
+                                        flush_writer = true;
+                                        break;
+                                    }
+                                    (WEB_ROOM_KEY.to_owned(), name, None, None)
+                                }
                                 Some(_) => break,
                             };
 
@@ -1636,5 +1665,226 @@ mod tests {
             "beklenen 408 yanıtı, gelen: {resp:?}"
         );
         assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 0);
+    }
+
+    async fn ws_connect(addr: SocketAddr) -> (TcpStream, Vec<u8>) {
+        let mut stream = TcpStream::connect(addr).await.expect("ws tcp bağlantı");
+        let req = concat!(
+            "GET /ws HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .expect("ws upgrade yazımı");
+        stream.flush().await.expect("ws upgrade flush");
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let header_end = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
+                    return pos + 4;
+                }
+                let n = stream.read(&mut tmp).await.expect("ws el sıkışma okuma");
+                assert!(n > 0, "ws el sıkışma erken kapandı");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("ws el sıkışma zaman aşımı");
+
+        let header = String::from_utf8_lossy(&buf[..header_end]);
+        assert!(
+            header.starts_with("HTTP/1.1 101"),
+            "beklenen 101 yanıtı, gelen: {header:?}"
+        );
+        buf.drain(..header_end);
+        (stream, buf)
+    }
+
+    async fn ws_send_text(stream: &mut TcpStream, text: &str) {
+        let payload = text.as_bytes();
+        let mask: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            let len = u16::try_from(payload.len()).expect("test yükü < 64 KB");
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&len.to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).await.expect("ws çerçeve yazımı");
+        stream.flush().await.expect("ws çerçeve flush");
+    }
+
+    async fn ws_read_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+        let mut tmp = [0u8; 512];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while buf.len() < 2 {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let opcode = buf[0] & 0x0f;
+            let len_code = (buf[1] & 0x7f) as usize;
+            let (header_len, payload_len) = if len_code < 126 {
+                (2, len_code)
+            } else if len_code == 126 {
+                while buf.len() < 4 {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                (4, u16::from_be_bytes([buf[2], buf[3]]) as usize)
+            } else {
+                while buf.len() < 10 {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let len = u64::from_be_bytes(buf[2..10].try_into().unwrap()) as usize;
+                (10, len)
+            };
+            let total = header_len + payload_len;
+            while buf.len() < total {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let payload = buf[header_len..total].to_vec();
+            buf.drain(..total);
+            Some((opcode, payload))
+        })
+        .await
+        .expect("ws çerçeve okuma zaman aşımı")
+    }
+
+    #[tokio::test]
+    async fn web_modu_env_ve_join_kabul_red() {
+        // 1) KAHVEHANE_WEB_MODE ortam değişkeni ayrıştırması
+        {
+            let _lock = env_lock().lock().await;
+            {
+                let _g = EnvGuard::set(&[(WEB_MODE_ENV, None)]);
+                assert!(web_mode_from_env());
+            }
+            for on_val in ["", "1", "on", "ON", " 1 "] {
+                let _g = EnvGuard::set(&[(WEB_MODE_ENV, Some(on_val))]);
+                assert!(web_mode_from_env(), "açık olmalı: {on_val:?}");
+            }
+            for off_val in ["0", "off", "OFF", " Off ", " 0 "] {
+                let _g = EnvGuard::set(&[(WEB_MODE_ENV, Some(off_val))]);
+                assert!(!web_mode_from_env(), "kapalı olmalı: {off_val:?}");
+            }
+        }
+
+        // 2) web_mode = false: web join (mode yok ve mode="web") reddedilir, Discord join kabul edilir
+        let (discord, _mock_state) = mock_discord_client_full().await;
+        let closed_rooms = Arc::new(Mutex::new(RoomStore::new()));
+        let mut closed_state = AppState::new(Arc::clone(&closed_rooms), Some(discord));
+        closed_state.web_mode = false;
+
+        let l_closed = TcpListener::bind("127.0.0.1:0").await.expect("bind kapalı");
+        let addr_closed = l_closed.local_addr().expect("addr kapalı");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                l_closed,
+                build_router(closed_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        for payload in [
+            r#"{"t":"join","name":"Ali"}"#,
+            r#"{"t":"join","mode":"web","name":"Veli"}"#,
+        ] {
+            let (mut stream, mut buf) = ws_connect(addr_closed).await;
+            ws_send_text(&mut stream, payload).await;
+            let (opcode, raw) = ws_read_frame(&mut stream, &mut buf)
+                .await
+                .expect("join_hata çerçevesi bekleniyordu");
+            assert_eq!(opcode, 0x1);
+            let msg: Value = serde_json::from_slice(&raw).expect("join_hata JSON");
+            assert_eq!(msg["t"], "join_hata");
+            assert_eq!(msg["mesaj"], JOIN_ERR_WEB_DISABLED);
+
+            let closed = ws_read_frame(&mut stream, &mut buf).await;
+            assert!(
+                matches!(closed, None | Some((0x8, _))),
+                "bağlantı kapatılmalıydı, gelen: {closed:?}"
+            );
+        }
+        {
+            let web_world = Arc::clone(
+                closed_rooms
+                    .lock()
+                    .await
+                    .rooms
+                    .get(WEB_ROOM_KEY)
+                    .expect("web odası"),
+            );
+            assert!(web_world.lock().await.is_empty());
+        }
+
+        // Discord yolu web_mode kapalıyken çalışmaya devam etmeli
+        {
+            let (mut stream, mut buf) = ws_connect(addr_closed).await;
+            ws_send_text(
+                &mut stream,
+                r#"{"t":"join","mode":"discord","access_token":"tok_ok","instance_id":"inst-1:abc"}"#,
+            )
+            .await;
+            let (opcode, raw) = ws_read_frame(&mut stream, &mut buf)
+                .await
+                .expect("discord welcome bekleniyordu");
+            assert_eq!(opcode, 0x1);
+            let msg: Value = serde_json::from_slice(&raw).expect("discord welcome JSON");
+            assert_eq!(msg["t"], "welcome");
+            assert_eq!(msg["name"], "Miraç");
+        }
+
+        // 3) web_mode = true: web join kabul edilir
+        let open_state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), None);
+        assert!(open_state.web_mode);
+
+        let l_open = TcpListener::bind("127.0.0.1:0").await.expect("bind açık");
+        let addr_open = l_open.local_addr().expect("addr açık");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                l_open,
+                build_router(open_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        for (payload, expected_name) in [
+            (r#"{"t":"join","name":"Ali"}"#, "Ali"),
+            (r#"{"t":"join","mode":"web","name":"Veli"}"#, "Veli"),
+        ] {
+            let (mut stream, mut buf) = ws_connect(addr_open).await;
+            ws_send_text(&mut stream, payload).await;
+            let (opcode, raw) = ws_read_frame(&mut stream, &mut buf)
+                .await
+                .expect("web welcome bekleniyordu");
+            assert_eq!(opcode, 0x1);
+            let msg: Value = serde_json::from_slice(&raw).expect("web welcome JSON");
+            assert_eq!(msg["t"], "welcome");
+            assert_eq!(msg["name"], expected_name);
+        }
     }
 }
