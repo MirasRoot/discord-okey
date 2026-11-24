@@ -12,6 +12,7 @@ import {
   TREES,
 } from './constants.js';
 import { createTeaGlassMesh } from './tea.js';
+import { addCounterPortrait } from './portrait.js';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -297,6 +298,9 @@ export function buildWorld(scene) {
     cup.position.set(0.85 + i * 0.26, SEMAVER_COUNTER.height + 0.08, 0.15);
     counterGroup.add(cup);
   }
+
+  // Tezgâhın arkasında ahşap pano + absürt ejderha portresi
+  addCounterPortrait(scene);
 
   // --- Yan Masalar ve Tabureler ---
   const sideTableTopGeo = new THREE.CylinderGeometry(0.65, 0.65, 0.08, 12);
