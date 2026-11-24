@@ -132,14 +132,6 @@ function canMeldTileToTableSet(masaDizisi, tas, okey) {
   return false;
 }
 
-function isTileIslek(masaDizileri, tas, okey) {
-  if (!Array.isArray(masaDizileri)) return false;
-  for (let i = 0; i < masaDizileri.length; i++) {
-    if (canMeldTileToTableSet(masaDizileri[i], tas, okey)) return true;
-  }
-  return false;
-}
-
 function penaltyLabel(ceza) {
   if (!ceza) return '';
   switch (ceza.tur) {
@@ -420,6 +412,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
   // İstemci tarafı ıstaka ve açma taslağı durumu
   let rackSlots = new Array(RACK_SIZE).fill(null); // TasId | null
   let lastHandKey = '';
+  // Desteden/soldan sürükle-bırak ile çekilen taşın hedef yuvası.
+  // { slot, tasId (soldan alınırken bilinir, desteden null), handIds (çekme anındaki el), at }
+  let pendingDrawTarget = null;
+  const DRAW_TARGET_TTL_MS = 8000;
   const selectedIds = new Set();
   let draftGroups = []; // TasId[][]
 
@@ -469,6 +465,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     spectating = false;
     rackSlots = new Array(RACK_SIZE).fill(null);
     lastHandKey = '';
+    pendingDrawTarget = null;
     lastClickedTileId = null;
     lastClickTime = 0;
     animatedRowCount = 0;
@@ -494,11 +491,99 @@ export function createOkeyUI({ send, showToast, onStand }) {
     return -1;
   }
 
+  // Bekleyen hedefi alır. Yalnız elde yeni bir taş göründüğünde tüketilir (aradaki ilgisiz
+  // okey_durum güncellemeleri hedefi düşürmesin); süresi geçmişse yok sayılır.
+  function takeDrawTarget(idsInHand) {
+    const t = pendingDrawTarget;
+    if (!t) return null;
+    if (performance.now() - t.at > DRAW_TARGET_TTL_MS) {
+      pendingDrawTarget = null;
+      return null;
+    }
+    let hasNew = false;
+    for (const id of idsInHand) {
+      if (!t.handIds.has(id)) {
+        hasNew = true;
+        break;
+      }
+    }
+    if (!hasNew) return null;
+    pendingDrawTarget = null;
+    return t;
+  }
+
+  // Taşı verilen yuvaya koyar. Yuva doluysa aynı sıradaki taşları en yakın boşluğa doğru
+  // birer kaydırarak yer açar (gerçek ıstakada araya sokma gibi); sırada boşluk yoksa
+  // en yakın boş yuvaya koyar. Başarıda true döner.
+  function insertIntoRackSlot(tasId, slot) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= RACK_SIZE) return false;
+    if (rackSlots[slot] === null) {
+      rackSlots[slot] = tasId;
+      return true;
+    }
+    const rowStart = Math.floor(slot / RACK_COLS) * RACK_COLS;
+    const rowEnd = rowStart + RACK_COLS - 1;
+    let right = -1;
+    for (let j = slot + 1; j <= rowEnd; j++) {
+      if (rackSlots[j] === null) {
+        right = j;
+        break;
+      }
+    }
+    let left = -1;
+    for (let j = slot - 1; j >= rowStart; j--) {
+      if (rackSlots[j] === null) {
+        left = j;
+        break;
+      }
+    }
+    if (right !== -1 && (left === -1 || right - slot <= slot - left)) {
+      for (let j = right; j > slot; j--) rackSlots[j] = rackSlots[j - 1];
+      rackSlots[slot] = tasId;
+      return true;
+    }
+    if (left !== -1) {
+      // Sola kaydırınca bırakılan yuvadaki taş sola geçer; yeni taş bırakılan yuvaya girer
+      for (let j = left; j < slot; j++) rackSlots[j] = rackSlots[j + 1];
+      rackSlots[slot] = tasId;
+      return true;
+    }
+    let best = -1;
+    let bestD = Infinity;
+    for (let j = 0; j < RACK_SIZE; j++) {
+      if (rackSlots[j] !== null) continue;
+      const d =
+        Math.abs((j % RACK_COLS) - (slot % RACK_COLS)) +
+        Math.abs(Math.floor(j / RACK_COLS) - Math.floor(slot / RACK_COLS)) * 2;
+      if (d < bestD) {
+        bestD = d;
+        best = j;
+      }
+    }
+    if (best === -1) return false;
+    rackSlots[best] = tasId;
+    return true;
+  }
+
+  function setDrawTarget(toSlot, tasId) {
+    if (!Number.isInteger(toSlot) || toSlot < 0 || toSlot >= RACK_SIZE) {
+      pendingDrawTarget = null;
+      return;
+    }
+    pendingDrawTarget = {
+      slot: toSlot,
+      tasId: tasId === undefined ? null : tasId,
+      handIds: new Set(getHandMap().keys()),
+      at: performance.now(),
+    };
+  }
+
   function syncRackWithHand(handTiles, handKey) {
     const idsInHand = new Set(handTiles.map((ft) => ft.id));
 
     if (handKey !== lastHandKey) {
       lastHandKey = handKey;
+      pendingDrawTarget = null;
       clearDraftAndSelection();
       rackSlots = new Array(RACK_SIZE).fill(null);
       // İlk dağıtımda 2 sıraya dengeli yerleştir (üst sıra en fazla 11, alt sıra kalan)
@@ -531,6 +616,21 @@ export function createOkeyUI({ send, showToast, onStand }) {
     draftGroups = draftGroups
       .map((g) => g.filter((id) => idsInHand.has(id)))
       .filter((g) => g.length >= 2);
+
+    // Sürükle-bırak ile çekilen taş: bırakıldığı yuvaya yerleştir (tek yeni taş beklenir)
+    const drawTarget = takeDrawTarget(idsInHand);
+    if (drawTarget) {
+      const newIds = handTiles.map((ft) => ft.id).filter((id) => !existing.has(id));
+      let placeId = null;
+      if (drawTarget.tasId !== null && newIds.includes(drawTarget.tasId)) {
+        placeId = drawTarget.tasId;
+      } else if (drawTarget.tasId === null && newIds.length === 1 && !drawTarget.handIds.has(newIds[0])) {
+        placeId = newIds[0];
+      }
+      if (placeId !== null && insertIntoRackSlot(placeId, drawTarget.slot)) {
+        existing.add(placeId);
+      }
+    }
 
     // Yeni çekilen taşları boş yuvalara ekle (2. sıranın sonundaki boşluktan başla veya ilk boş yuva)
     for (let i = 0; i < handTiles.length; i++) {
@@ -666,41 +766,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
       return;
     }
 
-    const masa = gorunum.masa;
-    const isLastTile = gorunum.el.length === 1;
-    if (!isLastTile) {
-      const confirmDiscard = () => {
-        if (
-          !canPlayNow() ||
-          !gorunum ||
-          !Array.isArray(gorunum.el) ||
-          !gorunum.el.some((t) => t.id === ft.id)
-        ) {
-          return;
-        }
-        selectedIds.delete(ft.id);
-        sendHamle({ At: { tas: ft.id } });
-      };
-      if (isOkeyTile(ft.tas, masa.okey)) {
-        openConfirmModal(
-          'Okey Atma Uyarısı',
-          'Bu taş OKEY! Bitiş taşı olmadan atarsan +101 ceza alırsın, emin misin?',
-          'At (+101 Ceza)',
-          confirmDiscard
-        );
-        return;
-      }
-      if (isTileIslek(masa.masa_dizileri, ft.tas, masa.okey)) {
-        openConfirmModal(
-          'İşlek Taş Uyarısı',
-          'Bu taş masadaki bir diziye işlek! Atarsan +101 ceza alırsın, emin misin?',
-          'At (+101 Ceza)',
-          confirmDiscard
-        );
-        return;
-      }
-    }
-
+    // Okey / işlek taş atınca ceza onayı sorulmaz (Miraç kararı): hamle doğrudan gider,
+    // cezayı sunucu uygular.
     selectedIds.delete(ft.id);
     sendHamle({ At: { tas: ft.id } });
   }
@@ -1451,14 +1518,6 @@ export function createOkeyUI({ send, showToast, onStand }) {
         return;
       }
 
-      case 'discardSelected': {
-        if (!isPlayerMode() || selectedIds.size !== 1) return;
-        const singleId = Array.from(selectedIds)[0];
-        const ft = getHandMap().get(singleId);
-        if (ft) attemptDiscard(ft);
-        return;
-      }
-
       case 'meldToTable': {
         if (!isPlayerMode()) return;
         const masaDizi = intent.masaDizi;
@@ -1474,6 +1533,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
       case 'drawDeck': {
         if (!canDrawNow()) return;
+        // Sürükle-bırakta hedef yuva hatırlanır; tıklamada (toSlot yok) eski davranış
+        setDrawTarget(intent.toSlot, null);
         sendHamle('DestedenCek');
         return;
       }
@@ -1481,7 +1542,9 @@ export function createOkeyUI({ send, showToast, onStand }) {
       case 'takeLeft': {
         if (!canDrawNow() || gorunum.soldan_geri_birakti) return;
         const leftSeat = (gorunum.oyuncu + 3) % 4;
-        if (!gorunum.masa.son_atiklar[leftSeat]) return;
+        const leftTop = gorunum.masa.son_atiklar[leftSeat];
+        if (!leftTop) return;
+        setDrawTarget(intent.toSlot, leftTop.id);
         sendHamle('SoldanAl');
         return;
       }
@@ -1648,6 +1711,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
   function handleOkeyHata(msg) {
     clearPendingMeldTimers();
+    pendingDrawTarget = null;
     const text = (msg && msg.mesaj) || 'Geçersiz hamle.';
     showToast(text, 'error');
     requestSync();

@@ -206,7 +206,8 @@ export function buildWorld(scene) {
   for (let i = 0; i < 4; i++) {
     const rack = new THREE.Mesh(rackGeo, woodLightMat);
     const angle = (i * Math.PI) / 2;
-    rack.position.set(Math.sin(angle) * 0.72, OKEY_TABLE.height + 0.055, Math.cos(angle) * 0.72);
+    const rackR = OKEY_TABLE.width / 2 - 0.38; // masa boyutundan (2.8 m -> 1.02)
+    rack.position.set(Math.sin(angle) * rackR, OKEY_TABLE.height + 0.055, Math.cos(angle) * rackR);
     rack.rotation.y = angle;
     okeyDecorGroup.add(rack);
   }

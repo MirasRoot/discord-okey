@@ -251,22 +251,24 @@ export function createOkeyHUD({ onIntent }) {
 
     bottomBar.appendChild(midGroup);
 
-    // Sağ: tek seçili taş varsa hızlı At düğmesi
+    // Sağ: hamle ipucu (atma artık sürükle-bırak; "Seçili Taşı At" düğmesi kaldırıldı)
     const rightGroup = document.createElement('div');
     rightGroup.className = 'okey-btn-group';
-    const canDiscardSelected =
-      vm.canPlay &&
-      vm.selectedIds.size === 1 &&
-      vm.tilesById.has(Array.from(vm.selectedIds)[0]);
-    rightGroup.appendChild(
-      makeBtn(
-        'Seçili Taşı At',
-        'okey-btn okey-btn-gold',
-        () => emit({ type: 'discardSelected' }),
-        !canDiscardSelected
-      )
-    );
-    bottomBar.appendChild(rightGroup);
+    const hint = document.createElement('span');
+    hint.className = 'okey-hud-tip';
+    if (vm.canDraw) {
+      hint.textContent = vm.canTakeLeft
+        ? 'Desteden ya da soldaki yığından taşı ıstakana sürükle'
+        : 'Desteden taşı ıstakana sürükle';
+    } else if (vm.canPlay) {
+      hint.textContent = 'Atmak için taşı sağdaki AT alanına sürükle (çift tık da olur)';
+    } else {
+      hint.textContent = '';
+    }
+    if (hint.textContent) {
+      rightGroup.appendChild(hint);
+      bottomBar.appendChild(rightGroup);
+    }
 
     hudEl.appendChild(bottomBar);
   }

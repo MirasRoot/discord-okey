@@ -12,19 +12,32 @@ export const RACK_COLS = 13;
 export const RACK_SIZE = RACK_ROWS * RACK_COLS;
 export const RACK_PITCH = 0.080;
 export const RACK_TOP_Y = 0.030;
-export const RACK_CENTER_Z = 0.78;
 export const RACK_TILT_X = -12 * (Math.PI / 180);
 
-// Atık yığını yerel konumu:
-// Not: world.rs / constants.js'teki SEATS [0..3] haritada saat yönünde (K->D->G->B),
-// okey-kural sırası ise 0->1->2->3 (sagdaki = +1, soldaki = +3). Bu nedenle her oyuncunun
-// kendi atığını (-0.62, 0, 0.55)'e koymak, atığı doğrudan atan (s) ile alan ((s+1)%4)
-// arasına yerleştirir; iki etkileşimli yığın da ıstakanın iki ucunda olur.
-export const DISCARD_X = -0.62;
-export const DISCARD_Z = 0.55;
+// Yerleşim masa boyutundan (constants.js OKEY_TABLE) türetilir; 2.2 m sabiti yok.
+export const TABLE_HALF = Math.min(OKEY_TABLE.width, OKEY_TABLE.depth) * 0.5;
+// Istaka ön (alt) sıra yerel z'si: masa kenarına yakın, çuha içinde.
+export const RACK_FRONT_Z = TABLE_HALF - 0.24;
+export const RACK_ROW_STEP = 0.12;
+export const RACK_CENTER_Z = RACK_FRONT_Z - RACK_ROW_STEP * 0.5;
+// createRackMesh içindeki parçalar 0.84 ön sıraya göre modellendi; bu kadar kaydırılır.
+const RACK_MODEL_SHIFT_Z = RACK_FRONT_Z - 0.84;
 
-export const DECK_POS = { x: 0.18, y: 0, z: 0 };
-export const GOSTERGE_POS = { x: -0.16, y: 0, z: 0 };
+// Atık yığını yerel konumu (oyuncunun SAĞI, ıstakanın sağ ucunun hemen önü).
+// Sıra 0->1->2->3 saat yönünün tersine: sıradaki oyuncu oturanın sağında. Herkes sağına atar,
+// sol komşusunun ((s+3)%4) sağındaki yığından alır. Yerel (+D, +D) seçimi simetrik olduğu için
+// sol komşunun yığını benim çerçevemde (-D, +D)'ye, yani ıstakamın sol ucunun önüne düşer.
+export const PILE_OFFSET = RACK_FRONT_Z - 0.34;
+export const DISCARD_X = PILE_OFFSET;
+export const DISCARD_Z = PILE_OFFSET;
+// Atık yığınları daha belirgin olsun diye büyütülür
+export const PILE_SCALE = 1.3;
+
+export const DECK_POS = { x: 0.20, y: 0, z: -0.02 };
+export const GOSTERGE_POS = { x: -0.17, y: 0, z: 0.0 };
+// Açılmış dizilerin ilk sırası (sahibin önünde, ıstakanın hemen önü) ve azami genişlik
+export const MELD_BASE_Z = RACK_FRONT_Z - 0.30;
+export const MELD_MAX_W = 1.0;
 
 export const DRAFT_COLORS = [
   0x2ecc71,
@@ -64,7 +77,7 @@ export function slotPos(index, outVec = new THREE.Vector3()) {
   const col = index % RACK_COLS;
   const row = Math.floor(index / RACK_COLS);
   const x = (col - 6) * RACK_PITCH;
-  const z = 0.84 - row * 0.12;
+  const z = RACK_FRONT_Z - row * RACK_ROW_STEP;
   const y = RACK_TOP_Y + TILE_H * 0.5 + row * 0.035;
   return outVec.set(x, y, z);
 }
@@ -79,11 +92,25 @@ export function seatLocalToWorld(seatIndex, lx, ly, lz, outVec = new THREE.Vecto
   return outVec.set(wx, wy, wz);
 }
 
-// Oturunca kamera pozu (SPEC-M3-masa.md bölüm b):
-// seatGroup yerelinde pos=(0, 1.48 - TABLE_Y, 1.62), lookAt=(0, 0, 0.15)
-export function getSeatedCameraPose(seatIndex, outPos = new THREE.Vector3(), outLook = new THREE.Vector3()) {
-  seatLocalToWorld(seatIndex, 0, 1.48 - TABLE_Y, 1.62, outPos);
-  seatLocalToWorld(seatIndex, 0, 0, 0.15, outLook);
+// Oturunca kamera pozu: koltuğun masa merkezine uzaklığından ve pencere en-boy oranından türetilir.
+// Geniş ekranda (16:9) biraz daha yakın, 4:3 ve daha darda geri/yukarı çekilir; böylece ıstaka altta,
+// deste+gösterge ortada, sağdaki atık alanım ve soldaki "soldan al" yığını kadrajda kalır.
+export function getSeatedCameraPose(
+  seatIndex,
+  outPos = new THREE.Vector3(),
+  outLook = new THREE.Vector3(),
+  aspect = 16 / 9
+) {
+  const seat = SEATS[seatIndex];
+  const seatDist = seat ? Math.hypot(seat.x - OKEY_TABLE.x, seat.z - OKEY_TABLE.z) : TABLE_HALF + 0.6;
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+  // t=0 -> 16:9, t=1 -> 4:3, daha dar pencerede 2.2'ye kadar uzar
+  const t = Math.max(0, Math.min(2.2, (16 / 9 - a) / (16 / 9 - 4 / 3)));
+  const camZ = Math.min(seatDist - 0.05, seatDist - 0.22 + t * 0.10) + Math.max(0, t - 1) * 0.12;
+  const camY = 0.85 + t * 0.07 + Math.max(0, t - 1) * 0.10;
+  const lookZ = 0.28 - Math.min(1, t) * 0.04;
+  seatLocalToWorld(seatIndex, 0, camY, camZ, outPos);
+  seatLocalToWorld(seatIndex, 0, 0, lookZ, outLook);
   return { pos: outPos, look: outLook };
 }
 
@@ -425,9 +452,10 @@ export function updateTileVisual(mesh, ft, okey, opts = {}) {
   }
 }
 
-// İki basamaklı ahşap ıstaka (alt sıra z=0.84, üst sıra z=0.72 +0.035 y)
+// İki basamaklı ahşap ıstaka (model alt sıra z=0.84 / üst 0.72 ile çizilir, grup RACK_FRONT_Z'ye kaydırılır)
 export function createRackMesh() {
   const group = new THREE.Group();
+  group.position.z = RACK_MODEL_SHIFT_Z;
   const woodMat = getTileMaterial('rackWood');
   const darkMat = getTileMaterial('rackWoodDark');
 

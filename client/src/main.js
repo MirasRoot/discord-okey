@@ -714,7 +714,8 @@ function updateCamera(me, dt) {
   } else if (me.seat !== null) {
     // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)
     targetFov = 62;
-    getSeatedCameraPose(me.seat, seatedCamPos, seatedLookAt);
+    // En-boy oranına göre kadraj: ıstaka altta, deste+gösterge ortada, iki atık yığını görünür
+    getSeatedCameraPose(me.seat, seatedCamPos, seatedLookAt, camera.aspect);
     camForward.subVectors(seatedLookAt, seatedCamPos).normalize();
     camRight.crossVectors(camForward, camUp).normalize();
     desiredCamPos.copy(seatedCamPos).addScaledVector(camRight, parallaxX * 0.025);
@@ -725,7 +726,7 @@ function updateCamera(me, dt) {
   } else if (okeyUI.isSpectating()) {
     // İzleyici kamerası: masaya ~45° yukarıdan bakar
     const specPitch = Math.PI / 4;
-    const specDist = 3.3;
+    const specDist = OKEY_TABLE.width * 1.5; // masa boyutuyla ölçeklenir (2.2 m -> 3.3)
     desiredLookAt.set(OKEY_TABLE.x, TABLE_Y, OKEY_TABLE.z);
     camTarget.lerp(desiredLookAt, damp);
     const specHoriz = Math.cos(specPitch) * specDist;
