@@ -11,6 +11,7 @@ import {
   RAIL_SEGMENTS_Z,
   SEMAVER_COUNTER,
   SIDE_TABLES,
+  TV_SOFAS,
   TV_SPOT,
   WALL_HEIGHT,
   WALL_INNER,
@@ -78,7 +79,7 @@ export function resolvePlayerCollisions(pos) {
 }
 
 // Düşük donanım (dokunmatik küçük ekran ya da az çekirdek): daha az ışık, küçük gölge haritası
-function isLowEnd() {
+export function isLowEnd() {
   try {
     const touchSmall =
       (navigator.maxTouchPoints || 0) > 0 && Math.min(window.screen.width, window.screen.height) < 820;
@@ -194,11 +195,13 @@ export function buildWorld(scene) {
     { x: -13.5, y: 2.5, z: -10.5, color: 0xffe0a0, intensity: 10, distance: 9 }, // bilardo
     { x: 13.6, y: 3.0, z: -3.5, color: 0xff9f6a, intensity: 16, distance: 13 }, // kumarhane kanadı
   ];
-  for (const d of lowEnd ? pointDefs.slice(0, 2) : pointDefs) {
+  // Kalite profili kaç tanesinin yanacağını seçer (setPointLightCount); gölgesizdir
+  const pointLights = pointDefs.map((d) => {
     const pl = new THREE.PointLight(d.color, d.intensity, d.distance, 2);
     pl.position.set(d.x, d.y, d.z);
     scene.add(pl);
-  }
+    return pl;
+  });
 
   // --- Paylaşılan köşe-renkli malzemeler (birleşik mesh başına bir çizim çağrısı) ---
   const matte = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.86 });
@@ -211,7 +214,7 @@ export function buildWorld(scene) {
     metal: { material: metal, cast: true, receive: false },
     glow: { material: glow },
   };
-  // Duvar üstü gölge vermez: kesit gizlemesinde ışık/gölge sıçramaz
+  // Duvar üstü gölge vermez (oda içine geniş gölge düşmesin; görünüm önceki kesitli sürümle aynı)
   const WALL_MAT = {
     matte: { material: matte, receive: true },
     gloss: { material: gloss, receive: true },
@@ -251,8 +254,9 @@ export function buildWorld(scene) {
   addFloor(wingW, -(ZONE_EDGE_X + wingW / 2), plankTexture(wingW / 2, depth / 2, 11), 0x9a7660, 0.7);
   addFloor(wingW, ZONE_EDGE_X + wingW / 2, carpetTexture(wingW / 1.2, depth / 1.2), 0xffffff, 0.95);
 
-  // Kilimler: okey yuvaları + lounge + giriş paspası (tek InstancedMesh)
+  // Kilimler: okey yuvaları + lounge + TV köşesi + giriş paspası (tek InstancedMesh)
   const rugSpots = [
+    { x: 6.6, z: -14.7, sx: 0.78, sz: 0.62, ry: 0 },
     ...OKEY_TABLE_SLOTS.map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
     { x: -13.4, z: 8.8, sx: 0.8, sz: 1.05, ry: 0 },
     { x: 0, z: 15.6, sx: 0.5, sz: 0.36, ry: 0 },
@@ -275,20 +279,13 @@ export function buildWorld(scene) {
   rugMesh.receiveShadow = true;
   scene.add(rugMesh);
 
-  // --- Dış duvarlar: alt lambri hep görünür; üst sıva + duvardaki dekor kesit grubunda ---
-  const wallGroups = {
-    north: new THREE.Group(),
-    south: new THREE.Group(),
-    west: new THREE.Group(),
-    east: new THREE.Group(),
-  };
-  for (const g of Object.values(wallGroups)) scene.add(g);
-  const wallBatch = {
-    north: new StaticBatch(),
-    south: new StaticBatch(),
-    west: new StaticBatch(),
-    east: new StaticBatch(),
-  };
+  // --- Dış duvarlar: hep görünür (kesit gizleme yok; kamera duvar içinde tutulur, main.js).
+  // Dört duvarın üst kısmı + duvar dekoru tek birleşik grupta: malzeme başına bir çizim çağrısı.
+  const wallGroup = new THREE.Group();
+  scene.add(wallGroup);
+  const wallGroups = { north: wallGroup, south: wallGroup, west: wallGroup, east: wallGroup };
+  const wallBatchAll = new StaticBatch();
+  const wallBatch = { north: wallBatchAll, south: wallBatchAll, west: wallBatchAll, east: wallBatchAll };
 
   const upperH = H - WAINSCOT;
   const span = W * 2 + 0.8;
@@ -485,7 +482,7 @@ export function buildWorld(scene) {
 
   // TV yeri: çerçeve + boş ekran + ses çubuğu (ileride ortak YouTube TV'si)
   NB.box('gloss', TV_SPOT.width + 0.16, TV_SPOT.height + 0.16, 0.1, TV_SPOT.x, TV_SPOT.y, -W + 0.05, C.black);
-  NB.box('gloss', TV_SPOT.width * 0.55, 0.1, 0.12, TV_SPOT.x, TV_SPOT.y - TV_SPOT.height / 2 - 0.22, -W + 0.07, C.iron);
+  NB.box('gloss', TV_SPOT.width * 0.55, 0.1, 0.12, TV_SPOT.x, TV_SPOT.y - TV_SPOT.height / 2 - 0.16, -W + 0.07, C.iron);
   const tvScreen = makeTvScreen(TV_SPOT.width, TV_SPOT.height);
   tvScreen.position.set(TV_SPOT.x, TV_SPOT.y, -W + 0.105);
   wallGroups.north.add(tvScreen);
@@ -649,6 +646,25 @@ export function buildWorld(scene) {
     }
   }
 
+  // --- TV köşesi: TV'ye dönük iki kanepe (salon oturma yerleri 3-6) + alçak sehpa ---
+  for (const sf of TV_SOFAS) {
+    B.push(sf.x, 0, sf.z, sf.ry);
+    B.box('matte', 2.0, 0.3, 0.86, 0, 0.15, 0, C.woodDark); // kaide
+    B.box('gloss', 1.84, 0.16, 0.78, 0, 0.38, 0.02, C.leather); // minder
+    B.box('gloss', 1.84, 0.56, 0.2, 0, 0.66, -0.36, C.leather); // sırtlık (oturanın arkası, -Z)
+    for (const ax of [-0.96, 0.96]) B.box('gloss', 0.16, 0.5, 0.86, ax, 0.5, 0, C.leather); // kolçak
+    for (const ox of [-0.48, 0.48]) {
+      B.add('matte', boxGeo(0.4, 0.34, 0.12), ox < 0 ? 0xd9a441 : 0x2f4a6a, ox, 0.62, -0.22, -0.2, 0, 0);
+    }
+    for (const lx of [-0.9, 0.9]) for (const lz of [-0.34, 0.34]) B.box('metal', 0.06, 0.06, 0.06, lx, 0.02, lz, C.brass);
+    B.pop();
+  }
+  B.push(TV_SPOT.x, 0, -15.3);
+  B.box('gloss', 1.3, 0.06, 0.6, 0, 0.42, 0, C.woodLight);
+  for (const lx of [-0.55, 0.55]) for (const lz of [-0.22, 0.22]) B.box('matte', 0.05, 0.4, 0.05, lx, 0.2, lz, C.woodDark);
+  B.cyl('metal', 0.16, 0.16, 0.02, 12, 0.3, 0.46, 0, C.brass); // çay tepsisi
+  B.pop();
+
   // Saksılar (köşeler + giriş)
   for (const p of DECOR_CIRCLES.slice(0, 4)) {
     B.cyl('matte', 0.32, 0.24, 0.55, 10, p.x, 0.275, p.z, C.terracotta);
@@ -672,20 +688,14 @@ export function buildWorld(scene) {
 
   // Birleştir
   B.build(scene, MAT);
-  for (const k of Object.keys(wallGroups)) wallBatch[k].build(wallGroups[k], WALL_MAT);
-
-  // --- Kesit (cutaway): kamera bir duvarın gerisine geçince o duvarın üst kısmı gizlenir ---
-  const cut = W - 0.25;
-  scene.onBeforeRender = (_r, _s, cam) => {
-    const p = cam.position;
-    wallGroups.north.visible = p.z > -cut;
-    wallGroups.south.visible = p.z < cut;
-    wallGroups.west.visible = p.x > -cut;
-    wallGroups.east.visible = p.x < cut;
-  };
+  wallBatchAll.build(wallGroup, WALL_MAT);
 
   return {
     tvScreen, // ileride YouTube dokusu bu ekrana bağlanacak
+    // Kalite profili: ilk n nokta ışık yanar (ışık sayısı değişince shader'lar bir kez yeniden derlenir)
+    setPointLightCount(n) {
+      pointLights.forEach((pl, i) => (pl.visible = i < n));
+    },
     setOkeyDecorVisible(tableIdOrVisible, maybeVisible) {
       if (typeof tableIdOrVisible === 'number') {
         const group = okeyDecorGroups.get(tableIdOrVisible);

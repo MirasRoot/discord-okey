@@ -91,7 +91,26 @@ for (const sx of [-ZONE_EDGE_X, ZONE_EDGE_X]) {
 }
 
 // TV yeri (kuzey duvarı, çay ocağının doğusu): ileride ortak YouTube TV'si
-export const TV_SPOT = { x: 6.6, y: 2.75, width: 3.2, height: 1.8 };
+export const TV_SPOT = { x: 6.6, y: 2.6, width: 4.2, height: 2.36 };
+
+// TV karşısındaki iki kanepe (merkez + yön: TV'ye dönük). Oturma yerleri LOUNGE_SEATS 3-6.
+export const TV_SOFAS = [
+  { x: 5.1, z: -13.4, ry: 2.79 },
+  { x: 8.1, z: -13.4, ry: -2.79 },
+];
+
+// Salon oturma yerleri (okey dışı) — server-rs/src/world.rs LOUNGE_SEATS ile eşleşir.
+// 0-2: lounge divanı (doğuya bakar); 3-6: TV kanepeleri. lookAt: oturunca kameranın baktığı nokta.
+const TV_LOOK = { x: TV_SPOT.x, y: TV_SPOT.y - 0.2, z: -WALL_INNER };
+export const LOUNGE_SEATS = [
+  { index: 0, x: -16.75, z: 7.55, ry: Math.PI / 2, standX: -15.5, standZ: 7.55 },
+  { index: 1, x: -16.75, z: 8.65, ry: Math.PI / 2, standX: -15.5, standZ: 8.65 },
+  { index: 2, x: -16.75, z: 9.75, ry: Math.PI / 2, standX: -15.5, standZ: 9.75 },
+  { index: 3, x: 4.583, z: -13.589, ry: 2.79, standX: 4.927, standZ: -14.528, lookAt: TV_LOOK },
+  { index: 4, x: 5.617, z: -13.211, ry: 2.79, standX: 5.96, standZ: -14.15, lookAt: TV_LOOK },
+  { index: 5, x: 7.583, z: -13.211, ry: -2.79, standX: 7.24, standZ: -14.15, lookAt: TV_LOOK },
+  { index: 6, x: 8.617, z: -13.589, ry: -2.79, standX: 8.273, standZ: -14.528, lookAt: TV_LOOK },
+];
 
 // Lounge (batı-güney) yan masaları
 export const SIDE_TABLES = [
@@ -108,6 +127,9 @@ export const DECOR_CIRCLES = [
   { x: -16.6, z: -3.0, r: 0.55 }, // atari dolabı
   { x: -16.85, z: 7.7, r: 0.6 }, // divan
   { x: -16.85, z: 9.6, r: 0.6 }, // divan
+  { x: 6.6, z: -15.3, r: 0.6 }, // TV sehpası
+  // TV kanepeleri (her biri iki daire; oturma yerleri dairelerin içinde, kalkış noktaları dışında)
+  ...TV_SOFAS.flatMap((s) => [-0.5, 0.5].map((o) => ({ x: s.x + Math.cos(s.ry) * o, z: s.z - Math.sin(s.ry) * o, r: 0.55 }))),
 ];
 
 // AABB çarpışma kutuları — server-rs/src/world.rs ile eşleşir (masalar + OTHER_STATIC_BOXES)

@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
-import { INTERACT, OKEY_TABLE, OKEY_TABLES } from './constants.js';
+import { INTERACT, LOUNGE_SEATS, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord } from './discord.js';
 import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
@@ -8,7 +8,8 @@ import { TABLE_Y, getSeatedCameraPose } from './okey-tiles.js';
 import { createOkeyUI } from './okey-ui.js';
 import { createTeaFlightManager } from './tea.js';
 import { createUI } from './ui.js';
-import { buildWorld, resolvePlayerCollisions } from './world.js';
+import { createPerfAndQuality } from './perf.js';
+import { buildWorld, isLowEnd, resolvePlayerCollisions } from './world.js';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -31,7 +32,7 @@ const scene = new THREE.Scene();
 
 const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 120);
 
-const renderer = new THREE.WebGLRenderer({ antialias: true });
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
@@ -41,11 +42,17 @@ renderer.toneMappingExposure = 1.05;
 container.appendChild(renderer.domElement);
 
 const world = buildWorld(scene);
+// Kalite profili (DPR, gölge türü, ışık sayısı) + ?perf=1 ölçüm katmanı
+const perf = createPerfAndQuality({ renderer, scene, camera, world, isLowEnd: isLowEnd() });
 const teaFlights = createTeaFlightManager(scene);
 
 // --- Oyun Durumu ---
 const players = new Map(); // id -> oyuncu kaydı
 const tableSeatsOccupied = OKEY_TABLES.map(() => [null, null, null, null]);
+// Salon oturma yerleri (okey dışı): dizin -> oyuncu id
+const loungeOccupied = LOUNGE_SEATS.map(() => null);
+// En yakın boş yer aramasında her karede nesne üretmemek için hazır hedefler
+const LOUNGE_TARGETS = LOUNGE_SEATS.map((s) => ({ kind: 'salon', index: s.index, x: s.x, z: s.z }));
 const seenIds = new Set();
 
 let myId = null;
@@ -163,6 +170,27 @@ function extractSeatInfo(sp) {
   return { tableId: null, seat: null };
 }
 
+function extractSalon(sp) {
+  return sp && Number.isInteger(sp.salon) && sp.salon >= 0 && sp.salon < LOUNGE_SEATS.length ? sp.salon : null;
+}
+
+// Kamera dış duvarların içinde kalır: origin -> pos doğrusu duvar düzlemini geçiyorsa pos öne çekilir
+const CAM_WALL_LIMIT = WALL_INNER - 0.3;
+function constrainCameraToRoom(origin, pos) {
+  let t = 1;
+  const L = CAM_WALL_LIMIT;
+  const dx = pos.x - origin.x;
+  const dz = pos.z - origin.z;
+  if (pos.x > L && dx > 1e-6) t = Math.min(t, (L - origin.x) / dx);
+  else if (pos.x < -L && dx < -1e-6) t = Math.min(t, (-L - origin.x) / dx);
+  if (pos.z > L && dz > 1e-6) t = Math.min(t, (L - origin.z) / dz);
+  else if (pos.z < -L && dz < -1e-6) t = Math.min(t, (-L - origin.z) / dz);
+  if (t < 1) {
+    t = Math.max(0, t);
+    pos.set(origin.x + dx * t, origin.y + (pos.y - origin.y) * t, origin.z + dz * t);
+  }
+}
+
 // --- Oyuncu Yönetimi ---
 function addPlayer(data) {
   const isAway = Boolean(data.away);
@@ -184,6 +212,7 @@ function addPlayer(data) {
     teaGiven: data.teaGiven || 0,
     tableId: seatInfo.tableId,
     seat: seatInfo.seat,
+    salon: extractSalon(data),
     away: isAway,
     anim: data.anim || 'idle',
     x: data.x,
@@ -214,6 +243,7 @@ function clearAllPlayers() {
   for (let t = 0; t < tableSeatsOccupied.length; t++) {
     tableSeatsOccupied[t].fill(null);
   }
+  loungeOccupied.fill(null);
   seatedCount = 0;
 }
 
@@ -296,6 +326,7 @@ const okeyUI = createOkeyUI({
   onStand: () => net.send({ t: 'stand' }),
 });
 
+const tableLamps = [];
 tables3d = OKEY_TABLES.map((table) =>
   createOkeyTable3D({
     scene,
@@ -305,6 +336,12 @@ tables3d = OKEY_TABLES.map((table) =>
     onIntent: (intent) => okeyUI.handleIntent(intent, table.id),
   })
 );
+
+// Masa lambaları (gölgeli SpotLight): oyun yokken intensity 0 olsa da gölge haritası her kare
+// çizilir ve her malzemede ışık/gölge maliyeti ödenir; söndüğünde görünmez yapılır (animate).
+scene.traverse((o) => {
+  if (o.isSpotLight) tableLamps.push(o);
+});
 
 window.addEventListener('focus', () => {
   if (joined) okeyUI.requestSync();
@@ -395,6 +432,7 @@ function handleServerMessage(msg) {
     for (let t = 0; t < tableSeatsOccupied.length; t++) {
       tableSeatsOccupied[t].fill(null);
     }
+    loungeOccupied.fill(null);
     seatedCount = 0;
 
     for (let i = 0; i < msg.players.length; i++) {
@@ -406,6 +444,8 @@ function handleServerMessage(msg) {
         tableSeatsOccupied[seatInfo.tableId][seatInfo.seat] = sp.id;
         seatedCount += 1;
       }
+      const salon = extractSalon(sp);
+      if (salon !== null) loungeOccupied[salon] = sp.id;
 
       if (sp.id === myId) {
         let me = players.get(myId);
@@ -417,12 +457,18 @@ function handleServerMessage(msg) {
         me.away = Boolean(sp.away);
 
         // Oturma/kalkma durumu sunucudan senkronlanır
-        if (seatInfo.tableId !== me.tableId || seatInfo.seat !== me.seat) {
+        if (seatInfo.tableId !== me.tableId || seatInfo.seat !== me.seat || salon !== me.salon) {
+          const salonSatDown = salon !== null && me.salon !== salon;
           me.tableId = seatInfo.tableId;
           me.seat = seatInfo.seat;
+          me.salon = salon;
           me.x = sp.x;
           me.z = sp.z;
-          if (me.seat !== null) {
+          if (salonSatDown) {
+            // Kalkınca takip kamerası oturduğu yönün arkasından devam etsin
+            camYaw = LOUNGE_SEATS[salon].ry + Math.PI;
+          }
+          if (me.seat !== null || me.salon !== null) {
             me.ry = sp.ry;
             me.anim = 'sit';
           } else {
@@ -441,6 +487,7 @@ function handleServerMessage(msg) {
         remote.teaGiven = sp.teaGiven || 0;
         remote.tableId = seatInfo.tableId;
         remote.seat = seatInfo.seat;
+        remote.salon = salon;
         remote.away = Boolean(sp.away);
         remote.anim = sp.anim || 'idle';
 
@@ -474,6 +521,9 @@ function handleServerMessage(msg) {
       for (let i = 0; i < tableSeatsOccupied[t].length; i++) {
         if (tableSeatsOccupied[t][i] === msg.id) tableSeatsOccupied[t][i] = null;
       }
+    }
+    for (let i = 0; i < loungeOccupied.length; i++) {
+      if (loungeOccupied[i] === msg.id) loungeOccupied[i] = null;
     }
     ui.setPlayerCount(players.size);
     syncOkeySeats();
@@ -563,6 +613,10 @@ window.addEventListener('keydown', (e) => {
       okeyUI.setSpectating(false);
       return;
     }
+    if (me.salon !== null) {
+      net.send({ t: 'stand' });
+      return;
+    }
     if (me.seat !== null) {
       if (e.code === 'KeyQ' && okeyUI.hasActiveGame(me.tableId)) return;
       if (e.code === 'Escape') {
@@ -579,8 +633,12 @@ window.addEventListener('keydown', (e) => {
       okeyUI.setSpectating(true, nearestWatchTableId);
       return;
     }
-    if (me.seat === null && ePrefersSit && nearestEmptySeat) {
-      net.send({ t: 'sit', masa: nearestEmptySeat.tableId, seat: nearestEmptySeat.index });
+    if (me.seat === null && me.salon === null && ePrefersSit && nearestEmptySeat) {
+      if (nearestEmptySeat.kind === 'salon') {
+        net.send({ t: 'sit', salon: nearestEmptySeat.index });
+      } else {
+        net.send({ t: 'sit', masa: nearestEmptySeat.tableId, seat: nearestEmptySeat.index });
+      }
       return;
     }
     if (nearestPlayer && nearestPlayerDist <= INTERACT.TEA_RANGE) {
@@ -595,9 +653,11 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyF') {
     if (
       me.seat === null &&
+      me.salon === null &&
       nearestPlayer &&
       nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
-      nearestPlayer.seat === null
+      nearestPlayer.seat === null &&
+      nearestPlayer.salon === null
     ) {
       if (now - lastPunchSentAt >= INTERACT.PUNCH_COOLDOWN_MS) {
         lastPunchSentAt = now;
@@ -616,7 +676,7 @@ window.addEventListener('keyup', (e) => {
 let lastTime = performance.now();
 
 function updateLocalMovement(me, dt) {
-  if (me.seat !== null) {
+  if (me.seat !== null || me.salon !== null) {
     me.anim = 'sit';
     me.speed = 0;
     return;
@@ -725,6 +785,11 @@ function updateInteractions(me) {
     return;
   }
 
+  if (me.salon !== null) {
+    ui.setHint(nearestPlayer ? 'Q: Kalk  E: Çay ısmarla' : 'Q: Kalk', false);
+    return;
+  }
+
   // İzleyici izlediği masadan uzaklaşırsa izleme ekranı otomatik kapanır
   if (okeyUI.isSpectating()) {
     const specTableId = okeyUI.getSpectatingTableId();
@@ -753,6 +818,17 @@ function updateInteractions(me) {
     }
   }
 
+  // Salon oturma yerleri (divan, TV kanepeleri): okey koltuğuyla birlikte en yakını seçilir
+  for (let i = 0; i < LOUNGE_TARGETS.length; i++) {
+    if (loungeOccupied[i] !== null) continue;
+    const s = LOUNGE_TARGETS[i];
+    const d = Math.hypot(s.x - me.x, s.z - me.z);
+    if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
+      nearestSeatDist = d;
+      nearestEmptySeat = s;
+    }
+  }
+
   // İzlenebilir en yakın aktif masayı bul
   let nearestWatchDist = Infinity;
   for (let ti = 0; ti < OKEY_TABLES.length; ti++) {
@@ -775,7 +851,8 @@ function updateInteractions(me) {
   const canPunch =
     nearestPlayer !== null &&
     nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
-    nearestPlayer.seat === null;
+    nearestPlayer.seat === null &&
+    nearestPlayer.salon === null;
 
   if (ePrefersWatch) {
     ui.setHint(canPunch ? 'F: Yumruk  E: İzle' : 'E: İzle', false);
@@ -805,7 +882,20 @@ function updateCamera(me, dt) {
       camTarget.y + Math.sin(camPitch) * activeCamDist,
       camTarget.z + Math.cos(camYaw) * horizDist
     );
+    constrainCameraToRoom(camTarget, desiredCamPos);
     camera.position.copy(desiredCamPos);
+  } else if (me.salon !== null && LOUNGE_SEATS[me.salon]) {
+    // Salon yerinde: oturanın arkasından, baktığı yöne (TV kanepelerinde TV'ye) dönük sabit kamera
+    const s = LOUNGE_SEATS[me.salon];
+    const fx = Math.sin(s.ry);
+    const fz = Math.cos(s.ry);
+    if (s.lookAt) desiredLookAt.set(s.lookAt.x, s.lookAt.y, s.lookAt.z);
+    else desiredLookAt.set(s.x + fx * 4, 1.1, s.z + fz * 4);
+    camTarget.lerp(desiredLookAt, damp);
+    desiredCamPos.set(s.x - fx * 2.4, 2.0, s.z - fz * 2.4);
+    seatedLookAt.set(s.x, 1.3, s.z);
+    constrainCameraToRoom(seatedLookAt, desiredCamPos);
+    camera.position.lerp(desiredCamPos, damp);
   } else if (me.seat !== null) {
     // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)
     targetFov = 62;
@@ -832,6 +922,7 @@ function updateCamera(me, dt) {
       camTarget.y + Math.sin(specPitch) * specDist,
       camTarget.z + Math.cos(camYaw) * specHoriz
     );
+    constrainCameraToRoom(camTarget, desiredCamPos);
     camera.position.lerp(desiredCamPos, damp);
   } else {
     // Ayakta yürürken normal takip kamerası
@@ -845,7 +936,10 @@ function updateCamera(me, dt) {
       camTarget.y + Math.sin(camPitch) * activeCamDist,
       camTarget.z + Math.cos(camYaw) * horizDist
     );
+    // Kamera çarpışması: dış duvarın gerisine geçmez, oyuncuya doğru yaklaşır (lerp yumuşatır)
+    constrainCameraToRoom(camTarget, desiredCamPos);
     camera.position.lerp(desiredCamPos, damp);
+    constrainCameraToRoom(camTarget, camera.position);
   }
 
   if (Math.abs(camera.fov - targetFov) > 0.02) {
@@ -897,10 +991,16 @@ function animate(now) {
     }
   }
 
+  for (let i = 0; i < tableLamps.length; i++) {
+    tableLamps[i].visible = tableLamps[i].intensity > 0;
+  }
+
   teaFlights.update(dt, getAvatarById);
   updateCamera(me, dt);
 
+  perf.beginRender();
   renderer.render(scene, camera);
+  perf.endRender();
 }
 
 requestAnimationFrame(animate);
