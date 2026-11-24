@@ -4,13 +4,14 @@ mod protocol;
 mod world;
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -33,8 +34,13 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 const WEB_ROOM_KEY: &str = "web";
 const MAX_ROOMS: usize = 64;
+const MAX_DISCORD_ROOMS_PER_USER: usize = 2;
 const DISCORD_ROOM_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOKEN_MAX_BODY_BYTES: usize = 4 * 1024;
+const TOKEN_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const IP_RATE_WINDOW: Duration = Duration::from_secs(60);
+const IP_RATE_LIMIT: usize = 20;
+const IP_RATE_MAX_ENTRIES: usize = 4096;
 const JOIN_ERR_DISCORD: &str = "Discord doğrulaması başarısız.";
 
 struct RoomStore {
@@ -67,10 +73,92 @@ impl RoomStore {
     }
 }
 
+struct IpRateLimiter {
+    entries: HashMap<IpAddr, VecDeque<Instant>>,
+}
+
+impl IpRateLimiter {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn check_and_record(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(times) = self.entries.get_mut(&ip) {
+            prune_window(times, now);
+            if times.len() >= IP_RATE_LIMIT {
+                return false;
+            }
+            times.push_back(now);
+            return true;
+        }
+
+        if self.entries.len() >= IP_RATE_MAX_ENTRIES {
+            self.prune_expired(now);
+            if self.entries.len() >= IP_RATE_MAX_ENTRIES {
+                return false;
+            }
+        }
+
+        let mut times = VecDeque::with_capacity(4);
+        times.push_back(now);
+        self.entries.insert(ip, times);
+        true
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, times| {
+            prune_window(times, now);
+            !times.is_empty()
+        });
+    }
+}
+
+fn prune_window(times: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&front) = times.front() {
+        if now.saturating_duration_since(front) >= IP_RATE_WINDOW {
+            times.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer_addr: SocketAddr) -> IpAddr {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .and_then(|first| first.parse::<IpAddr>().ok())
+        .unwrap_or_else(|| peer_addr.ip())
+}
+
 #[derive(Clone)]
 struct AppState {
     rooms: Arc<Mutex<RoomStore>>,
     discord: Option<Arc<DiscordClient>>,
+    ip_limiter: Arc<Mutex<IpRateLimiter>>,
+    token_body_timeout: Duration,
+}
+
+impl AppState {
+    fn new(rooms: Arc<Mutex<RoomStore>>, discord: Option<Arc<DiscordClient>>) -> Self {
+        Self {
+            rooms,
+            discord,
+            ip_limiter: Arc::new(Mutex::new(IpRateLimiter::new())),
+            token_body_timeout: TOKEN_BODY_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinRoomError {
+    UserRoomLimit,
+    ServerRoomLimit,
+    RoomFull,
 }
 
 #[derive(Deserialize)]
@@ -93,23 +181,22 @@ async fn main() {
     }
 
     let rooms = Arc::new(Mutex::new(RoomStore::new()));
-    let state = AppState {
-        rooms: Arc::clone(&rooms),
-        discord,
-    };
+    let state = AppState::new(Arc::clone(&rooms), discord);
 
-    // 15 Hz durum yayını, away süre aşımı ve boş Discord odalarını temizleme görevi
+    // 15 Hz durum yayını, away süre aşımı, boş Discord odalarını ve IP hız sınırlarını temizleme görevi
     let tick_rooms = Arc::clone(&rooms);
+    let tick_ip_limiter = Arc::clone(&state.ip_limiter);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let deliveries =
-                tick_all_rooms(&tick_rooms, Instant::now(), DISCORD_ROOM_IDLE_TTL).await;
+            let now = Instant::now();
+            let deliveries = tick_all_rooms(&tick_rooms, now, DISCORD_ROOM_IDLE_TTL).await;
             for d in deliveries {
                 deliver(d);
             }
+            tick_ip_limiter.lock().await.prune_expired(now);
         }
     });
 
@@ -127,7 +214,12 @@ async fn main() {
 
     println!("Kahvehane sunucusu ws://{addr} üzerinde hazır.");
 
-    if let Err(err) = axum::serve(listener, app).await {
+    if let Err(err) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
         eprintln!("Sunucu hatası: {err}");
     }
 }
@@ -206,12 +298,33 @@ async fn tick_all_rooms(
     all_deliveries
 }
 
-async fn token_handler(State(state): State<AppState>, body: Body) -> impl IntoResponse {
+async fn token_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> impl IntoResponse {
     let Some(discord) = state.discord.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Ok(bytes) = to_bytes(body, TOKEN_MAX_BODY_BYTES).await else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let client_ip = extract_client_ip(&headers, peer_addr);
+    if !state
+        .ip_limiter
+        .lock()
+        .await
+        .check_and_record(client_ip, Instant::now())
+    {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let bytes = match tokio::time::timeout(
+        state.token_body_timeout,
+        to_bytes(body, TOKEN_MAX_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     let Ok(req) = serde_json::from_slice::<TokenReq>(&bytes) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -222,6 +335,7 @@ async fn token_handler(State(state): State<AppState>, body: Body) -> impl IntoRe
     match discord.exchange_code(&req.code).await {
         Ok(access_token) => (StatusCode::OK, Json(TokenRes { access_token })).into_response(),
         Err(DiscordError::InvalidInput) => StatusCode::BAD_REQUEST.into_response(),
+        Err(DiscordError::Busy) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
@@ -229,14 +343,82 @@ async fn token_handler(State(state): State<AppState>, body: Body) -> impl IntoRe
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let client_ip = extract_client_ip(&headers, peer_addr);
     // Aşırı büyük paketlere karşı koruma; >1 KB mesajlar aşağıda sessizce yok sayılır
     ws.max_message_size(MAX_PAYLOAD_BYTES)
         .max_frame_size(MAX_PAYLOAD_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket(socket, state, client_ip))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+#[allow(clippy::too_many_arguments)]
+async fn join_room(
+    rooms: &Arc<Mutex<RoomStore>>,
+    target_room_key: &str,
+    join_name: Option<&str>,
+    resume: Option<&str>,
+    discord_id: Option<&str>,
+    avatar: Option<&str>,
+    tx: mpsc::Sender<String>,
+    kick_tx: oneshot::Sender<()>,
+    now: Instant,
+) -> Result<(Arc<Mutex<World>>, u64, String, Vec<Delivery>), JoinRoomError> {
+    if let Some(did) = discord_id {
+        let mut store = rooms.lock().await;
+        let mut other_discord_rooms = 0usize;
+        for (key, world_arc) in &store.rooms {
+            if key == WEB_ROOM_KEY || key == target_room_key {
+                continue;
+            }
+            let world = world_arc.lock().await;
+            if world.has_discord_player(did) {
+                other_discord_rooms += 1;
+                if other_discord_rooms >= MAX_DISCORD_ROOMS_PER_USER {
+                    return Err(JoinRoomError::UserRoomLimit);
+                }
+            }
+        }
+
+        let world_arc = store
+            .get_or_create_room(target_room_key)
+            .ok_or(JoinRoomError::ServerRoomLimit)?;
+        let mut world = world_arc.lock().await;
+        let cid = world.next_conn_id();
+        let (assigned_id, deliveries) = world
+            .handle_join(
+                cid,
+                join_name,
+                resume,
+                Some(did),
+                avatar,
+                tx,
+                kick_tx,
+                now,
+            )
+            .ok_or(JoinRoomError::RoomFull)?;
+        drop(world);
+        drop(store);
+        return Ok((world_arc, cid, assigned_id, deliveries));
+    }
+
+    let world_arc = {
+        let mut store = rooms.lock().await;
+        store
+            .get_or_create_room(target_room_key)
+            .ok_or(JoinRoomError::ServerRoomLimit)?
+    };
+    let mut world = world_arc.lock().await;
+    let cid = world.next_conn_id();
+    let (assigned_id, deliveries) = world
+        .handle_join(cid, join_name, resume, None, avatar, tx, kick_tx, now)
+        .ok_or(JoinRoomError::RoomFull)?;
+    drop(world);
+    Ok((world_arc, cid, assigned_id, deliveries))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(CLIENT_CHANNEL_CAP);
 
@@ -353,29 +535,40 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         let (target_room_key, join_name, discord_id, avatar) =
                             match mode.as_deref() {
                                 Some("discord") => {
-                                    let verified = match (
-                                        state.discord.as_ref(),
-                                        access_token.as_deref(),
-                                        instance_id.as_deref(),
-                                    ) {
-                                        (Some(client), Some(tok), Some(inst))
-                                            if discord::validate_access_token(tok)
-                                                && discord::validate_instance_id(inst) =>
-                                        {
-                                            match client.fetch_me(tok).await {
-                                                Ok(user) => {
-                                                    match client
-                                                        .verify_instance(inst, &user.id)
-                                                        .await
-                                                    {
-                                                        Ok(()) => Some((inst.to_owned(), user)),
-                                                        Err(_) => None,
+                                    let ip_allowed = state
+                                        .ip_limiter
+                                        .lock()
+                                        .await
+                                        .check_and_record(client_ip, Instant::now());
+                                    let verified = if ip_allowed {
+                                        match (
+                                            state.discord.as_ref(),
+                                            access_token.as_deref(),
+                                            instance_id.as_deref(),
+                                        ) {
+                                            (Some(client), Some(tok), Some(inst))
+                                                if discord::validate_access_token(tok)
+                                                    && discord::validate_instance_id(inst) =>
+                                            {
+                                                match client.fetch_me(tok).await {
+                                                    Ok(user) => {
+                                                        match client
+                                                            .verify_instance(inst, &user.id)
+                                                            .await
+                                                        {
+                                                            Ok(()) => {
+                                                                Some((inst.to_owned(), user))
+                                                            }
+                                                            Err(_) => None,
+                                                        }
                                                     }
+                                                    Err(_) => None,
                                                 }
-                                                Err(_) => None,
                                             }
+                                            _ => None,
                                         }
-                                        _ => None,
+                                    } else {
+                                        None
                                     };
 
                                     let Some((inst, user)) = verified else {
@@ -400,44 +593,40 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 Some(_) => break,
                             };
 
-                        let world_arc = {
-                            let mut store = state.rooms.lock().await;
-                            store.get_or_create_room(&target_room_key)
-                        };
-                        let Some(world_arc) = world_arc else {
-                            if discord_id.is_some() {
-                                if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
-                                    t: "join_hata",
-                                    mesaj: JOIN_ERR_DISCORD,
-                                }) {
-                                    let _ = tx.try_send(err_raw);
-                                }
-                                flush_writer = true;
-                            }
-                            break;
-                        };
-
                         let join_now = Instant::now();
                         last_activity = tokio::time::Instant::now();
-                        let join_res = {
-                            let mut world = world_arc.lock().await;
-                            let cid = world.next_conn_id();
-                            conn_id = cid;
-                            world.handle_join(
-                                cid,
-                                join_name.as_deref(),
-                                resume.as_deref(),
-                                discord_id.as_deref(),
-                                avatar.as_deref(),
-                                tx.clone(),
-                                kick_tx,
-                                join_now,
-                            )
+                        let (world_arc, cid, assigned_id, deliveries) = match join_room(
+                            &state.rooms,
+                            &target_room_key,
+                            join_name.as_deref(),
+                            resume.as_deref(),
+                            discord_id.as_deref(),
+                            avatar.as_deref(),
+                            tx.clone(),
+                            kick_tx,
+                            join_now,
+                        )
+                        .await
+                        {
+                            Ok(joined) => joined,
+                            Err(JoinRoomError::UserRoomLimit | JoinRoomError::ServerRoomLimit) => {
+                                if discord_id.is_some() {
+                                    if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
+                                        t: "join_hata",
+                                        mesaj: JOIN_ERR_DISCORD,
+                                    }) {
+                                        let _ = tx.try_send(err_raw);
+                                    }
+                                    flush_writer = true;
+                                }
+                                break;
+                            }
+                            Err(JoinRoomError::RoomFull) => {
+                                // Oda dolu (en fazla 64 oyuncu); join reddedilip soket kapatılır
+                                break;
+                            }
                         };
-                        let Some((assigned_id, deliveries)) = join_res else {
-                            // Oda dolu (en fazla 64 oyuncu); join reddedilip soket kapatılır
-                            break;
-                        };
+                        conn_id = cid;
                         room_world = Some(world_arc);
                         player_id = Some(assigned_id);
                         for d in deliveries {
@@ -575,10 +764,16 @@ fn deliver(delivery: Delivery) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     use super::*;
-    use crate::discord::test_helpers::{env_lock, spawn_mock_discord, EnvGuard};
+    use crate::discord::test_helpers::{
+        env_lock, spawn_mock_discord, spawn_mock_discord_full, EnvGuard,
+    };
 
     #[tokio::test]
     async fn oda_izolasyonu_farkli_instance_farkli_dunya() {
@@ -713,14 +908,15 @@ mod tests {
         let http = reqwest::Client::new();
 
         // 1) Discord kapalıyken 503
-        let disabled_state = AppState {
-            rooms: Arc::new(Mutex::new(RoomStore::new())),
-            discord: None,
-        };
+        let disabled_state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), None);
         let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind 1");
         let addr1 = l1.local_addr().expect("addr 1");
         tokio::spawn(async move {
-            let _ = axum::serve(l1, build_router(disabled_state)).await;
+            let _ = axum::serve(
+                l1,
+                build_router(disabled_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let r503 = http
@@ -743,14 +939,18 @@ mod tests {
             ]);
             DiscordConfig::from_env().expect("cfg")
         };
-        let enabled_state = AppState {
-            rooms: Arc::new(Mutex::new(RoomStore::new())),
-            discord: Some(Arc::new(DiscordClient::new(cfg))),
-        };
+        let enabled_state = AppState::new(
+            Arc::new(Mutex::new(RoomStore::new())),
+            Some(Arc::new(DiscordClient::new(cfg))),
+        );
         let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
         let addr2 = l2.local_addr().expect("addr 2");
         tokio::spawn(async move {
-            let _ = axum::serve(l2, build_router(enabled_state)).await;
+            let _ = axum::serve(
+                l2,
+                build_router(enabled_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         // Başarılı takas -> 200
@@ -793,5 +993,306 @@ mod tests {
             .expect("502 isteği");
         assert_eq!(r502.status(), reqwest::StatusCode::BAD_GATEWAY);
         assert!(r502.text().await.unwrap().is_empty());
+    }
+
+    async fn mock_discord_client_full() -> (Arc<DiscordClient>, crate::discord::test_helpers::MockDiscordState) {
+        let (mock_base, mock_state) = spawn_mock_discord_full().await;
+        let cfg = {
+            let _lock = env_lock().lock().await;
+            let _guard = EnvGuard::set(&[
+                ("DISCORD_CLIENT_ID", Some("test_app")),
+                ("DISCORD_CLIENT_SECRET", Some("test_secret")),
+                ("DISCORD_BOT_TOKEN", Some("test_bot_token")),
+                ("DISCORD_API_BASE", Some(&mock_base)),
+            ]);
+            DiscordConfig::from_env().expect("cfg")
+        };
+        (Arc::new(DiscordClient::new(cfg)), mock_state)
+    }
+
+    #[tokio::test]
+    async fn ip_siniri_discord_join_ve_api_token_toplam_20() {
+        // X-Forwarded-For ayrıştırma ve soket adresine geri dönüş
+        let peer: SocketAddr = "127.0.0.1:50000".parse().expect("peer");
+        let mut h = HeaderMap::new();
+        assert_eq!(extract_client_ip(&h, peer), "127.0.0.1".parse::<IpAddr>().unwrap());
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
+        );
+        assert_eq!(extract_client_ip(&h, peer), "203.0.113.10".parse::<IpAddr>().unwrap());
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("not-an-ip"),
+        );
+        assert_eq!(extract_client_ip(&h, peer), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        let ip_limiter = Arc::clone(&state.ip_limiter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        let test_ip: IpAddr = "198.51.100.5".parse().expect("ip");
+
+        // 15 adet /api/token isteği (bad_code negatif önbellekten döndüğü için token kovası tüketilmez)
+        for _ in 0..15 {
+            let r = http
+                .post(format!("http://{addr}/api/token"))
+                .header("x-forwarded-for", "198.51.100.5, 10.0.0.1")
+                .json(&serde_json::json!({ "code": "bad_code" }))
+                .send()
+                .await
+                .expect("token isteği");
+            assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 1);
+
+        // Aynı IP için 5 adet Discord join denemesi -> toplam 20
+        let now = Instant::now();
+        {
+            let mut limiter = ip_limiter.lock().await;
+            for _ in 0..5 {
+                assert!(limiter.check_and_record(test_ip, now));
+            }
+        }
+
+        // 21. istek (/api/token) reddedilmeli (429)
+        let r_blocked = http
+            .post(format!("http://{addr}/api/token"))
+            .header("x-forwarded-for", "198.51.100.5")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("engellenen istek");
+        assert_eq!(r_blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(r_blocked.text().await.unwrap().is_empty());
+
+        // Aynı IP için Discord join de reddedilmeli
+        assert!(!ip_limiter.lock().await.check_and_record(test_ip, Instant::now()));
+
+        // Farklı IP etkilenmemeli
+        let r_other = http
+            .post(format!("http://{addr}/api/token"))
+            .header("x-forwarded-for", "198.51.100.6")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("diğer IP");
+        assert_eq!(r_other.status(), reqwest::StatusCode::OK);
+
+        // Süre dolunca tick temizliği kaydı silmeli ve IP yeniden kabul edilmeli
+        let after_window = Instant::now() + IP_RATE_WINDOW + Duration::from_secs(1);
+        {
+            let mut limiter = ip_limiter.lock().await;
+            limiter.prune_expired(after_window);
+            assert!(limiter.entries.is_empty());
+            assert!(limiter.check_and_record(test_ip, after_window));
+        }
+    }
+
+    #[tokio::test]
+    async fn api_token_429_devre_kesici_503() {
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        let r1 = http
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "rate_limit_code" }))
+            .send()
+            .await
+            .expect("429 tetikleyici");
+        assert_eq!(r1.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 1);
+
+        // Devre açıkken /api/token 503 dönmeli ve API'ye gitmemeli
+        let r2 = http
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("devre açık istek");
+        assert_eq!(r2.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn kullanici_basina_en_cok_iki_discord_odasi() {
+        let rooms = Arc::new(Mutex::new(RoomStore::new()));
+        let now = Instant::now();
+
+        // 1. Discord odası -> başarılı
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (k1, _kr1) = oneshot::channel();
+        let (room1, _cid1, pid1, _) = join_room(
+            &rooms,
+            "d:inst-1",
+            Some("Miraç"),
+            None,
+            Some("disc_u1"),
+            None,
+            tx1,
+            k1,
+            now,
+        )
+        .await
+        .expect("1. oda katılımı");
+
+        // 2. Discord odası -> başarılı
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (k2, _kr2) = oneshot::channel();
+        let _ = join_room(
+            &rooms,
+            "d:inst-2",
+            Some("Miraç"),
+            None,
+            Some("disc_u1"),
+            None,
+            tx2,
+            k2,
+            now,
+        )
+        .await
+        .expect("2. oda katılımı");
+
+        // Mevcut odalardan birine tekrar katılım (devralma) izinli olmalı
+        let (tx1b, _rx1b) = mpsc::channel(16);
+        let (k1b, _kr1b) = oneshot::channel();
+        let _ = join_room(
+            &rooms,
+            "d:inst-1",
+            Some("Miraç"),
+            None,
+            Some("disc_u1"),
+            None,
+            tx1b,
+            k1b,
+            now,
+        )
+        .await
+        .expect("aynı odaya tekrar katılım");
+
+        // 3. farklı Discord odası -> UserRoomLimit ile reddedilmeli ve oda oluşturulmamalı
+        let (tx3, _rx3) = mpsc::channel(16);
+        let (k3, _kr3) = oneshot::channel();
+        let res3 = join_room(
+            &rooms,
+            "d:inst-3",
+            Some("Miraç"),
+            None,
+            Some("disc_u1"),
+            None,
+            tx3,
+            k3,
+            now,
+        )
+        .await;
+        let Err(err3) = res3 else {
+            panic!("3. Discord odası reddedilmeliydi");
+        };
+        assert_eq!(err3, JoinRoomError::UserRoomLimit);
+        assert!(!rooms.lock().await.rooms.contains_key("d:inst-3"));
+
+        // Başka bir kullanıcı 3. odayı açabilmeli
+        let (tx_u2, _rx_u2) = mpsc::channel(16);
+        let (k_u2, _kr_u2) = oneshot::channel();
+        let _ = join_room(
+            &rooms,
+            "d:inst-3",
+            Some("Diğer"),
+            None,
+            Some("disc_u2"),
+            None,
+            tx_u2,
+            k_u2,
+            now,
+        )
+        .await
+        .expect("başka kullanıcı 3. odaya katılabilmeli");
+
+        // İlk kullanıcı 1. odadan çıkınca 3. odaya katılabilmeli
+        room1.lock().await.remove_player(&pid1);
+        let (tx3_ok, _rx3_ok) = mpsc::channel(16);
+        let (k3_ok, _kr3_ok) = oneshot::channel();
+        let _ = join_room(
+            &rooms,
+            "d:inst-3",
+            Some("Miraç"),
+            None,
+            Some("disc_u1"),
+            None,
+            tx3_ok,
+            k3_ok,
+            now,
+        )
+        .await
+        .expect("boşalan kota sonrası 3. odaya katılım");
+    }
+
+    #[tokio::test]
+    async fn api_token_govde_zaman_asimi_408() {
+        assert_eq!(TOKEN_BODY_TIMEOUT, Duration::from_secs(5));
+
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        state.token_body_timeout = Duration::from_millis(150);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.expect("tcp bağlantı");
+        // 64 bayt vaat edip yalnız 11 bayt göndererek slowloris benzetimi yap
+        let partial_req = concat!(
+            "POST /api/token HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: 64\r\n",
+            "\r\n",
+            "{\"code\":\"ab"
+        );
+        stream
+            .write_all(partial_req.as_bytes())
+            .await
+            .expect("kısmi gövde yazımı");
+        stream.flush().await.expect("flush");
+
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("yanıt zaman aşımına uğramamalı")
+            .expect("yanıt okuma");
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 408"),
+            "beklenen 408 yanıtı, gelen: {resp:?}"
+        );
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 0);
     }
 }

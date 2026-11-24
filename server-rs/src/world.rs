@@ -209,6 +209,12 @@ impl World {
         self.players.is_empty()
     }
 
+    pub fn has_discord_player(&self, discord_id: &str) -> bool {
+        self.players
+            .values()
+            .any(|p| p.discord_id.as_deref() == Some(discord_id))
+    }
+
     pub fn handle_join(
         &mut self,
         conn_id: u64,
