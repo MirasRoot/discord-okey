@@ -102,6 +102,8 @@ pub enum CezaTuru {
     OkeyAtma,
     /// Yetersiz açılış cezası (GDD 6.4 tanımı; v1'de yetersiz açılış reddedilir).
     YetersizAcilis,
+    /// Soldan alınan taşı kullanamayıp geri bırakma cezası (+101).
+    SoldanAlamadi,
 }
 
 /// Kaydedilmiş bir ceza olayı.
@@ -159,7 +161,7 @@ pub enum Hamle {
     DestedenCek,
     /// Soldaki oyuncunun son attığı taşı al (aynı turda bir dizide kullanılmak zorunda).
     SoldanAl,
-    /// Bu turda soldan alınan ve henüz kullanılmamış taşı soldaki atığa geri bırak.
+    /// Bu turda soldan alınan ve henüz kullanılmamış taşı soldaki atığa geri bırak (+101 ceza).
     ///
     /// Yalnız bu tur başka açma, yeni dizi veya işleme yapılmamışsa geçerlidir;
     /// ardından oyuncu yalnızca `DestedenCek` yapabilir.
@@ -465,6 +467,13 @@ impl El {
             && !self.bu_turda_masaya_oynadi
     }
 
+    /// Sıradaki oyuncu bu turda soldan aldığı taşı geri bıraktı mı?
+    ///
+    /// `true` ise oyuncu bu turda tekrar `SoldanAl` yapamaz, yalnız `DestedenCek` yapabilir.
+    pub fn soldan_geri_birakti(&self) -> bool {
+        self.soldan_geri_birakti
+    }
+
     /// Verilen taş masadaki mevcut dizilerden en az birine işlenebilir mi?
     pub fn tas_masaya_islek_mi(&self, tas: Tas) -> bool {
         self.masa_dizileri
@@ -574,10 +583,20 @@ impl El {
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
 
-        Ok(vec![Olay::SoldanGeriBirakildi {
+        let ceza = Ceza {
             oyuncu,
-            tas: tas_id,
-        }])
+            tur: CezaTuru::SoldanAlamadi,
+            puan: 101,
+        };
+        self.cezalar.push(ceza);
+
+        Ok(vec![
+            Olay::SoldanGeriBirakildi {
+                oyuncu,
+                tas: tas_id,
+            },
+            Olay::CezaKesildi(ceza),
+        ])
     }
 
     fn ac(&mut self, oyuncu: usize, diziler: Vec<Vec<TasId>>) -> Result<Vec<Olay>, KuralHatasi> {
@@ -826,17 +845,18 @@ impl El {
         // El bitti mi? (Bitiş taşında ceza kesilmez.)
         if self.eller[oyuncu].is_empty() {
             let okeyle = ft.tas.okey_mi(self.okey);
-            let bitis_turu = if self.bu_turda_acti {
-                if okeyle {
-                    BitisTuru::EldenOkeyle
-                } else {
-                    BitisTuru::Elden
-                }
-            } else if self.acilislar[oyuncu] == AcilisTuru::Cift {
+            let bitis_turu = if self.acilislar[oyuncu] == AcilisTuru::Cift {
+                // Tek turda çiftle açıp bitirmek de Elden değil Çiftle (veya Çiftle+Okeyle) sayılır.
                 if okeyle {
                     BitisTuru::CiftleOkeyle
                 } else {
                     BitisTuru::Ciftle
+                }
+            } else if self.bu_turda_acti && self.acilislar[oyuncu] == AcilisTuru::SeriVeyaPer {
+                if okeyle {
+                    BitisTuru::EldenOkeyle
+                } else {
+                    BitisTuru::Elden
                 }
             } else if okeyle {
                 BitisTuru::Okeyle

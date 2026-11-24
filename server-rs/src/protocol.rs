@@ -1,3 +1,4 @@
+use okey_kural::Hamle;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -22,6 +23,11 @@ pub enum ClientMsg {
         seat: usize,
     },
     Stand,
+    OkeyStart,
+    Okey {
+        hamle: Hamle,
+    },
+    OkeyInvalid,
 }
 
 #[derive(Serialize)]
@@ -116,6 +122,14 @@ pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
             Some(ClientMsg::Sit { seat })
         }
         "stand" => Some(ClientMsg::Stand),
+        "okey_start" => Some(ClientMsg::OkeyStart),
+        "okey" => {
+            let hamle_val = obj.get("hamle")?;
+            match serde_json::from_value::<Hamle>(hamle_val.clone()) {
+                Ok(hamle) => Some(ClientMsg::Okey { hamle }),
+                Err(_) => Some(ClientMsg::OkeyInvalid),
+            }
+        }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
     }

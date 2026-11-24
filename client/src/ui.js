@@ -74,9 +74,9 @@ export function createUI({ onJoin }) {
     }
   }
 
-  function showToast(message) {
+  function showToast(message, variant = 'info') {
     const el = document.createElement('div');
-    el.className = 'toast';
+    el.className = variant === 'error' ? 'toast toast-error' : 'toast';
     el.textContent = message;
     toastContainer.appendChild(el);
 
@@ -89,7 +89,7 @@ export function createUI({ onJoin }) {
       setTimeout(() => {
         el.remove();
       }, 260);
-    }, 3400);
+    }, variant === 'error' ? 4200 : 3400);
   }
 
   return {

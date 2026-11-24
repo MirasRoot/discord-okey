@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use okey_kural::{
     dizi_degerlendir, el_puanla, gorunum, gosterge_sec, izleyici_gorunumu, okey_bul, sagdaki,
-    sahte_okey_degeri, soldaki, tam_set, yanci_gorunumu, AcilisTuru, Bitis, BitisTuru, CezaTuru,
-    DiziTuru, El, ElDurumu, ElKurulum, FizikselTas, Hamle, IzleyiciGorunumu, KuralHatasi, Olay,
-    Oyun, OyuncuGorunumu, Renk, Tas, TasDegeri, TasId, TurAsamasi, YanciGorunumu,
-    OYUNCU_SAYISI, TOPLAM_TAS_SAYISI, VARSAYILAN_EL_SAYISI,
+    sahte_okey_degeri, soldaki, tam_set, yanci_gorunumu, AcilisTuru, Bitis, BitisTuru, Ceza,
+    CezaTuru, DiziTuru, El, ElDurumu, ElKurulum, FizikselTas, Hamle, IzleyiciGorunumu,
+    KuralHatasi, Olay, Oyun, OyuncuGorunumu, Renk, Tas, TasDegeri, TasId, TurAsamasi,
+    YanciGorunumu, OYUNCU_SAYISI, TOPLAM_TAS_SAYISI, VARSAYILAN_EL_SAYISI,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -1909,21 +1909,30 @@ fn test_12_soldan_geri_birakma() {
         Err(KuralHatasi::SoldanAlinanKullanilmadi(o1_at.id))
     );
 
-    // SoldanGeriBirak kabul edilir; taş soldaki oyuncunun son atığına geri döner, ceza yok.
+    // SoldanGeriBirak kabul edilir; taş soldaki oyuncunun son atığına geri döner ve +101 SoldanAlamadi cezası kesilir.
+    let beklenen_ceza = Ceza {
+        oyuncu: 2,
+        tur: CezaTuru::SoldanAlamadi,
+        puan: 101,
+    };
     let geri_olaylar = el.uygula(2, Hamle::SoldanGeriBirak).unwrap();
     assert_eq!(
         geri_olaylar,
-        vec![Olay::SoldanGeriBirakildi {
-            oyuncu: 2,
-            tas: o1_at.id
-        }]
+        vec![
+            Olay::SoldanGeriBirakildi {
+                oyuncu: 2,
+                tas: o1_at.id
+            },
+            Olay::CezaKesildi(beklenen_ceza),
+        ]
     );
     assert_eq!(el.tur_asamasi(), TurAsamasi::Cekme);
     assert_eq!(el.atiklar()[1].last().map(|ft| ft.id), Some(o1_at.id));
     assert_eq!(el.soldan_alinan_bekleyen(), None);
     assert!(!el.soldan_geri_birakabilir_mi(2));
     assert!(!gorunum(&el, 2).unwrap().soldan_geri_birakabilir);
-    assert!(el.cezalar().is_empty());
+    assert!(gorunum(&el, 2).unwrap().soldan_geri_birakti);
+    assert_eq!(el.cezalar(), &[beklenen_ceza]);
     tas_korunumu_dogrula(&el);
 
     // Aynı turda tekrar SoldanAl ve At reddedilir.
@@ -1940,7 +1949,7 @@ fn test_12_soldan_geri_birakma() {
         Err(KuralHatasi::OnceCekmelisin)
     );
 
-    // DestedenCek ve ardından At kabul edilir.
+    // DestedenCek ve ardından At kabul edilir; SoldanAlamadi cezası korunur.
     let cek_olaylar = el.uygula(2, Hamle::DestedenCek).unwrap();
     assert!(matches!(
         cek_olaylar[0],
@@ -1948,13 +1957,13 @@ fn test_12_soldan_geri_birakma() {
     ));
     el.uygula(2, Hamle::At { tas: o2_tas1.id }).unwrap();
     assert_eq!(el.sira(), 3);
-    assert!(el.cezalar().is_empty());
+    assert_eq!(el.cezalar(), &[beklenen_ceza]);
     tas_korunumu_dogrula(&el);
 }
 
 #[test]
 fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
-    // 1) Deste boşken geri bırakma -> yalnız DestedenCek yapılabilir ve o DesteBitti üretir.
+    // 1) Deste boşken geri bırakma -> +101 ceza + yalnız DestedenCek yapılabilir ve o DesteBitti üretir.
     let mut h = Havuz::yeni();
     let g = h.al_normal(Renk::Sari, 1);
     let o1_at = h.al_normal(Renk::Kirmizi, 5);
@@ -1987,10 +1996,17 @@ fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
     let geri_ol = el_bos.uygula(2, Hamle::SoldanGeriBirak).unwrap();
     assert_eq!(
         geri_ol,
-        vec![Olay::SoldanGeriBirakildi {
-            oyuncu: 2,
-            tas: o1_at.id
-        }]
+        vec![
+            Olay::SoldanGeriBirakildi {
+                oyuncu: 2,
+                tas: o1_at.id
+            },
+            Olay::CezaKesildi(Ceza {
+                oyuncu: 2,
+                tur: CezaTuru::SoldanAlamadi,
+                puan: 101,
+            }),
+        ]
     );
     assert!(!el_bos.bitti_mi());
     assert_eq!(
@@ -2005,6 +2021,7 @@ fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
         }]
     );
     assert_eq!(el_bos.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
+    assert_eq!(el_puanla(&el_bos), [0, 0, 101, 0]);
 
     // 2) Bu turda başka bir işleme yapıldıysa SoldanGeriBirak reddedilir.
     let mut h = Havuz::yeni();
@@ -2243,4 +2260,282 @@ fn test_14_biten_el_tekrar_ve_oyun_el_sayisi() {
     assert_eq!(oyun.el_gecmisi().len(), 1);
     assert_eq!(oyun.tamamlanan_el_sayisi(), 1);
     assert_eq!(oyun.toplamlar(), &[404, -202, 404, 404]);
+}
+
+// ---------------------------------------------------------------------------
+// 15. SoldanGeriBirak +101 cezası ve puan defterine işlenmesi
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_15_soldan_geri_birakma_ceza_ve_defter() {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+
+    let p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let p12 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        h.al_normal(Renk::Siyah, 12),
+    ];
+    let s26 = vec![
+        h.al_normal(Renk::Kirmizi, 5),
+        h.al_normal(Renk::Kirmizi, 6),
+        h.al_normal(Renk::Kirmizi, 7),
+        h.al_normal(Renk::Kirmizi, 8),
+    ];
+    let o1_at = h.al_normal(Renk::Mavi, 1);
+
+    let o2_kalan = h.al_normal(Renk::Mavi, 3);
+    let o2_at = h.al_normal(Renk::Mavi, 4);
+    let o3_kalan = h.al_normal(Renk::Mavi, 5);
+    let o3_at = h.al_normal(Renk::Mavi, 6);
+    let o0_kalan = h.al_normal(Renk::Mavi, 7);
+    let o0_at = h.al_normal(Renk::Mavi, 8);
+
+    let d_o1 = h.al_normal(Renk::Siyah, 1);
+    let d_o0 = h.al_normal(Renk::Siyah, 3);
+    let d_o3 = h.al_normal(Renk::Siyah, 4);
+    let d_o2 = h.al_normal(Renk::Siyah, 5);
+
+    let mut deste = h.kalan_hepsi();
+    deste.push(d_o1);
+    deste.push(d_o0);
+    deste.push(d_o3);
+    deste.push(d_o2);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&p13);
+    el1.extend_from_slice(&p12);
+    el1.extend_from_slice(&s26);
+    el1.push(o1_at);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![o0_kalan, o0_at],
+            el1,
+            vec![o2_kalan, o2_at],
+            vec![o3_kalan, o3_at],
+        ],
+        deste,
+    })
+    .unwrap();
+
+    // Oyuncu 1 ilk turda Mavi 1 atar.
+    el.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
+
+    // Oyuncu 2 soldan alır, kullanamayınca geri bırakır (+101 SoldanAlamadi), sonra desteden çekip atar.
+    el.uygula(2, Hamle::SoldanAl).unwrap();
+    let geri_ol = el.uygula(2, Hamle::SoldanGeriBirak).unwrap();
+    assert!(geri_ol.contains(&Olay::CezaKesildi(Ceza {
+        oyuncu: 2,
+        tur: CezaTuru::SoldanAlamadi,
+        puan: 101,
+    })));
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
+
+    el.uygula(3, Hamle::DestedenCek).unwrap();
+    el.uygula(3, Hamle::At { tas: o3_at.id }).unwrap();
+
+    el.uygula(0, Hamle::DestedenCek).unwrap();
+    el.uygula(0, Hamle::At { tas: o0_at.id }).unwrap();
+
+    // Oyuncu 1 çeker, açar ve Elden bitirir.
+    el.uygula(1, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p13), idleri(&p12), idleri(&s26)],
+        },
+    )
+    .unwrap();
+    el.uygula(1, Hamle::At { tas: d_o1.id }).unwrap();
+
+    // Elden ham puanlar [404, -202, 404, 404] + oyuncu 2'ye +101 SoldanAlamadi = [404, -202, 505, 404].
+    assert_eq!(el_puanla(&el), [404, -202, 505, 404]);
+
+    let mut oyun = Oyun::bos(5, 0).unwrap();
+    let kayit = oyun.biten_el_kaydet(&el).unwrap();
+    assert_eq!(kayit.ham_puanlar, [404, -202, 404, 404]);
+    assert_eq!(
+        kayit.cezalar,
+        vec![Ceza {
+            oyuncu: 2,
+            tur: CezaTuru::SoldanAlamadi,
+            puan: 101,
+        }]
+    );
+    assert_eq!(kayit.toplam_puanlar, [404, -202, 505, 404]);
+    assert_eq!(oyun.toplamlar(), &[404, -202, 505, 404]);
+}
+
+// ---------------------------------------------------------------------------
+// 16. Tek turda çiftle açıp bitirmek Elden değil Çiftle / ÇiftleOkeyle sayılır
+// ---------------------------------------------------------------------------
+
+fn kur_tek_turda_ciftle_bitis(okeyle_bitir: bool) -> El {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+
+    // Oyuncu 1 ilk turda açmaz; 2. turda tek seferde 5 çift indirip son taşı atar.
+    let o1_ciftler = vec![
+        vec![h.al_normal(Renk::Sari, 3), h.al_normal(Renk::Sari, 3)],
+        vec![h.al_normal(Renk::Sari, 4), h.al_normal(Renk::Sari, 4)],
+        vec![h.al_normal(Renk::Sari, 5), h.al_normal(Renk::Sari, 5)],
+        vec![h.al_normal(Renk::Sari, 6), h.al_normal(Renk::Sari, 6)],
+        vec![h.al_normal(Renk::Sari, 7), h.al_normal(Renk::Sari, 7)],
+    ];
+    let o1_ilk_at = h.al_normal(Renk::Mavi, 1);
+
+    // Oyuncu 2 (seri/per açmış; kalan = Siyah 10 = 10)
+    let o2_p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let o2_p11 = vec![
+        h.al_normal(Renk::Sari, 11),
+        h.al_normal(Renk::Mavi, 11),
+        h.al_normal(Renk::Siyah, 11),
+    ];
+    let o2_s30 = vec![
+        h.al_normal(Renk::Mavi, 6),
+        h.al_normal(Renk::Mavi, 7),
+        h.al_normal(Renk::Mavi, 8),
+        h.al_normal(Renk::Mavi, 9),
+    ];
+    let o2_kalan = h.al_normal(Renk::Siyah, 10);
+
+    // Oyuncu 3 (çift açmış; kalan = Siyah 8 = 8)
+    let o3_ciftler = vec![
+        vec![h.al_normal(Renk::Kirmizi, 1), h.al_normal(Renk::Kirmizi, 1)],
+        vec![h.al_normal(Renk::Kirmizi, 2), h.al_normal(Renk::Kirmizi, 2)],
+        vec![h.al_normal(Renk::Kirmizi, 3), h.al_normal(Renk::Kirmizi, 3)],
+        vec![h.al_normal(Renk::Kirmizi, 4), h.al_normal(Renk::Kirmizi, 4)],
+        vec![h.al_normal(Renk::Siyah, 4), h.al_normal(Renk::Siyah, 4)],
+    ];
+    let o3_kalan = h.al_normal(Renk::Siyah, 8);
+
+    // Oyuncu 0 (açmamış)
+    let o0_kalan = h.al_normal(Renk::Siyah, 9);
+
+    let d_o1_bitis = if okeyle_bitir {
+        h.al_normal(Renk::Sari, 2)
+    } else {
+        h.al_normal(Renk::Siyah, 1)
+    };
+    let d_o0 = h.al_normal(Renk::Siyah, 6);
+    let d_o3 = h.al_normal(Renk::Siyah, 7);
+    let d_o2 = h.al_normal(Renk::Siyah, 3);
+
+    let mut deste = h.kalan_hepsi();
+    deste.push(d_o1_bitis);
+    deste.push(d_o0);
+    deste.push(d_o3);
+    deste.push(d_o2);
+
+    let mut el1: Vec<FizikselTas> = o1_ciftler.iter().flatten().copied().collect();
+    el1.push(o1_ilk_at);
+
+    let mut el2 = Vec::new();
+    el2.extend_from_slice(&o2_p13);
+    el2.extend_from_slice(&o2_p11);
+    el2.extend_from_slice(&o2_s30);
+    el2.push(o2_kalan);
+
+    let mut el3: Vec<FizikselTas> = o3_ciftler.iter().flatten().copied().collect();
+    el3.push(o3_kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [vec![o0_kalan], el1, el2, el3],
+        deste,
+    })
+    .unwrap();
+
+    // Tur 1: Oyuncu 1 açmadan atar.
+    el.uygula(1, Hamle::At { tas: o1_ilk_at.id }).unwrap();
+
+    // Oyuncu 2 seri/per açar.
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        2,
+        Hamle::Ac {
+            diziler: vec![idleri(&o2_p13), idleri(&o2_p11), idleri(&o2_s30)],
+        },
+    )
+    .unwrap();
+    el.uygula(2, Hamle::At { tas: d_o2.id }).unwrap();
+
+    // Oyuncu 3 çiftle açar.
+    el.uygula(3, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        3,
+        Hamle::Ac {
+            diziler: o3_ciftler.iter().map(|c| idleri(c)).collect(),
+        },
+    )
+    .unwrap();
+    el.uygula(3, Hamle::At { tas: d_o3.id }).unwrap();
+
+    // Oyuncu 0 açmaz.
+    el.uygula(0, Hamle::DestedenCek).unwrap();
+    el.uygula(0, Hamle::At { tas: d_o0.id }).unwrap();
+
+    // Tur 2: Hiç açmamış oyuncu 1, tek turda 5 çift açıp son taşını atarak biter!
+    el.uygula(1, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: o1_ciftler.iter().map(|c| idleri(c)).collect(),
+        },
+    )
+    .unwrap();
+    el.uygula(1, Hamle::At { tas: d_o1_bitis.id }).unwrap();
+    assert!(el.cezalar().is_empty());
+    el
+}
+
+#[test]
+fn test_16_tek_turda_ciftle_bitis_elden_degil() {
+    // Normal son taş -> Elden değil, Ciftle!
+    let el_cift = kur_tek_turda_ciftle_bitis(false);
+    assert_eq!(
+        el_cift.durum(),
+        ElDurumu::Bitti(Bitis::OyuncuBitti {
+            kazanan: 1,
+            tur: BitisTuru::Ciftle
+        })
+    );
+    assert_eq!(el_puanla(&el_cift), [404, -202, 20, 32]);
+
+    // Okey son taş -> EldenOkeyle değil, CiftleOkeyle!
+    let el_cift_ok = kur_tek_turda_ciftle_bitis(true);
+    assert_eq!(
+        el_cift_ok.durum(),
+        ElDurumu::Bitti(Bitis::OyuncuBitti {
+            kazanan: 1,
+            tur: BitisTuru::CiftleOkeyle
+        })
+    );
+    assert_eq!(el_puanla(&el_cift_ok), [404, -404, 40, 64]);
 }

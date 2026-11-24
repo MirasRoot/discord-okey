@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
 import { INTERACT, OKEY_TABLE, SEATS } from './constants.js';
 import { createNetClient } from './net.js';
+import { createOkeyUI } from './okey-ui.js';
 import { createTeaFlightManager } from './tea.js';
 import { createUI } from './ui.js';
 import { buildWorld, resolvePlayerCollisions } from './world.js';
@@ -58,6 +59,7 @@ let nearestPlayerDist = Infinity;
 let nearestEmptySeat = null;
 let nearestSeatDist = Infinity;
 let ePrefersSit = false;
+let ePrefersWatch = false;
 
 // --- Kamera ve Giriş Kontrolleri ---
 const keys = new Set();
@@ -190,9 +192,30 @@ const ui = createUI({
   },
 });
 
+const okeyUI = createOkeyUI({
+  send: (payload) => net.send(payload),
+  showToast: (message, variant) => ui.showToast(message, variant),
+  onStand: () => net.send({ t: 'stand' }),
+});
+
+function syncOkeySeats() {
+  const me = myId ? players.get(myId) : null;
+  const seats = seatOccupied.map((pid) => {
+    if (!pid) return null;
+    const p = players.get(pid);
+    return p ? { id: p.id, name: p.name, color: p.color } : null;
+  });
+  okeyUI.syncTable({
+    myId,
+    mySeat: me ? me.seat : null,
+    seats,
+  });
+}
+
 function handleServerMessage(msg) {
   if (msg.t === 'welcome') {
     clearAllPlayers();
+    okeyUI.resetOnDisconnect();
     myId = msg.id;
     const me = addPlayer({
       id: msg.id,
@@ -207,6 +230,7 @@ function handleServerMessage(msg) {
     });
     camTarget.set(me.x, 1.3, me.z);
     ui.setPlayerCount(players.size);
+    syncOkeySeats();
     return;
   }
 
@@ -277,12 +301,37 @@ function handleServerMessage(msg) {
     }
 
     ui.setPlayerCount(players.size);
+    syncOkeySeats();
     return;
   }
 
   if (msg.t === 'left') {
     removePlayer(msg.id);
+    for (let i = 0; i < seatOccupied.length; i++) {
+      if (seatOccupied[i] === msg.id) seatOccupied[i] = null;
+    }
     ui.setPlayerCount(players.size);
+    syncOkeySeats();
+    return;
+  }
+
+  if (msg.t === 'okey_durum') {
+    okeyUI.handleOkeyDurum(msg);
+    return;
+  }
+
+  if (msg.t === 'okey_hata') {
+    okeyUI.handleOkeyHata(msg);
+    return;
+  }
+
+  if (msg.t === 'okey_bitti') {
+    okeyUI.handleOkeyBitti(msg);
+    return;
+  }
+
+  if (msg.t === 'okey_iptal') {
+    okeyUI.handleOkeyIptal(msg);
     return;
   }
 
@@ -335,13 +384,25 @@ window.addEventListener('keydown', (e) => {
   const now = performance.now();
 
   if (e.code === 'Escape' || e.code === 'KeyQ') {
+    if (e.code === 'Escape' && okeyUI.closeModal()) {
+      return;
+    }
+    if (okeyUI.isSpectating()) {
+      okeyUI.setSpectating(false);
+      return;
+    }
     if (me.seat !== null) {
+      if (e.code === 'KeyQ' && okeyUI.hasActiveGame()) return;
       net.send({ t: 'stand' });
     }
     return;
   }
 
   if (e.code === 'KeyE') {
+    if (me.seat === null && ePrefersWatch) {
+      okeyUI.setSpectating(true);
+      return;
+    }
     if (me.seat === null && ePrefersSit && nearestEmptySeat) {
       net.send({ t: 'sit', seat: nearestEmptySeat.index });
       return;
@@ -450,6 +511,7 @@ function updateInteractions(me) {
   nearestEmptySeat = null;
   nearestSeatDist = Infinity;
   ePrefersSit = false;
+  ePrefersWatch = false;
 
   if (!me) {
     ui.setOkeyPanel(false, 0);
@@ -473,13 +535,25 @@ function updateInteractions(me) {
     p.avatar.setLabel(p.name, p.teaGiven, nearestPlayer !== null && p.id === nearestPlayer.id);
   }
 
+  ui.setOkeyPanel(false, seatedCount);
+
   if (me.seat !== null) {
-    ui.setOkeyPanel(true, seatedCount);
-    ui.setHint('E: Çay ısmarla  Esc: Kalk', false);
+    // 2D Okey masası alt yarıda açıkken alt ipucu çubuğu çakışmaması için gizlenir
+    ui.setHint('');
     return;
   }
 
-  ui.setOkeyPanel(false, seatedCount);
+  const tableDist = Math.hypot(OKEY_TABLE.x - me.x, OKEY_TABLE.z - me.z);
+
+  // İzleyici uzaklaşırsa izleme ekranı otomatik kapanır
+  if (okeyUI.isSpectating()) {
+    if (!okeyUI.hasActiveGame() || tableDist > INTERACT.WATCH_RANGE + 1.5) {
+      okeyUI.setSpectating(false);
+    } else {
+      ui.setHint('');
+      return;
+    }
+  }
 
   // En yakın boş sandalyeyi bul (<= 2.5 birim)
   for (let i = 0; i < SEATS.length; i++) {
@@ -492,15 +566,21 @@ function updateInteractions(me) {
     }
   }
 
+  const canWatch = okeyUI.hasActiveGame() && tableDist <= INTERACT.WATCH_RANGE;
+  ePrefersWatch = canWatch && nearestEmptySeat === null;
   ePrefersSit =
-    nearestEmptySeat !== null && (nearestPlayer === null || nearestSeatDist <= nearestPlayerDist);
+    !ePrefersWatch &&
+    nearestEmptySeat !== null &&
+    (nearestPlayer === null || nearestSeatDist <= nearestPlayerDist);
 
   const canPunch =
     nearestPlayer !== null &&
     nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
     nearestPlayer.seat === null;
 
-  if (ePrefersSit) {
+  if (ePrefersWatch) {
+    ui.setHint(canPunch ? 'F: Yumruk  E: İzle' : 'E: İzle', false);
+  } else if (ePrefersSit) {
     ui.setHint(canPunch ? 'F: Yumruk  E: Otur' : 'E: Otur', false);
   } else if (nearestPlayer) {
     ui.setHint(canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);

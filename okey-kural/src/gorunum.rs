@@ -47,6 +47,8 @@ pub struct OyuncuGorunumu {
     pub soldan_alinan_bekleyen: Option<TasId>,
     /// Oyuncu bu turda soldan aldığı taşı şu an geri bırakabilir mi?
     pub soldan_geri_birakabilir: bool,
+    /// Oyuncu bu turda soldan aldığı taşı geri bıraktı mı (tekrar soldan alamaz, desteden çekmelidir)?
+    pub soldan_geri_birakti: bool,
     pub masa: AcikMasaBilgisi,
 }
 
@@ -128,12 +130,14 @@ pub fn gorunum(el: &El, oyuncu: usize) -> Result<OyuncuGorunumu, KuralHatasi> {
         None
     };
     let soldan_geri_birakabilir = el.soldan_geri_birakabilir_mi(oyuncu);
+    let soldan_geri_birakti = el.sira() == oyuncu && el.soldan_geri_birakti();
 
     Ok(OyuncuGorunumu {
         oyuncu,
         el: el.eller()[oyuncu].clone(),
         soldan_alinan_bekleyen,
         soldan_geri_birakabilir,
+        soldan_geri_birakti,
         masa: acik_masa_bilgisi(el),
     })
 }

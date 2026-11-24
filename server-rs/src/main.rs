@@ -1,3 +1,4 @@
+mod okey;
 mod protocol;
 mod world;
 
@@ -57,12 +58,12 @@ async fn main() {
     let listener = match TcpListener::bind(addr.as_str()).await {
         Ok(l) => l,
         Err(err) => {
-            eprintln!("Sunucu {LISTEN_ADDR} adresine bağlanamadı: {err}");
+            eprintln!("Sunucu {addr} adresine bağlanamadı: {err}");
             return;
         }
     };
 
-    println!("Kahvehane sunucusu ws://{LISTEN_ADDR} üzerinde hazır.");
+    println!("Kahvehane sunucusu ws://{addr} üzerinde hazır.");
 
     if let Err(err) = axum::serve(listener, app).await {
         eprintln!("Sunucu hatası: {err}");
@@ -241,9 +242,58 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                         if !joined {
                             continue;
                         }
-                        let delivery = {
+                        let deliveries = {
                             let mut world = state.lock().await;
                             world.handle_stand(&client_id, now)
+                        };
+                        for d in deliveries {
+                            deliver(d);
+                        }
+                    }
+                    ClientMsg::OkeyStart => {
+                        if !joined {
+                            continue;
+                        }
+                        let deliveries = {
+                            let mut world = state.lock().await;
+                            world.handle_okey_start(&client_id)
+                        };
+                        for d in deliveries {
+                            deliver(d);
+                        }
+                    }
+                    ClientMsg::Okey { hamle } => {
+                        if !joined {
+                            continue;
+                        }
+                        let (deliveries, next_hand_timer) = {
+                            let mut world = state.lock().await;
+                            world.handle_okey_hamle(&client_id, hamle)
+                        };
+                        for d in deliveries {
+                            deliver(d);
+                        }
+                        if let Some((session_id, el_no)) = next_hand_timer {
+                            let timer_state = Arc::clone(&state);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                let next_deliveries = {
+                                    let mut world = timer_state.lock().await;
+                                    world.start_next_okey_hand(session_id, el_no)
+                                };
+                                for d in next_deliveries {
+                                    deliver(d);
+                                }
+                            });
+                        }
+                    }
+                    ClientMsg::OkeyInvalid => {
+                        if !joined {
+                            continue;
+                        }
+                        let delivery = {
+                            let world = state.lock().await;
+                            world.make_okey_error(&client_id, "Geçersiz hamle biçimi.")
                         };
                         if let Some(d) = delivery {
                             deliver(d);
@@ -258,11 +308,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
 
     // Bağlantı kapandığında sandalyeyi boşalt ve ayrılış bildirimi gönder
     if joined {
-        let delivery = {
+        let deliveries = {
             let mut world = state.lock().await;
             world.remove_player(&client_id)
         };
-        if let Some(d) = delivery {
+        for d in deliveries {
             deliver(d);
         }
     }
