@@ -1,5 +1,10 @@
 // 3D Okey masası için ince DOM HUD (#okey-hud).
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
+import { isSoundMuted, toggleSoundMuted } from './okey-sound.js';
+
+function soundLabel() {
+  return isSoundMuted() ? 'Ses: Kapalı' : 'Ses: Açık';
+}
 
 export function createOkeyHUD({ onIntent }) {
   const hudEl = document.getElementById('okey-hud');
@@ -73,6 +78,15 @@ export function createOkeyHUD({ onIntent }) {
         )
       );
     }
+
+    // Taş sesleri aç/kapa (tercih localStorage'da; HUD yeniden çizilse de korunur)
+    const soundBtn = makeBtn(soundLabel(), 'okey-btn okey-hud-btn', () => {
+      toggleSoundMuted();
+      soundBtn.textContent = soundLabel();
+      soundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+    });
+    soundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+    meta.appendChild(soundBtn);
 
     if (spectator) {
       meta.appendChild(
