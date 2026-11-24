@@ -7,6 +7,9 @@ pub enum ClientMsg {
     Join {
         name: Option<String>,
         resume: Option<String>,
+        mode: Option<String>,
+        access_token: Option<String>,
+        instance_id: Option<String>,
     },
     Move {
         x: f64,
@@ -43,6 +46,14 @@ pub struct WelcomeMsg<'a> {
     pub ry: f64,
     pub resume: &'a str,
     pub resumed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub struct JoinHataMsg<'a> {
+    pub t: &'static str,
+    pub mesaj: &'a str,
 }
 
 #[derive(Serialize)]
@@ -68,6 +79,8 @@ pub struct PlayerSnapshot {
     pub seat: Option<usize>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -114,7 +127,29 @@ pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
                     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
                 })
                 .map(str::to_ascii_lowercase);
-            Some(ClientMsg::Join { name, resume })
+            let mode = match obj.get("mode") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some("web") => Some("web".to_owned()),
+                    Some("discord") => Some("discord".to_owned()),
+                    _ => return None,
+                },
+            };
+            let access_token = obj
+                .get("access_token")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let instance_id = obj
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some(ClientMsg::Join {
+                name,
+                resume,
+                mode,
+                access_token,
+                instance_id,
+            })
         }
         "move" => {
             let x = obj.get("x").and_then(Value::as_f64)?;

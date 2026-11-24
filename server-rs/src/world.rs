@@ -118,6 +118,8 @@ pub struct Delivery {
 
 struct Player {
     id: String,
+    discord_id: Option<String>,
+    avatar: Option<String>,
     tx: Option<mpsc::Sender<String>>,
     conn_id: Option<u64>,
     kick_tx: Option<oneshot::Sender<()>>,
@@ -203,87 +205,115 @@ impl World {
             .map(|(_, id)| id.clone())
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.players.is_empty()
+    }
+
     pub fn handle_join(
         &mut self,
         conn_id: u64,
         raw_name: Option<&str>,
         resume_token: Option<&str>,
+        discord_id: Option<&str>,
+        avatar: Option<&str>,
         tx: mpsc::Sender<String>,
         kick_tx: oneshot::Sender<()>,
         now: Instant,
     ) -> Option<(String, Vec<Delivery>)> {
-        // Geçerli devam jetonu mevcut bir oyuncuyla eşleşiyorsa oturumu devral
-        if let Some(tok) = resume_token {
-            let matched_id = self
-                .players
-                .values()
-                .find(|p| p.resume_token == tok)
-                .map(|p| p.id.clone());
-
-            if let Some(existing_id) = matched_id {
-                let (welcome_raw, old_tx, old_kick) = {
-                    let player = self.players.get_mut(&existing_id)?;
-                    let old_tx = player.tx.replace(tx.clone());
-                    let old_kick = player.kick_tx.replace(kick_tx);
-                    player.conn_id = Some(conn_id);
-                    player.disconnected_at = None;
-                    player.last_move_at = now;
-
-                    let raw = serde_json::to_string(&WelcomeMsg {
-                        t: "welcome",
-                        id: &player.id,
-                        name: &player.name,
-                        color: player.color,
-                        x: round3(player.x),
-                        z: round3(player.z),
-                        ry: round3(player.ry),
-                        resume: &player.resume_token,
-                        resumed: true,
-                    })
-                    .ok();
-                    (raw, old_tx, old_kick)
-                };
-
-                // Aynı jetonla önceki aktif bağlantı varsa önce replaced bildir, sonra kapat
-                if let Some(prev_tx) = old_tx {
-                    if let Ok(replaced_raw) = serde_json::to_string(&ReplacedMsg { t: "replaced" })
-                    {
-                        let _ = prev_tx.try_send(replaced_raw);
-                    }
-                }
-                if let Some(prev_kick) = old_kick {
-                    let _ = prev_kick.send(());
-                }
-
-                let mut deliveries = Vec::with_capacity(3);
-                if let Some(raw) = welcome_raw {
-                    deliveries.push(Delivery {
-                        recipients: vec![tx.clone()],
-                        payload: raw,
-                    });
-                }
-                if let Some(state_delivery) = self.build_state_broadcast() {
-                    deliveries.push(state_delivery);
-                }
-                let in_okey_session = self
-                    .okey
-                    .as_ref()
-                    .map_or(false, |session| session.seat_of(&existing_id).is_some());
-                if in_okey_session {
-                    if let Some(okey_delivery) = self.handle_okey_sync(&existing_id) {
-                        deliveries.push(okey_delivery);
-                    }
-                } else if let Ok(raw) = serde_json::to_string(&OkeyIptalMsg {
-                    t: "okey_iptal",
-                    neden: "Sen yokken oyun sona erdi.",
-                }) {
-                    deliveries.push(Delivery {
-                        recipients: vec![tx],
-                        payload: raw,
-                    });
-                }
-                return Some((existing_id, deliveries));
+        // Mevcut bir oturumu devralma:
+        // - Discord modunda: devam jetonu yalnızca aynı discord_id ile eşleşirse kabul edilir;
+        //   aksi hâlde yok sayılır. Ayrıca aynı odada aynı discord_id tekrar katılırsa
+        //   mevcut "replaced" mekanizmasıyla eski bağlantı devredilir.
+        // - Web modunda: yalnızca web (discord_id olmayan) oyuncusunun devam jetonu eşleştirilir.
+        let matched_id = match discord_id {
+            Some(did) => {
+                let by_resume = resume_token.and_then(|tok| {
+                    self.players
+                        .values()
+                        .find(|p| p.resume_token == tok && p.discord_id.as_deref() == Some(did))
+                        .map(|p| p.id.clone())
+                });
+                by_resume.or_else(|| {
+                    self.players
+                        .values()
+                        .find(|p| p.discord_id.as_deref() == Some(did))
+                        .map(|p| p.id.clone())
+                })
             }
+            None => resume_token.and_then(|tok| {
+                self.players
+                    .values()
+                    .find(|p| p.resume_token == tok && p.discord_id.is_none())
+                    .map(|p| p.id.clone())
+            }),
+        };
+
+        if let Some(existing_id) = matched_id {
+            let (welcome_raw, old_tx, old_kick) = {
+                let player = self.players.get_mut(&existing_id)?;
+                let old_tx = player.tx.replace(tx.clone());
+                let old_kick = player.kick_tx.replace(kick_tx);
+                player.conn_id = Some(conn_id);
+                player.disconnected_at = None;
+                player.last_move_at = now;
+                if discord_id.is_some() {
+                    player.avatar = avatar.map(str::to_owned);
+                }
+
+                let raw = serde_json::to_string(&WelcomeMsg {
+                    t: "welcome",
+                    id: &player.id,
+                    name: &player.name,
+                    color: player.color,
+                    x: round3(player.x),
+                    z: round3(player.z),
+                    ry: round3(player.ry),
+                    resume: &player.resume_token,
+                    resumed: true,
+                    avatar: player.avatar.as_deref(),
+                })
+                .ok();
+                (raw, old_tx, old_kick)
+            };
+
+            // Aynı kimlikle önceki aktif bağlantı varsa önce replaced bildir, sonra kapat
+            if let Some(prev_tx) = old_tx {
+                if let Ok(replaced_raw) = serde_json::to_string(&ReplacedMsg { t: "replaced" }) {
+                    let _ = prev_tx.try_send(replaced_raw);
+                }
+            }
+            if let Some(prev_kick) = old_kick {
+                let _ = prev_kick.send(());
+            }
+
+            let mut deliveries = Vec::with_capacity(3);
+            if let Some(raw) = welcome_raw {
+                deliveries.push(Delivery {
+                    recipients: vec![tx.clone()],
+                    payload: raw,
+                });
+            }
+            if let Some(state_delivery) = self.build_state_broadcast() {
+                deliveries.push(state_delivery);
+            }
+            let in_okey_session = self
+                .okey
+                .as_ref()
+                .map_or(false, |session| session.seat_of(&existing_id).is_some());
+            if in_okey_session {
+                if let Some(okey_delivery) = self.handle_okey_sync(&existing_id) {
+                    deliveries.push(okey_delivery);
+                }
+            } else if let Ok(raw) = serde_json::to_string(&OkeyIptalMsg {
+                t: "okey_iptal",
+                neden: "Sen yokken oyun sona erdi.",
+            }) {
+                deliveries.push(Delivery {
+                    recipients: vec![tx],
+                    payload: raw,
+                });
+            }
+            return Some((existing_id, deliveries));
         }
 
         // Oyuncu sınırı (64) doluysa en eski away oyuncuyu normal silme akışıyla çıkar; yoksa reddet
@@ -316,11 +346,14 @@ impl World {
             ry,
             resume: &resume,
             resumed: false,
+            avatar,
         })
         .ok();
 
         let player = Player {
             id: client_id.clone(),
+            discord_id: discord_id.map(str::to_owned),
+            avatar: avatar.map(str::to_owned),
             tx: Some(tx.clone()),
             conn_id: Some(conn_id),
             kick_tx: Some(kick_tx),
@@ -1005,6 +1038,7 @@ impl World {
                 tea_given: p.tea_given,
                 seat: p.seat,
                 away: p.disconnected_at.is_some(),
+                avatar: p.avatar.clone(),
             });
         }
 
@@ -1120,4 +1154,179 @@ fn pick_spawn_position() -> (f64, f64, f64) {
     let x = (rng.gen::<f64>() - 0.5) * 5.0;
     let z = 3.2 + rng.gen::<f64>() * 2.5;
     (round3(x), round3(z), PI)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    #[test]
+    fn ayni_discord_id_devralma_ve_koltuk_koruma() {
+        let mut world = World::new();
+        let now = Instant::now();
+
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let (kick_tx1, mut kick_rx1) = oneshot::channel();
+        let c1 = world.next_conn_id();
+        let (pid1, del1) = world
+            .handle_join(
+                c1,
+                Some("Miraç"),
+                None,
+                Some("discord_100"),
+                Some("a_hash01"),
+                tx1,
+                kick_tx1,
+                now,
+            )
+            .expect("ilk Discord katılımı başarılı olmalı");
+
+        let w1: Value = serde_json::from_str(&del1[0].payload).expect("welcome JSON");
+        assert_eq!(w1["t"], "welcome");
+        assert_eq!(w1["resumed"], false);
+        assert_eq!(w1["avatar"], "a_hash01");
+
+        // Oyuncuyu 2. sandalyenin yanına alıp oturt
+        if let Some(p) = world.players.get_mut(&pid1) {
+            p.x = SEATS[2].stand_x;
+            p.z = SEATS[2].stand_z;
+        }
+        assert!(world.handle_sit(&pid1, 2).is_some());
+
+        // Aynı discord_id farklı bağlantıdan (jetonsuz) tekrar katılır
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (kick_tx2, _kick_rx2) = oneshot::channel();
+        let c2 = world.next_conn_id();
+        let (pid2, del2) = world
+            .handle_join(
+                c2,
+                Some("Miraç"),
+                None,
+                Some("discord_100"),
+                Some("a_hash02"),
+                tx2,
+                kick_tx2,
+                now,
+            )
+            .expect("aynı discord_id devralmalı");
+
+        assert_eq!(pid2, pid1);
+        assert!(world.is_current_conn(&pid1, c2));
+        assert!(!world.is_current_conn(&pid1, c1));
+
+        // Eski bağlantıya replaced + kick gitmiş olmalı
+        let replaced_raw = rx1.try_recv().expect("eski bağlantıya replaced gelmeli");
+        let replaced: Value = serde_json::from_str(&replaced_raw).expect("replaced JSON");
+        assert_eq!(replaced["t"], "replaced");
+        assert!(kick_rx1.try_recv().is_ok());
+
+        // Yeni welcome resumed=true ve güncel avatar taşımalı; koltuk korunmalı
+        let w2: Value = serde_json::from_str(&del2[0].payload).expect("welcome2 JSON");
+        assert_eq!(w2["resumed"], true);
+        assert_eq!(w2["avatar"], "a_hash02");
+
+        let state_msg = world.build_state_broadcast().expect("state yayını");
+        let state: Value = serde_json::from_str(&state_msg.payload).expect("state JSON");
+        let players = state["players"].as_array().expect("players dizisi");
+        assert_eq!(players.len(), 1);
+        assert_eq!(players[0]["id"], pid1);
+        assert_eq!(players[0]["seat"], 2);
+        assert_eq!(players[0]["avatar"], "a_hash02");
+    }
+
+    #[test]
+    fn discord_devam_jetonu_baska_discord_id_ile_yok_sayilir() {
+        let mut world = World::new();
+        let now = Instant::now();
+
+        let (tx_a, mut rx_a) = mpsc::channel(16);
+        let (kick_tx_a, mut kick_rx_a) = oneshot::channel();
+        let c_a = world.next_conn_id();
+        let (pid_a, del_a) = world
+            .handle_join(
+                c_a,
+                Some("OyuncuA"),
+                None,
+                Some("disc_A"),
+                None,
+                tx_a,
+                kick_tx_a,
+                now,
+            )
+            .expect("A katılmalı");
+        let w_a: Value = serde_json::from_str(&del_a[0].payload).expect("welcome A");
+        let resume_a = w_a["resume"].as_str().expect("resume A").to_owned();
+
+        // Farklı bir discord_id, A'nın devam jetonunu gönderir -> jeton yok sayılmalı
+        let (tx_b, _rx_b) = mpsc::channel(16);
+        let (kick_tx_b, _kick_rx_b) = oneshot::channel();
+        let c_b = world.next_conn_id();
+        let (pid_b, del_b) = world
+            .handle_join(
+                c_b,
+                Some("OyuncuB"),
+                Some(&resume_a),
+                Some("disc_B"),
+                None,
+                tx_b,
+                kick_tx_b,
+                now,
+            )
+            .expect("B yeni oyuncu olarak katılmalı");
+
+        assert_ne!(pid_b, pid_a);
+        let w_b: Value = serde_json::from_str(&del_b[0].payload).expect("welcome B");
+        assert_eq!(w_b["resumed"], false);
+        assert!(rx_a.try_recv().is_err());
+        assert!(kick_rx_a.try_recv().is_err());
+    }
+
+    #[test]
+    fn web_join_regresyon_ve_avatar_yok() {
+        let mut world = World::new();
+        let now = Instant::now();
+
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (kick_tx1, _kick_rx1) = oneshot::channel();
+        let c1 = world.next_conn_id();
+        let (pid1, del1) = world
+            .handle_join(c1, Some("Ali"), None, None, None, tx1, kick_tx1, now)
+            .expect("web katılımı başarılı olmalı");
+
+        let w1: Value = serde_json::from_str(&del1[0].payload).expect("welcome JSON");
+        assert_eq!(w1["t"], "welcome");
+        assert_eq!(w1["name"], "Ali");
+        assert_eq!(w1["resumed"], false);
+        assert!(w1.get("avatar").is_none());
+        let resume = w1["resume"].as_str().expect("resume").to_owned();
+
+        let s1: Value = serde_json::from_str(&del1[1].payload).expect("state JSON");
+        assert!(s1["players"][0].get("avatar").is_none());
+
+        // Kopma ve devam jetonuyla geri dönme
+        world.mark_disconnected(&pid1, c1, now);
+        assert!(!world.is_empty());
+
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (kick_tx2, _kick_rx2) = oneshot::channel();
+        let c2 = world.next_conn_id();
+        let (pid2, del2) = world
+            .handle_join(
+                c2,
+                Some("BaskaAd"),
+                Some(&resume),
+                None,
+                None,
+                tx2,
+                kick_tx2,
+                now,
+            )
+            .expect("web resume başarılı olmalı");
+        assert_eq!(pid2, pid1);
+        let w2: Value = serde_json::from_str(&del2[0].payload).expect("welcome2");
+        assert_eq!(w2["resumed"], true);
+        assert!(w2.get("avatar").is_none());
+    }
 }
