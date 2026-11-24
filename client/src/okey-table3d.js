@@ -5,8 +5,6 @@ import {
   DISCARD_X,
   DISCARD_Z,
   GOSTERGE_POS,
-  MELD_BASE_Z,
-  MELD_MAX_W,
   PILE_SCALE,
   RACK_COLS,
   RACK_FRONT_Z,
@@ -53,7 +51,9 @@ const PERF_BAD_DT = 1 / 32;
 const PERF_WINDOW = 4;
 const DECK_LAYERS_PER_COLUMN = 6;
 const MAX_DECK_STACK = DECK_LAYERS_PER_COLUMN * 2;
-const GOSTERGE_SCALE = 1.3;
+const GOSTERGE_SCALE = 2.0;
+// Gösterge izleyene doğru eğik durur (düz yatan taş uzaktan basık görünür)
+const GOSTERGE_TILT = 34 * (Math.PI / 180);
 const DRAG_THRESHOLD_PX = 6;
 const LAMP_INTENSITY = 2.4;
 
@@ -75,9 +75,30 @@ const _poseM = new THREE.Matrix4();
 const _oPos = new THREE.Vector3();
 const _poseQ = new THREE.Quaternion();
 const Q_RACK = new THREE.Quaternion().setFromEuler(new THREE.Euler(RACK_TILT_X, 0, 0));
-const Q_FACE_UP = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
 const Q_FACE_DOWN = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0));
 const V_ONE = new THREE.Vector3(1, 1, 1);
+
+// --- Açılmış diziler (izleyen çerçevesi) ---
+// Taşlar yüzü yukarı, üstü masa merkezine, izleyene doğru MELD_TILT kadar kalkık (okunurluk).
+const MELD_TILT = 30 * (Math.PI / 180);
+const Q_MELD = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2 + MELD_TILT, 0, 0));
+const Q_GOSTERGE = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2 + GOSTERGE_TILT, 0, 0));
+// Eğik taşın masadaki izdüşüm derinliği ve merkez yüksekliği (ölçek 1)
+const MELD_FOOT_D = TILE_H * Math.cos(MELD_TILT) + TILE_D * Math.sin(MELD_TILT);
+const MELD_LIFT = TILE_H * 0.5 * Math.sin(MELD_TILT) + TILE_D * 0.5 * Math.cos(MELD_TILT);
+const GOSTERGE_LIFT = TILE_H * 0.5 * Math.sin(GOSTERGE_TILT) + TILE_D * 0.5 * Math.cos(GOSTERGE_TILT);
+// Bölge sığmazsa sırayla denenen taş ölçekleri
+const MELD_SCALES = [1.15, 1.0, 0.88, 0.78, 0.68, 0.6, 0.52];
+// İzleyen çerçevesinde (x sağ, +z izleyene doğru) bölgeler; rel = (sahip - perspectiveSeat + 4) % 4.
+// x/z: bölge merkezi (alt/üstte z = merkeze yakın kenar), w/d: genişlik/derinlik, dir: satırların ilerleme
+// yönü (0 = yan bölge, dikeyde ortalı). Deste/gösterge |x| < 0.30, |z| < 0.24 (+ önünde etiket); ıstakalar |x|,|z| > 0.97;
+// köşe atık yığınları (±0.82, ±0.82) bölgelerin dışında kalır.
+const MELD_ZONES = [
+  { x: 0, z: 0.3, w: 1.16, d: 0.6, dir: 1 },
+  { x: 0.7, z: 0, w: 0.54, d: 0.64, dir: 0 },
+  { x: 0, z: -0.36, w: 1.16, d: 0.54, dir: -1 },
+  { x: -0.7, z: 0, w: 0.54, d: 0.64, dir: 0 },
+];
 
 // Taş kimliğinden sabit küçük sapma (yığına düşen taş hep aynı açıyla durur, titreme yok)
 function idJitter(id, salt) {
@@ -433,10 +454,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     dropZone.userData = { hitKind: 'discardZone', seat: s };
     seatGroup.add(dropZone);
 
-    // Açılmış diziler grubu
-    const meldsGroup = new THREE.Group();
-    seatGroup.add(meldsGroup);
-
     // İsim etiketi Sprite'ı
     const nameCanvas = document.createElement('canvas');
     nameCanvas.width = 512;
@@ -467,7 +484,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       discardTopId: null,
       discardTopFt: null,
       dropZone,
-      meldsGroup,
       nameCanvas,
       nameCtx,
       nameTex,
@@ -516,7 +532,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     bg: 'rgba(20, 42, 28, 0.78)',
     border: 'rgba(200, 235, 205, 0.5)',
   });
-  gostergeLabel.sprite.scale.set(0.15, 0.042, 1);
+  gostergeLabel.sprite.scale.set(0.2, 0.056, 1);
   gostergeLabel.sprite.visible = false;
   group.add(gostergeLabel.sprite);
 
@@ -573,12 +589,15 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   let lastDeckSig = '';
 
   const gostergeHolder = new THREE.Group();
-  gostergeHolder.position.set(GOSTERGE_POS.x, TILE_D * 0.5 * GOSTERGE_SCALE + 0.001, GOSTERGE_POS.z);
+  gostergeHolder.position.set(GOSTERGE_POS.x, GOSTERGE_LIFT * GOSTERGE_SCALE + 0.001, GOSTERGE_POS.z);
   gostergeHolder.scale.setScalar(GOSTERGE_SCALE);
   centerGroup.add(gostergeHolder);
   let gostergeMesh = null;
   let lastGostergeKey = '';
 
+  // Masa dizileri: tek grup, izleyenin koltuğuna göre döner (updateMelds)
+  const meldViewGroup = new THREE.Group();
+  group.add(meldViewGroup);
   // Masa dizileri havuzu + vurgu kutuları
   const meldTilePool = new Map(); // tasId -> Mesh
   let meldHitBoxes = []; // { hitBox, trayMesh, masaDizi, ownerSeat, canDrop, isCift }
@@ -1452,10 +1471,15 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
   }
 
-  function layoutSeatMelds(seatNode, melds, vm) {
+  // Açılmış diziler izleyenin çerçevesinde (meldViewGroup, perspectiveSeat'e göre döner) dizilir:
+  // her sahibin dizileri masanın ortasına yakın kendi bölgesinde, taşlar izleyene dik okunur ve ona doğru eğik.
+  // rel: 0 = ben (alt), 1 = sağ, 2 = karşı (üst), 3 = sol. Bölgeler deste/gösterge, ıstakalar ve köşe
+  // yığınlarıyla çakışmaz. Sığmazsa ölçek kademeli küçülür (MELD_SCALES).
+  function layoutZoneMelds(rel, ownerSeat, melds, vm) {
     if (melds.length === 0) return;
+    const zone = MELD_ZONES[rel];
 
-    function packRows(scale, pitch, gap, maxW) {
+    function packRows(pitch, gap, maxW) {
       const rows = [];
       let curRow = [];
       let curW = 0;
@@ -1477,24 +1501,37 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       return rows;
     }
 
-    let tileScale = 0.78;
-    let pitch = 0.062;
-    let gap = 0.040;
-    let rowStep = 0.100;
-    let rows = packRows(tileScale, pitch, gap, MELD_MAX_W);
-
-    if (rows.length > 2) {
-      tileScale = 0.65;
-      pitch = 0.052;
-      gap = 0.030;
-      rowStep = 0.086;
-      rows = packRows(tileScale, pitch, gap, MELD_MAX_W + 0.04);
+    let tileScale = 1;
+    let pitch = 0;
+    let gap = 0;
+    let rowStep = 0;
+    let rows = null;
+    for (let si = 0; si < MELD_SCALES.length; si++) {
+      const s = MELD_SCALES[si];
+      tileScale = s;
+      pitch = (TILE_W + 0.005) * s;
+      gap = 0.03 * s;
+      rowStep = (MELD_FOOT_D + 0.03) * s;
+      rows = packRows(pitch, gap, zone.w);
+      let widest = 0;
+      for (let i = 0; i < rows.length; i++) widest = Math.max(widest, rows[i].width);
+      if (widest <= zone.w && (rows.length - 1) * rowStep + MELD_FOOT_D * s <= zone.d) break;
     }
 
-    // İlk sıra sahibinin ıstakasının hemen önünde; sonraki sıralar masa merkezine doğru
-    const baseZ = MELD_BASE_Z;
-    const trayDepth = TILE_H * tileScale + 0.014;
-    const tileY = (TILE_D * tileScale) * 0.5 + 0.004;
+    const footD = MELD_FOOT_D * tileScale;
+    const trayDepth = footD + 0.014;
+    const tileY = MELD_LIFT * tileScale + 0.003;
+    const totalD = (rows.length - 1) * rowStep + footD;
+    // Satır merkezleri: alt/üst bölgede ilk satır merkeze en yakın, yan bölgede dikeyde ortalanır
+    let firstZ;
+    let stepZ;
+    if (zone.dir === 0) {
+      firstZ = zone.z - (totalD - footD) * 0.5;
+      stepZ = rowStep;
+    } else {
+      firstZ = zone.z + zone.dir * footD * 0.5;
+      stepZ = zone.dir * rowStep;
+    }
 
     let hasCift = false;
     let ciftMinX = Infinity;
@@ -1504,8 +1541,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r];
-      const z = baseZ - r * rowStep;
-      let cursorX = -row.width * 0.5;
+      const z = firstZ + r * stepZ;
+      let cursorX = zone.x - row.width * 0.5;
 
       for (let mi = 0; mi < row.items.length; mi++) {
         const { md, w } = row.items[mi];
@@ -1527,14 +1564,15 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         const trayMesh = new THREE.Mesh(trayGeo, meldTrayNormalMat);
         trayMesh.rotation.x = -Math.PI / 2;
         trayMesh.position.set(centerX, 0.0025, z);
-        seatNode.meldsGroup.add(trayMesh);
+        meldViewGroup.add(trayMesh);
 
-        // Dizi raycast isabet kutusu
-        const hitGeo = new THREE.BoxGeometry(w + 0.024, 0.05, trayDepth + 0.016);
+        // Dizi raycast isabet kutusu (eğik taşların yüksekliğini kapsar)
+        const hitH = MELD_LIFT * 2 * tileScale + 0.02;
+        const hitGeo = new THREE.BoxGeometry(w + 0.024, hitH, trayDepth + 0.016);
         meldTrayGeos.push(hitGeo);
         const hitBox = new THREE.Mesh(hitGeo, invisMat);
         hitBox.visible = false; // yalnız raycast
-        hitBox.position.set(centerX, 0.025, z);
+        hitBox.position.set(centerX, hitH * 0.5, z);
         hitBox.userData = {
           hitKind: 'tableMeld',
           masaDizi: md.indeks,
@@ -1542,7 +1580,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
           isCift,
           canDrop,
         };
-        seatNode.meldsGroup.add(hitBox);
+        meldViewGroup.add(hitBox);
         meldHitBoxes.push({
           hitBox,
           trayMesh,
@@ -1568,11 +1606,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
             updateTileVisual(mesh, ft, vm.okey, { rep });
           }
 
-          if (mesh.parent !== seatNode.meldsGroup) {
+          if (mesh.parent !== meldViewGroup) {
             if (mesh.parent) {
-              seatNode.meldsGroup.attach(mesh);
+              meldViewGroup.attach(mesh);
             } else {
-              seatNode.meldsGroup.add(mesh);
+              meldViewGroup.add(mesh);
             }
           }
 
@@ -1581,13 +1619,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
           if (isNew) {
             // Yeni açılan/işlenen taş: ıstakamdan ya da sahibinin ıstakasından kademeli iner
             let origin = findWorldPoseOf(ft.id);
-            if (!origin && prev.valid && seatNode.seatIndex !== vm.mySeat) {
-              origin = opponentRackPose(seatNode.seatIndex, _startM);
+            if (!origin && prev.valid && ownerSeat !== vm.mySeat) {
+              origin = opponentRackPose(ownerSeat, _startM);
             }
             if (origin && prev.valid) {
               setPoseFromWorld(mesh, origin);
               const order = meldNewCount++;
-              motion.moveTo(mesh, _tPos, Q_FACE_UP, tileScale, {
+              motion.moveTo(mesh, _tPos, Q_MELD, tileScale, {
                 dur: T_MELD + 0.06,
                 delay: order * T_MELD_STAGGER,
                 arc: 0.06,
@@ -1596,10 +1634,10 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
                 onDone: order === 0 ? onFirstMeldLanded : null,
               });
             } else {
-              motion.snap(mesh, _tPos, Q_FACE_UP, tileScale);
+              motion.snap(mesh, _tPos, Q_MELD, tileScale);
             }
           } else {
-            motion.moveTo(mesh, _tPos, Q_FACE_UP, tileScale, { dur: T_MELD, ease: easeOutCubic });
+            motion.moveTo(mesh, _tPos, Q_MELD, tileScale, { dur: T_MELD, ease: easeOutCubic });
           }
         }
 
@@ -1618,13 +1656,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       areaHit.position.set((ciftMinX + ciftMaxX) * 0.5, 0.022, (ciftMinZ + ciftMaxZ) * 0.5);
       areaHit.userData = {
         hitKind: 'ciftArea',
-        targetSeat: seatNode.seatIndex,
+        targetSeat: ownerSeat,
         canDrop: Boolean(vm.canMeld),
       };
-      seatNode.meldsGroup.add(areaHit);
+      meldViewGroup.add(areaHit);
       ciftAreaHitBoxes.push({
         hitBox: areaHit,
-        targetSeat: seatNode.seatIndex,
+        targetSeat: ownerSeat,
         canDrop: Boolean(vm.canMeld),
       });
     }
@@ -1640,7 +1678,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   function updateMelds(vm) {
     const meldler = Array.isArray(vm.meldler) ? vm.meldler : [];
     const okeySig = vm.okey ? `${vm.okey.renk}:${vm.okey.sayi}` : '';
-    let meldSig = okeySig;
+    const pSeat = Number.isInteger(vm.perspectiveSeat) ? vm.perspectiveSeat : 0;
+    let meldSig = `${pSeat}#${okeySig}`;
     for (let i = 0; i < meldler.length; i++) {
       const raw = meldler[i];
       if (!raw || !Number.isInteger(raw.sahip) || raw.sahip < 0 || raw.sahip >= 4) continue;
@@ -1701,8 +1740,10 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
     meldSoundKind = incoming >= 3 ? 'meld' : 'place';
 
+    meldViewGroup.rotation.y = seatGroupRotationY(pSeat);
+    meldViewGroup.updateMatrixWorld(true);
     for (let s = 0; s < 4; s++) {
-      layoutSeatMelds(seatNodes[s], bySeat[s], vm);
+      layoutZoneMelds((s - pSeat + 4) % 4, s, bySeat[s], vm);
     }
 
     for (const [id, mesh] of Array.from(meldTilePool.entries())) {
@@ -1779,7 +1820,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         gostergeMesh.position.set(0, 0.06, 0);
         gostergeMesh.quaternion.copy(Q_FACE_DOWN);
         _tPos.set(0, 0, 0);
-        motion.moveTo(gostergeMesh, _tPos, Q_FACE_UP, 1, {
+        motion.moveTo(gostergeMesh, _tPos, Q_GOSTERGE, 1, {
           dur: 0.36,
           ease: easeOutCubic,
           rotEase: easeOutBack,
@@ -1788,8 +1829,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       }
     }
     gostergeLabel.sprite.visible = Boolean(gostergeMesh);
-    // Etiket göstergenin solunda, taşın üstünü kapatmaz
-    gostergeLabel.sprite.position.set(GOSTERGE_POS.x - 0.16, 0.03, GOSTERGE_POS.z);
+    // Etiket göstergenin önünde (izleyen tarafı), taşın üstünü kapatmaz
+    gostergeLabel.sprite.position.set(GOSTERGE_POS.x, 0.03, GOSTERGE_POS.z + 0.15);
   }
 
   function rebuildPickTargets(vm) {

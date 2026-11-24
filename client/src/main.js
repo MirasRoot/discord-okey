@@ -96,6 +96,19 @@ const camUp = new THREE.Vector3(0, 1, 0);
 let parallaxX = 0;
 let parallaxY = 0;
 
+// Oturmuşken tekerlek yakınlaştırması: 0 = varsayılan kadraj, 1 = en yakın. İmlecin masada gösterdiği
+// noktaya doğru yaklaşır; koltuktan kalkınca sıfırlanır.
+let seatZoom = 0;
+let seatZoomTarget = 0;
+let seatZoomKey = '';
+const seatZoomFocus = new THREE.Vector3();
+const seatZoomPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -TABLE_Y);
+const seatZoomRay = new THREE.Raycaster();
+const seatZoomNdc = new THREE.Vector2();
+const seatZoomHit = new THREE.Vector3();
+const SEAT_ZOOM_MOVE = 0.5; // en yakında kameranın odak noktasına kat ettiği oran
+const SEAT_ZOOM_LOOK = 0.75; // en yakında bakış noktasının odağa kayma oranı
+
 let tables3d = [];
 
 renderer.domElement.addEventListener('mousedown', (e) => {
@@ -136,7 +149,31 @@ renderer.domElement.addEventListener(
   'wheel',
   (e) => {
     const me = myId ? players.get(myId) : null;
-    if (me && me.seat !== null) return;
+    if (me && me.seat !== null) {
+      e.preventDefault();
+      const step = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+      const prevTarget = seatZoomTarget;
+      seatZoomTarget = clamp(seatZoomTarget - step * 0.0011, 0, 1);
+      if (seatZoomTarget > prevTarget) {
+        // Yakınlaşırken odak imlecin masa düzlemindeki noktası (masa sınırına kırpılır)
+        const rect = renderer.domElement.getBoundingClientRect();
+        seatZoomNdc.set(
+          ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+          -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+        );
+        seatZoomRay.setFromCamera(seatZoomNdc, camera);
+        const tbl = OKEY_TABLES[me.tableId ?? 0] || OKEY_TABLE;
+        if (seatZoomRay.ray.intersectPlane(seatZoomPlane, seatZoomHit)) {
+          const lim = Math.min(tbl.width, tbl.depth) * 0.5 - 0.1;
+          seatZoomHit.x = clamp(seatZoomHit.x, tbl.x - lim, tbl.x + lim);
+          seatZoomHit.z = clamp(seatZoomHit.z, tbl.z - lim, tbl.z + lim);
+          // İlk tıkta odağa atla, sonrakilerde yumuşakça kaydır
+          if (prevTarget <= 0.001) seatZoomFocus.copy(seatZoomHit);
+          else seatZoomFocus.lerp(seatZoomHit, 0.35);
+        }
+      }
+      return;
+    }
     e.preventDefault();
     camDistance = clamp(camDistance + e.deltaY * 0.005, 4.5, 14.0);
   },
@@ -916,6 +953,23 @@ function updateCamera(me, dt) {
     camRight.crossVectors(camForward, camUp).normalize();
     desiredCamPos.copy(seatedCamPos).addScaledVector(camRight, parallaxX * 0.025);
     desiredCamPos.y += parallaxY * 0.015;
+
+    // Tekerlek yakınlaştırması (koltuk/masa değişince sıfırlanır)
+    const zoomKey = `${me.tableId ?? 0}:${me.seat}`;
+    if (zoomKey !== seatZoomKey) {
+      seatZoomKey = zoomKey;
+      seatZoom = 0;
+      seatZoomTarget = 0;
+    }
+    seatZoom += (seatZoomTarget - seatZoom) * (1 - Math.exp(-10 * dt));
+    if (seatZoom > 0.0005) {
+      const k = seatZoom;
+      desiredCamPos.x += (seatZoomFocus.x - desiredCamPos.x) * k * SEAT_ZOOM_MOVE;
+      desiredCamPos.z += (seatZoomFocus.z - desiredCamPos.z) * k * SEAT_ZOOM_MOVE;
+      // Yükseklik daha az iner: masaya sürtünmeden üstten bakmaya devam eder
+      desiredCamPos.y += (seatZoomFocus.y - desiredCamPos.y) * k * SEAT_ZOOM_MOVE * 0.55;
+      seatedLookAt.lerp(seatZoomFocus, k * SEAT_ZOOM_LOOK);
+    }
 
     camera.position.lerp(desiredCamPos, damp);
     camTarget.lerp(seatedLookAt, damp);

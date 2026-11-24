@@ -38,8 +38,8 @@ export const DISCARD_Z = PILE_OFFSET;
 // Atık yığınları daha belirgin olsun diye büyütülür
 export const PILE_SCALE = 1.3;
 
-export const DECK_POS = { x: 0.20, y: 0, z: -0.02 };
-export const GOSTERGE_POS = { x: -0.17, y: 0, z: 0.0 };
+export const DECK_POS = { x: 0.20, y: 0, z: 0.02 };
+export const GOSTERGE_POS = { x: -0.17, y: 0, z: 0.03 };
 // Açılmış dizilerin ilk sırası (sahibin önünde, ıstakanın hemen önü) ve azami genişlik
 export const MELD_BASE_Z = RACK_FRONT_Z - 0.30;
 export const MELD_MAX_W = 1.0;
@@ -115,8 +115,8 @@ export function getSeatedCameraPose(
   // t=0 -> 16:9, t=1 -> 4:3, daha dar pencerede 2.2'ye kadar uzar
   const t = Math.max(0, Math.min(2.2, (16 / 9 - a) / (16 / 9 - 4 / 3)));
   const camZ = Math.min(seatDist - 0.05, seatDist - 0.22 + t * 0.10) + Math.max(0, t - 1) * 0.12;
-  const camY = 0.85 + t * 0.07 + Math.max(0, t - 1) * 0.10;
-  const lookZ = 0.28 - Math.min(1, t) * 0.04;
+  const camY = 1.12 + t * 0.07 + Math.max(0, t - 1) * 0.10;
+  const lookZ = 0.06 - Math.min(1, t) * 0.04;
   seatLocalToWorld(seatIndex, 0, camY, camZ, outPos, tableId);
   seatLocalToWorld(seatIndex, 0, 0, lookZ, outLook, tableId);
   return { pos: outPos, look: outLook };
