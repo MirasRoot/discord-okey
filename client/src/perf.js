@@ -6,6 +6,88 @@ import * as THREE from 'three';
 // ?kalite=dusuk|orta|yuksek: profili sabitler (otomatik düşürme kapanır). Konsol: window.setQuality('dusuk').
 
 export const QUALITY_LEVELS = ['dusuk', 'orta', 'yuksek'];
+export const QUALITY_MODES = ['otomatik', 'dusuk', 'orta', 'yuksek'];
+
+const SOFTWARE_RENDERER_RE = /swiftshader|llvmpipe|microsoft basic render|software/i;
+const SOFTWARE_TIP_TEXT =
+  "Ekran kartı kullanılmıyor. Discord: Ayarlar → Gelişmiş → Donanım Hızlandırma'yı aç.";
+const SOFTWARE_TIP_SESSION_KEY = 'kahvehane.swRendererTipShown';
+let softwareTipShownInMemory = false;
+
+export function isSoftwareRendererName(name) {
+  if (typeof name !== 'string' || !name) return false;
+  return SOFTWARE_RENDERER_RE.test(name);
+}
+
+export function detectWebGLRendererName(renderer) {
+  try {
+    const gl =
+      renderer && typeof renderer.getContext === 'function' ? renderer.getContext() : null;
+    if (!gl) return '';
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    if (dbg) {
+      const unmasked = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+      if (typeof unmasked === 'string' && unmasked) return unmasked;
+    }
+    const fallback = gl.getParameter(gl.RENDERER);
+    return typeof fallback === 'string' ? fallback : '';
+  } catch {
+    return '';
+  }
+}
+
+function hasShownSoftwareTip() {
+  if (softwareTipShownInMemory) return true;
+  try {
+    return window.sessionStorage.getItem(SOFTWARE_TIP_SESSION_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSoftwareTipShown() {
+  softwareTipShownInMemory = true;
+  try {
+    window.sessionStorage.setItem(SOFTWARE_TIP_SESSION_KEY, '1');
+  } catch {
+    /* sessionStorage kapalı olabilir */
+  }
+}
+
+function showSoftwareRendererTipOnce() {
+  if (typeof document === 'undefined' || !document.body) return;
+  if (hasShownSoftwareTip()) return;
+  markSoftwareTipShown();
+
+  const bar = document.createElement('div');
+  bar.id = 'perf-sw-tip';
+  bar.setAttribute('role', 'status');
+  bar.style.cssText =
+    'position:fixed;bottom:14px;left:14px;z-index:35;max-width:min(420px,calc(100vw - 28px));' +
+    'display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:10px;' +
+    'background:rgba(44,26,17,0.94);border:1px solid rgba(255,198,120,0.62);' +
+    'color:#fff3e6;font:600 12.5px/1.35 "Segoe UI",system-ui,sans-serif;' +
+    'box-shadow:0 8px 24px rgba(0,0,0,0.45);pointer-events:auto';
+
+  const msg = document.createElement('span');
+  msg.textContent = SOFTWARE_TIP_TEXT;
+  bar.appendChild(msg);
+
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.textContent = '×';
+  closeBtn.setAttribute('aria-label', 'Kapat');
+  closeBtn.style.cssText =
+    'flex:0 0 auto;border:1px solid rgba(255,214,155,0.4);background:rgba(88,54,29,0.9);' +
+    'color:#fff3e6;border-radius:6px;width:24px;height:24px;line-height:20px;' +
+    'font-size:15px;font-weight:700;cursor:pointer';
+  closeBtn.addEventListener('click', () => {
+    if (bar.parentNode) bar.parentNode.removeChild(bar);
+  });
+  bar.appendChild(closeBtn);
+
+  document.body.appendChild(bar);
+}
 
 const PROFILES = {
   yuksek: { dpr: 1.5, shadows: true, shadowType: THREE.PCFSoftShadowMap, pointLights: 4 },
@@ -30,20 +112,51 @@ function readStored() {
 
 function writeStored(v) {
   try {
-    window.localStorage.setItem(STORAGE_KEY, v);
+    if (v === null) window.localStorage.removeItem(STORAGE_KEY);
+    else window.localStorage.setItem(STORAGE_KEY, v);
   } catch {
     /* depolama kapalı olabilir */
   }
 }
 
-export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd }) {
+export function createPerfAndQuality({
+  renderer,
+  scene,
+  camera,
+  world,
+  isLowEnd,
+  initialQuality = null,
+  initialPerfVisible = false,
+}) {
   const params = new URLSearchParams(window.location.search);
-  const perfMode = Number(params.get('perf')) || 0;
+  const urlPerfMode = Number(params.get('perf')) || 0;
   const urlQuality = QUALITY_LEVELS.includes(params.get('kalite')) ? params.get('kalite') : null;
-  const manual = urlQuality || readStored();
-  let level = manual || (isLowEnd ? 'dusuk' : 'yuksek');
-  let autoEnabled = !manual && level !== 'dusuk';
+  const rendererName = detectWebGLRendererName(renderer);
+  const softwareRenderer = isSoftwareRendererName(rendererName);
+
+  const requestedMode =
+    urlQuality ||
+    (QUALITY_MODES.includes(initialQuality) ? initialQuality : null) ||
+    readStored() ||
+    'otomatik';
+
+  let level;
+  let autoEnabled;
+  if (softwareRenderer && !urlQuality) {
+    level = 'dusuk';
+    autoEnabled = false;
+  } else if (requestedMode === 'otomatik') {
+    level = isLowEnd ? 'dusuk' : 'yuksek';
+    autoEnabled = level !== 'dusuk';
+  } else {
+    level = requestedMode;
+    autoEnabled = false;
+  }
   let autoSteps = 0;
+
+  if (softwareRenderer) {
+    showSoftwareRendererTipOnce();
+  }
 
   function applyQuality(next) {
     const prof = PROFILES[next];
@@ -88,13 +201,37 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
   let autoCount = 0;
   const pixel = new Uint8Array(4);
 
+  let perfVisible = Boolean(urlPerfMode || initialPerfVisible);
   let panel = null;
-  if (perfMode) {
+
+  function ensurePanel() {
+    if (panel || typeof document === 'undefined' || !document.body) return panel;
     panel = document.createElement('div');
     panel.style.cssText =
       'position:fixed;top:6px;left:6px;z-index:9999;padding:6px 8px;background:rgba(0,0,0,0.72);' +
       'color:#bfffbf;font:11px/1.35 monospace;white-space:pre;pointer-events:none;border-radius:4px';
     document.body.appendChild(panel);
+    return panel;
+  }
+
+  function setPerfVisible(next) {
+    perfVisible = Boolean(next);
+    if (perfVisible) {
+      const p = ensurePanel();
+      if (p) p.style.display = '';
+      frames = 0;
+      accFrame = 0;
+      accRender = 0;
+      maxFrame = 0;
+      lastReport = performance.now();
+    } else if (panel) {
+      panel.style.display = 'none';
+    }
+    return perfVisible;
+  }
+
+  if (perfVisible) {
+    ensurePanel();
   }
 
   const stats = { fps: 0, frameMs: 0, maxFrameMs: 0, renderMs: 0, calls: 0, triangles: 0 };
@@ -106,7 +243,7 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
 
   function endRender() {
     const now = performance.now();
-    if (perfMode >= 2) {
+    if (urlPerfMode >= 2) {
       const gl = renderer.getContext();
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
     }
@@ -129,7 +266,7 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
             autoSteps += 1;
             applyQuality(QUALITY_LEVELS[idx - 1]);
             sinceStart = AUTO_WARMUP_S - 1.0; // derleme takılması ölçülmesin
-            if (perfMode) console.info(`[perf] otomatik kalite: ${level} (ort. ${(avg * 1000).toFixed(1)} ms)`);
+            if (perfVisible) console.info(`[perf] otomatik kalite: ${level} (ort. ${(avg * 1000).toFixed(1)} ms)`);
           } else if (avg <= AUTO_BAD_DT) {
             autoEnabled = false; // yeterince akıcı: profil sabitlenir
           }
@@ -137,12 +274,14 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
       }
     }
 
-    if (!perfMode) return;
+    if (!perfVisible) return;
     frames += 1;
     accFrame += dt * 1000;
     accRender += renderMs;
     maxFrame = Math.max(maxFrame, dt * 1000);
     if (now - lastReport >= 500) {
+      const p = ensurePanel();
+      if (!p) return;
       const info = renderer.info;
       stats.fps = (frames * 1000) / (now - lastReport);
       stats.frameMs = accFrame / frames;
@@ -158,13 +297,13 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
           if (o.castShadow && renderer.shadowMap.enabled) shadowLights += 1;
         }
       });
-      panel.textContent =
+      p.textContent =
         `FPS ${stats.fps.toFixed(0)}  kare ${stats.frameMs.toFixed(1)} ms (max ${maxFrame.toFixed(0)})\n` +
-        `render ${stats.renderMs.toFixed(2)} ms${perfMode >= 2 ? ' (GPU dahil)' : ' (CPU)'}\n` +
+        `render ${stats.renderMs.toFixed(2)} ms${urlPerfMode >= 2 ? ' (GPU dahil)' : ' (CPU)'}\n` +
         `çağrı ${info.render.calls}  üçgen ${(info.render.triangles / 1000).toFixed(1)}k\n` +
         `geo ${info.memory.geometries}  doku ${info.memory.textures}  prog ${info.programs ? info.programs.length : '?'}\n` +
         `ışık ${lights} (gölgeli ${shadowLights})  DPR ${renderer.getPixelRatio().toFixed(2)}\n` +
-        `kalite ${level}${autoEnabled ? ' (oto)' : ''}`;
+        `kalite ${level}${autoEnabled ? ' (oto)' : ''}${softwareRenderer ? ' · yazılım' : ''}`;
       frames = 0;
       accFrame = 0;
       accRender = 0;
@@ -174,6 +313,17 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
   }
 
   function setQuality(next) {
+    if (next === 'otomatik') {
+      autoSteps = 0;
+      autoAcc = 0;
+      autoCount = 0;
+      sinceStart = 0;
+      writeStored(null);
+      const target = softwareRenderer || isLowEnd ? 'dusuk' : 'yuksek';
+      autoEnabled = target !== 'dusuk';
+      if (target !== level) applyQuality(target);
+      return true;
+    }
     if (!QUALITY_LEVELS.includes(next)) return false;
     autoEnabled = false;
     writeStored(next);
@@ -186,7 +336,7 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
   }
 
   window.setQuality = setQuality;
-  if (perfMode) {
+  if (urlPerfMode) {
     // Panel gizliyken rAF kısılır: render süresini doğrudan ölç (GPU'yu bekleyerek)
     window.__benchRender = (n = 40, w = 0, h = 0, dpr = 0) => {
       const gl = renderer.getContext();
@@ -226,6 +376,10 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
     endRender,
     setQuality,
     getQuality: () => level,
+    isSoftwareRenderer: () => softwareRenderer,
+    getRendererName: () => rendererName,
+    setPerfVisible,
+    isPerfVisible: () => perfVisible,
     getPixelRatioCap,
   };
 }

@@ -6,6 +6,9 @@ import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
 import { TABLE_Y, getSeatedCameraPose } from './okey-tiles.js';
 import { createOkeyUI } from './okey-ui.js';
+import { adjustTableNameplates } from './okey-hud.js';
+import { isSoundMuted, setSoundMuted, setSoundVolume } from './okey-sound.js';
+import { createSettingsPanel, settings } from './settings.js';
 import { createTeaFlightManager } from './tea.js';
 import { createUI } from './ui.js';
 import { createPerfAndQuality } from './perf.js';
@@ -42,8 +45,17 @@ renderer.toneMappingExposure = 1.05;
 container.appendChild(renderer.domElement);
 
 const world = buildWorld(scene);
-// Kalite profili (DPR, gölge türü, ışık sayısı) + ?perf=1 ölçüm katmanı
-const perf = createPerfAndQuality({ renderer, scene, camera, world, isLowEnd: isLowEnd() });
+setSoundVolume(settings.getKey('sesSeviyesi'));
+// Kalite profili (DPR, gölge türü, ışık sayısı) + ?perf=1 / F3 ölçüm katmanı
+const perf = createPerfAndQuality({
+  renderer,
+  scene,
+  camera,
+  world,
+  isLowEnd: isLowEnd(),
+  initialQuality: settings.getKey('kalite'),
+  initialPerfVisible: settings.getKey('perfKatmani'),
+});
 const teaFlights = createTeaFlightManager(scene);
 
 // --- Oyun Durumu ---
@@ -110,9 +122,11 @@ const SEAT_ZOOM_MOVE = 0.5; // en yakında kameranın odak noktasına kat ettiğ
 const SEAT_ZOOM_LOOK = 0.75; // en yakında bakış noktasının odağa kayma oranı
 
 let tables3d = [];
+let settingsPanel = null;
 
 renderer.domElement.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
+  if (settingsPanel && settingsPanel.isOpen()) return;
   const me = myId ? players.get(myId) : null;
   // Oturmuşken kamera fareyle dönmez; okey nesnesi üstünde de kamera sürüklemesi başlamaz
   if (me && me.seat !== null) return;
@@ -129,8 +143,9 @@ window.addEventListener('mousemove', (e) => {
     lastMouseX = e.clientX;
     lastMouseY = e.clientY;
 
-    camYaw -= dx * 0.006;
-    camPitch = clamp(camPitch + dy * 0.005, 0.22, 1.15);
+    const sens = settings.getKey('fareHassasiyeti');
+    camYaw -= dx * 0.006 * sens;
+    camPitch = clamp(camPitch + dy * 0.005 * sens, 0.22, 1.15);
     return;
   }
 
@@ -364,18 +379,51 @@ const okeyUI = createOkeyUI({
   send: (payload) => net.send(payload),
   showToast: (message, variant) => ui.showToast(message, variant),
   onStand: () => net.send({ t: 'stand' }),
+  showScoreIndicator: settings.getKey('puanGostergesi'),
+});
+
+settings.onChange((next, changed) => {
+  if (changed.includes('sesSeviyesi')) setSoundVolume(next.sesSeviyesi);
+  if (changed.includes('kalite')) perf.setQuality(next.kalite);
+  if (changed.includes('perfKatmani')) perf.setPerfVisible(next.perfKatmani);
+  if (changed.includes('puanGostergesi')) okeyUI.setScoreIndicator(next.puanGostergesi);
+});
+
+settingsPanel = createSettingsPanel({
+  store: settings,
+  getPerfStatus: () => ({
+    quality: perf.getQuality(),
+    isSoftware: perf.isSoftwareRenderer(),
+    perfVisible: perf.isPerfVisible(),
+  }),
+  onOpenChange(open) {
+    if (open) {
+      keys.clear();
+      isDragging = false;
+    }
+  },
+  onVolumeInput(vol) {
+    if (vol > 0 && isSoundMuted()) {
+      setSoundMuted(false);
+    }
+  },
+  onPerfFallback(next) {
+    perf.setPerfVisible(next);
+  },
 });
 
 const tableLamps = [];
-tables3d = OKEY_TABLES.map((table) =>
-  createOkeyTable3D({
+tables3d = OKEY_TABLES.map((table) => {
+  const t3d = createOkeyTable3D({
     scene,
     camera,
     domElement: renderer.domElement,
     table,
     onIntent: (intent) => okeyUI.handleIntent(intent, table.id),
-  })
-);
+  });
+  adjustTableNameplates(t3d.group);
+  return t3d;
+});
 
 // Masa lambaları (gölgeli SpotLight): oyun yokken intensity 0 olsa da gölge haritası her kare
 // çizilir ve her malzemede ışık/gölge maliyeti ödenir; söndüğünde görünmez yapılır (animate).
@@ -629,7 +677,27 @@ function handleServerMessage(msg) {
 
 // --- Klavye Etkileşimleri ---
 window.addEventListener('keydown', (e) => {
+  if (e.code === 'F3') {
+    e.preventDefault();
+    if (!e.repeat) {
+      const next = !perf.isPerfVisible();
+      if (!settings.set('perfKatmani', next)) {
+        perf.setPerfVisible(next);
+        if (settingsPanel) settingsPanel.sync();
+      }
+    }
+    return;
+  }
+
   if (!joined) return;
+
+  if (settingsPanel && settingsPanel.isOpen()) {
+    if (e.code === 'Escape' && !e.repeat) {
+      settingsPanel.close();
+    }
+    return;
+  }
+
   keys.add(e.code);
 
   if (e.repeat) return;
@@ -638,15 +706,25 @@ window.addEventListener('keydown', (e) => {
 
   const now = performance.now();
 
-  if (e.code === 'Escape' || e.code === 'KeyQ') {
-    if (e.code === 'Escape' && okeyUI.closeModal()) {
+  if (e.code === 'Escape') {
+    if (okeyUI.closeModal()) {
       return;
     }
-    if (e.code === 'Escape' && tables3d.some((t) => t.cancelDrag())) {
+    if (tables3d.some((t) => t.cancelDrag())) {
       return;
     }
-    if (e.code === 'Escape' && okeyUI.hasSelection()) {
+    if (okeyUI.hasSelection()) {
       okeyUI.clearSelection();
+      return;
+    }
+    if (settingsPanel) {
+      settingsPanel.open();
+    }
+    return;
+  }
+
+  if (e.code === 'KeyQ') {
+    if (okeyUI.hasOpenModal()) {
       return;
     }
     if (okeyUI.isSpectating()) {
@@ -658,12 +736,7 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (me.seat !== null) {
-      if (e.code === 'KeyQ' && okeyUI.hasActiveGame(me.tableId)) return;
-      if (e.code === 'Escape') {
-        okeyUI.requestStand();
-      } else {
-        net.send({ t: 'stand' });
-      }
+      okeyUI.requestStand();
     }
     return;
   }

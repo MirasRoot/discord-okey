@@ -103,6 +103,72 @@ function evalPer(tasList, okey) {
   return { tur: 'Per', deger: sayi * n };
 }
 
+/**
+ * Istakada boşlukla (ve satır sonuyla) ayrılan her geçerli seri/per bloğunu ve toplam değerini hesaplar.
+ * El tutma / işlenebilirlik veya 101 eşik uyarısı içermez; yalnız geçerli blok değerleri ve toplam döner.
+ */
+export function evaluateRackBlocks(rackSlots, tilesById, okey, cols = RACK_COLS) {
+  if (!Array.isArray(rackSlots) || rackSlots.length === 0 || !tilesById) {
+    return { blocks: [], total: 0 };
+  }
+  const rowWidth = Number.isInteger(cols) && cols > 0 ? cols : RACK_COLS;
+  const getTile =
+    tilesById instanceof Map ? (id) => tilesById.get(id) : (id) => tilesById[id];
+  const totalRows = Math.ceil(rackSlots.length / rowWidth);
+  const blocks = [];
+  let total = 0;
+
+  for (let row = 0; row < totalRows; row++) {
+    const rowStart = row * rowWidth;
+    const rowEnd = Math.min(rackSlots.length, rowStart + rowWidth);
+    let col = 0;
+
+    while (rowStart + col < rowEnd) {
+      const id = rackSlots[rowStart + col];
+      if (id === null || id === undefined) {
+        col += 1;
+        continue;
+      }
+
+      const startCol = col;
+      const tasList = [];
+      let allKnown = true;
+      while (rowStart + col < rowEnd) {
+        const curId = rackSlots[rowStart + col];
+        if (curId === null || curId === undefined) break;
+        const ft = getTile(curId);
+        if (!ft || !ft.tas) allKnown = false;
+        else tasList.push(ft.tas);
+        col += 1;
+      }
+      const endCol = col - 1;
+
+      if (allKnown && tasList.length >= 3) {
+        const seri = evalSeri(tasList, okey);
+        const per = evalPer(tasList, okey);
+        let best = null;
+        if (seri && per) best = per.deger > seri.deger ? per : seri;
+        else best = seri || per;
+
+        if (best) {
+          blocks.push({
+            row,
+            startCol,
+            endCol,
+            midCol: (startCol + endCol) / 2,
+            count: tasList.length,
+            tur: best.tur,
+            deger: best.deger,
+          });
+          total += best.deger;
+        }
+      }
+    }
+  }
+
+  return { blocks, total };
+}
+
 function canMeldTileToTableSet(masaDizisi, tas, okey) {
   if (!masaDizisi || !masaDizisi.dizi) return false;
   if (masaDizisi.dizi.tur === 'Cift') return false;
@@ -368,7 +434,7 @@ function createTableState(tableId) {
   };
 }
 
-export function createOkeyUI({ send, showToast, onStand }) {
+export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: initialScoreIndicator = false }) {
   const rootEl = document.getElementById('okey-root');
   const scorebookEl = document.getElementById('okey-scorebook');
   const modalEl = document.getElementById('okey-modal');
@@ -382,6 +448,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
   let mySeat = null;
   let spectatingTableId = null;
   let lastTableSyncSig = '';
+  let showScoreIndicator = Boolean(initialScoreIndicator);
 
   // Puan defteri katlama durumu (3D masada varsayılan katlı)
   let scorebookCollapsed = true;
@@ -1250,7 +1317,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     const standBtn = document.createElement('button');
     standBtn.type = 'button';
     standBtn.className = 'okey-btn';
-    standBtn.textContent = 'Masadan Kalk (Esc)';
+    standBtn.textContent = 'Masadan Kalk (Q)';
     standBtn.addEventListener('click', () => requestStand());
     header.appendChild(standBtn);
 
@@ -1545,6 +1612,11 @@ export function createOkeyUI({ send, showToast, onStand }) {
           }
         : null;
 
+    const rackScore =
+      playerMode && showScoreIndicator && masa
+        ? evaluateRackBlocks(ts.rackSlots, tilesById, masa.okey, RACK_COLS)
+        : null;
+
     return {
       tableId: ts.id,
       takimli: isTakimli,
@@ -1560,6 +1632,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
       seats,
       myRack: ts.rackSlots.slice(),
       tilesById,
+      showScoreIndicator,
+      rackScore,
       okey: masa ? masa.okey : null,
       gosterge: masa ? masa.gosterge : null,
       desteSayisi: masa ? (masa.deste_sayisi ?? 0) : 0,
@@ -2190,6 +2264,16 @@ export function createOkeyUI({ send, showToast, onStand }) {
     render();
   }
 
+  function setScoreIndicator(next) {
+    const enabled = Boolean(next);
+    if (showScoreIndicator === enabled) return;
+    showScoreIndicator = enabled;
+    for (let ti = 0; ti < tables.length; ti++) {
+      tables[ti].vmVersion += 1;
+    }
+    render();
+  }
+
   return {
     syncTables,
     syncTable,
@@ -2208,6 +2292,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     isSpectating: () => spectatingTableId !== null,
     getSpectatingTableId: () => spectatingTableId,
     setSpectating,
+    setScoreIndicator,
     isOpen,
     hasOpenModal,
     closeModal,

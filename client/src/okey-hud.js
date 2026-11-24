@@ -1,7 +1,7 @@
 // 3D Okey masası için ince DOM HUD (#okey-hud).
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
 import { computeRemainingSeconds } from './okey-flow.js';
-import { isSoundMuted, playOkeySound, toggleSoundMuted } from './okey-sound.js';
+import { isSoundMuted, onSoundMuteChange, playOkeySound, toggleSoundMuted } from './okey-sound.js';
 
 const STYLE_ID = 'okey-v1-flow-styles';
 
@@ -245,13 +245,83 @@ function ensureHudStyles() {
       font-weight: 600;
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
     }
+    .okey-rack-scores {
+      position: fixed;
+      left: 50%;
+      bottom: clamp(118px, 23vh, 215px);
+      transform: translateX(-50%);
+      width: min(820px, 78vw);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      pointer-events: none;
+      z-index: 19;
+    }
+    .okey-rack-score-row {
+      position: relative;
+      height: 20px;
+      width: 100%;
+    }
+    .okey-rack-score-badge {
+      position: absolute;
+      top: 0;
+      transform: translateX(-50%);
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: rgba(28, 17, 11, 0.86);
+      border: 1px solid rgba(226, 176, 112, 0.52);
+      color: #fff3e0;
+      font-size: 0.74rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.36);
+    }
+    .okey-rack-score-total {
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(28, 17, 11, 0.84);
+      border: 1px solid rgba(226, 176, 112, 0.45);
+      color: #ffe2b3;
+      font-size: 0.78rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
     @media (max-width: 960px), (max-height: 700px) {
       .okey-penalty-feed {
         top: 56px;
       }
+      .okey-rack-scores {
+        bottom: clamp(92px, 21vh, 170px);
+        width: min(700px, 86vw);
+      }
     }
   `;
   document.head.appendChild(style);
+}
+
+// Yan oyuncuların 3D isim panellerini ("Ad / N taş") yan ıstaka uçlarını örtmeyecek şekilde biraz yukarı/dışarı alır.
+export function adjustTableNameplates(tableGroup) {
+  if (!tableGroup || !Array.isArray(tableGroup.children)) return;
+  for (let i = 0; i < tableGroup.children.length; i++) {
+    const child = tableGroup.children[i];
+    if (!child || !Array.isArray(child.children)) continue;
+    for (let j = 0; j < child.children.length; j++) {
+      const node = child.children[j];
+      if (
+        node &&
+        node.isSprite &&
+        node.position &&
+        node.scale &&
+        Math.abs(node.position.y - 0.3) < 0.05 &&
+        node.scale.x >= 0.75
+      ) {
+        node.position.y = 0.44;
+        node.position.z += 0.1;
+      }
+    }
+  }
 }
 
 function soundLabel() {
@@ -267,6 +337,13 @@ export function createOkeyHUD({ onIntent }) {
   ensureHudStyles();
   const hudEl = document.getElementById('okey-hud');
   let lastHudKey = '';
+  let currentSoundBtn = null;
+
+  onSoundMuteChange(() => {
+    if (!currentSoundBtn) return;
+    currentSoundBtn.textContent = soundLabel();
+    currentSoundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+  });
 
   // Geri sayım durumu (DOM'u her saniye sıfırdan kurmadan yalnız zamanlayıcı rozetini günceller)
   let timerEl = null;
@@ -414,6 +491,7 @@ export function createOkeyHUD({ onIntent }) {
     if (!vm) {
       stopTimerLoop();
       clearPenaltyNotices();
+      currentSoundBtn = null;
       if (lastHudKey !== 'empty') {
         lastHudKey = 'empty';
         hudEl.className = 'hidden';
@@ -430,6 +508,7 @@ export function createOkeyHUD({ onIntent }) {
     if (!visible) {
       stopTimerLoop();
       clearPenaltyNotices();
+      currentSoundBtn = null;
       hudEl.className = 'hidden';
       hudEl.replaceChildren();
       return;
@@ -486,17 +565,18 @@ export function createOkeyHUD({ onIntent }) {
       soundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
     });
     soundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+    currentSoundBtn = soundBtn;
     meta.appendChild(soundBtn);
 
     if (spectator) {
       meta.appendChild(
-        makeBtn('İzlemeyi Kapat (Esc)', 'okey-btn okey-hud-btn', () =>
+        makeBtn('İzlemeyi Kapat (Q)', 'okey-btn okey-hud-btn', () =>
           emit({ type: 'stopSpectating' })
         )
       );
     } else {
       meta.appendChild(
-        makeBtn('Kalk (Esc)', 'okey-btn okey-hud-btn', () => emit({ type: 'stand' }))
+        makeBtn('Kalk (Q)', 'okey-btn okey-hud-btn', () => emit({ type: 'stand' }))
       );
     }
 
@@ -666,11 +746,41 @@ export function createOkeyHUD({ onIntent }) {
     // İzleyici modunda alt araç çubuğu yok
     if (spectator) return;
 
+    // --- 2c) Istaka blok puan etiketleri (yalnız puan göstergesi ayarı açıkken; el tutma/eşik vurgusu yok) ---
+    if (vm.showScoreIndicator && vm.rackScore && Array.isArray(vm.rackScore.blocks)) {
+      const blocks = vm.rackScore.blocks;
+      if (blocks.length > 0) {
+        const rackScoresEl = document.createElement('div');
+        rackScoresEl.className = 'okey-rack-scores';
+
+        // row 1 ıstakanın üst sırası, row 0 ön (alt) sırasıdır
+        for (const rowIdx of [1, 0]) {
+          const rowBlocks = blocks.filter((b) => b.row === rowIdx);
+          if (rowBlocks.length === 0) continue;
+          const rowEl = document.createElement('div');
+          rowEl.className = 'okey-rack-score-row';
+          for (let i = 0; i < rowBlocks.length; i++) {
+            const b = rowBlocks[i];
+            const badge = document.createElement('span');
+            badge.className = 'okey-rack-score-badge';
+            badge.style.left = `${((b.midCol + 0.5) / 15) * 100}%`;
+            badge.textContent = String(b.deger);
+            rowEl.appendChild(badge);
+          }
+          rackScoresEl.appendChild(rowEl);
+        }
+
+        if (rackScoresEl.childNodes.length > 0) {
+          hudEl.appendChild(rackScoresEl);
+        }
+      }
+    }
+
     // --- 3) Alt araç çubuğu ---
     const bottomBar = document.createElement('div');
     bottomBar.className = 'okey-hud-bottom';
 
-    // Sol: sıralama ve seçim temizleme
+    // Sol: sıralama, puan toplamı (ayar açıksa) ve seçim temizleme
     const leftGroup = document.createElement('div');
     leftGroup.className = 'okey-btn-group';
     leftGroup.appendChild(
@@ -679,6 +789,12 @@ export function createOkeyHUD({ onIntent }) {
     leftGroup.appendChild(
       makeBtn('Çift diz', 'okey-btn', () => emit({ type: 'sortCift' }))
     );
+    if (vm.showScoreIndicator && vm.rackScore) {
+      const totalPill = document.createElement('span');
+      totalPill.className = 'okey-rack-score-total';
+      totalPill.textContent = `Toplam: ${vm.rackScore.total}`;
+      leftGroup.appendChild(totalPill);
+    }
     if (vm.selectedIds.size > 0) {
       leftGroup.appendChild(
         makeBtn(`Seçimi temizle (${vm.selectedIds.size})`, 'okey-btn', () =>

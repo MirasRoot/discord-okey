@@ -9,6 +9,7 @@ let master = null;
 let noiseBuf = null;
 let unlockInstalled = false;
 let muted = readMuted();
+let masterVolume = 0.8;
 const listeners = new Set();
 
 function readMuted() {
@@ -38,7 +39,7 @@ function ensureContext() {
     return null;
   }
   master = ctx.createGain();
-  master.gain.value = 0.9;
+  master.gain.value = masterVolume;
   master.connect(ctx.destination);
 
   // 0.12 sn beyaz gürültü tamponu (tüm tıklar paylaşır)
@@ -84,6 +85,18 @@ export function toggleSoundMuted() {
 export function onSoundMuteChange(fn) {
   listeners.add(fn);
   return () => listeners.delete(fn);
+}
+
+export function getSoundVolume() {
+  return masterVolume;
+}
+
+export function setSoundVolume(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return masterVolume;
+  masterVolume = Math.max(0, Math.min(1, num));
+  if (master) master.gain.value = masterVolume;
+  return masterVolume;
 }
 
 // Tek "tak": kısa bant geçiren gürültü + aşağı kayan üçgen ton (+ isteğe bağlı alçak gövde vuruşu)
@@ -138,7 +151,7 @@ function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneM
 
 // kind: 'place' | 'discard' | 'draw' | 'meld' | 'select' | 'tick'
 export function playOkeySound(kind, { volume = 1, delay = 0 } = {}) {
-  if (muted || !ctx || ctx.state !== 'running' || !noiseBuf) return;
+  if (muted || masterVolume <= 0.0001 || !ctx || ctx.state !== 'running' || !noiseBuf) return;
   const t = ctx.currentTime + Math.max(0, delay) + 0.005;
   const v = Math.max(0, Math.min(1.5, volume));
   try {

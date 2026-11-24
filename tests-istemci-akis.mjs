@@ -29,6 +29,15 @@ import {
   computeZoneMeldLayout,
 } from './client/src/okey-table3d.js';
 import { TABLE_HALF, TILE_D, TILE_H } from './client/src/okey-tiles.js';
+import { evaluateRackBlocks } from './client/src/okey-ui.js';
+import { isSoftwareRendererName } from './client/src/perf.js';
+import {
+  DEFAULT_SETTINGS,
+  SETTINGS_STORAGE_KEY,
+  createSettingsStore,
+  loadSettings,
+  sanitizeSettings,
+} from './client/src/settings.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -443,6 +452,186 @@ test('ceza bildirim metinleri yerel oyuncu ve diğer oyuncular için doğru biç
   );
   assert.equal(penaltyNoticeTypeLabel('IslekTasAtma', false), 'İşlek taş attı');
   assert.equal(penaltyNoticeTypeLabel('SoldanAlamadi', false), 'Soldan alamadı');
+});
+
+// --- 6) Ayarlar deposu (varsayılan, localStorage hatası, doğrulama, onChange) ---
+test('ayarlar okunamazsa veya bozuksa varsayılan değerler döner', () => {
+  assert.deepEqual(loadSettings(null), {
+    puanGostergesi: false,
+    sesSeviyesi: 0.8,
+    fareHassasiyeti: 1.0,
+    kalite: 'otomatik',
+    perfKatmani: false,
+  });
+
+  const throwingStorage = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+  };
+  assert.deepEqual(loadSettings(throwingStorage), DEFAULT_SETTINGS);
+
+  const corruptStorage = {
+    getItem() {
+      return '{bozuk-json';
+    },
+  };
+  assert.deepEqual(loadSettings(corruptStorage), DEFAULT_SETTINGS);
+
+  assert.deepEqual(
+    sanitizeSettings({
+      puanGostergesi: true,
+      sesSeviyesi: 2.5,
+      fareHassasiyeti: -1,
+      kalite: 'ultra',
+      perfKatmani: 'evet',
+    }),
+    {
+      puanGostergesi: true,
+      sesSeviyesi: 1,
+      fareHassasiyeti: 0.2,
+      kalite: 'otomatik',
+      perfKatmani: false,
+    }
+  );
+});
+
+test('ayar deposu localStorage yazar ve onChange olayını doğru tetikler', () => {
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+
+  const store = createSettingsStore(mockStorage);
+  const events = [];
+  const off = store.onChange((next, changed) => events.push({ next, changed }));
+
+  assert.equal(store.set('puanGostergesi', false), false); // değişiklik yok
+  assert.equal(events.length, 0);
+
+  assert.equal(store.set('puanGostergesi', true), true);
+  assert.equal(store.set({ sesSeviyesi: 0.45, kalite: 'dusuk', perfKatmani: true }), true);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[0].changed, ['puanGostergesi']);
+  assert.deepEqual(events[1].changed, ['sesSeviyesi', 'kalite', 'perfKatmani']);
+  assert.equal(events[1].next.kalite, 'dusuk');
+
+  // Depodan tekrar okunduğunda kalıcı olmalı
+  assert.ok(mem.has(SETTINGS_STORAGE_KEY));
+  const reloaded = loadSettings(mockStorage);
+  assert.deepEqual(reloaded, {
+    puanGostergesi: true,
+    sesSeviyesi: 0.45,
+    fareHassasiyeti: 1.0,
+    kalite: 'dusuk',
+    perfKatmani: true,
+  });
+
+  off();
+  store.set('fareHassasiyeti', 1.5);
+  assert.equal(events.length, 2); // abonelik iptali sonrası bildirim yok
+});
+
+// --- 7) Yazılım çizimi renderer adı algısı ---
+test('yazılım WebGL renderer adları doğru algılanır', () => {
+  assert.equal(isSoftwareRendererName('Google SwiftShader'), true);
+  assert.equal(
+    isSoftwareRendererName('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero)))'),
+    true
+  );
+  assert.equal(isSoftwareRendererName('llvmpipe (LLVM 15.0.7, 256 bits)'), true);
+  assert.equal(isSoftwareRendererName('Microsoft Basic Render Driver'), true);
+  assert.equal(isSoftwareRendererName('Mesa Software Rasterizer'), true);
+
+  assert.equal(
+    isSoftwareRendererName('ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0)'),
+    false
+  );
+  assert.equal(isSoftwareRendererName('Apple M2'), false);
+  assert.equal(isSoftwareRendererName('AMD Radeon RX 6700 XT'), false);
+  assert.equal(isSoftwareRendererName(''), false);
+  assert.equal(isSoftwareRendererName(null), false);
+  assert.equal(isSoftwareRendererName(undefined), false);
+});
+
+// --- 8) Istaka blok değer toplamı (evaluateRackBlocks) ---
+test('ıstakadaki geçerli seri ve per bloklarının değerlerini ve toplamını hesaplar', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const sahte = (id) => ({ id, tas: 'SahteOkey' });
+  const okey = { renk: 'Mavi', sayi: 5 };
+
+  const tiles = new Map([
+    // Satır 0, sütun 0-2: Kırmızı 10-11-12 (Seri = 33)
+    [1, normal(1, 'Kirmizi', 10)],
+    [2, normal(2, 'Kirmizi', 11)],
+    [3, normal(3, 'Kirmizi', 12)],
+    // Satır 0, sütun 4-6: 13 per (Sarı, Siyah, Kırmızı = 39)
+    [4, normal(4, 'Sari', 13)],
+    [5, normal(5, 'Siyah', 13)],
+    [6, normal(6, 'Kirmizi', 13)],
+    // Satır 0, sütun 8-9: geçersiz 2'li blok (sayılmamalı)
+    [7, normal(7, 'Sari', 7)],
+    [8, normal(8, 'Sari', 8)],
+    // Satır 1, sütun 0-2: Sarı 11, Sarı 12, gerçek Okey (Mavi 5 -> 13 olur; Seri = 36)
+    [9, normal(9, 'Sari', 11)],
+    [10, normal(10, 'Sari', 12)],
+    [11, normal(11, 'Mavi', 5)],
+    // Satır 1, sütun 4-6: Sarı 5, Kırmızı 5, SahteOkey (= Mavi 5; Per = 15)
+    [12, normal(12, 'Sari', 5)],
+    [13, normal(13, 'Kirmizi', 5)],
+    [14, sahte(14)],
+    // Satır 1, sütun 9-11: geçersiz 3'lü (farklı renk + farklı sayı)
+    [15, normal(15, 'Sari', 2)],
+    [16, normal(16, 'Mavi', 4)],
+    [17, normal(17, 'Siyah', 9)],
+  ]);
+
+  const slots = new Array(30).fill(null);
+  slots[0] = 1; slots[1] = 2; slots[2] = 3;
+  slots[4] = 4; slots[5] = 5; slots[6] = 6;
+  slots[8] = 7; slots[9] = 8;
+  slots[15] = 9; slots[16] = 10; slots[17] = 11;
+  slots[19] = 12; slots[20] = 13; slots[21] = 14;
+  slots[24] = 15; slots[25] = 16; slots[26] = 17;
+
+  const res = evaluateRackBlocks(slots, tiles, okey);
+  assert.equal(res.blocks.length, 4);
+  assert.equal(res.total, 33 + 39 + 36 + 15);
+  assert.deepEqual(
+    res.blocks.map((b) => ({ row: b.row, startCol: b.startCol, endCol: b.endCol, tur: b.tur, deger: b.deger })),
+    [
+      { row: 0, startCol: 0, endCol: 2, tur: 'Seri', deger: 33 },
+      { row: 0, startCol: 4, endCol: 6, tur: 'Per', deger: 39 },
+      { row: 1, startCol: 0, endCol: 2, tur: 'Seri', deger: 36 },
+      { row: 1, startCol: 4, endCol: 6, tur: 'Per', deger: 15 },
+    ]
+  );
+
+  // Boş veya geçersiz ıstaka
+  assert.deepEqual(evaluateRackBlocks([], tiles, okey), { blocks: [], total: 0 });
+  assert.deepEqual(evaluateRackBlocks(new Array(30).fill(null), tiles, okey), { blocks: [], total: 0 });
+});
+
+test('satır sonu blok değer hesabında da blokları böler', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const tiles = new Map([
+    [1, normal(1, 'Sari', 7)],
+    [2, normal(2, 'Sari', 8)],
+    [3, normal(3, 'Sari', 9)],
+  ]);
+  const slots = new Array(30).fill(null);
+  // Satır 0 sonu (13, 14) + Satır 1 başı (15): bölünmeli, geçerli blok olmamalı
+  slots[13] = 1;
+  slots[14] = 2;
+  slots[15] = 3;
+  assert.deepEqual(evaluateRackBlocks(slots, tiles, { renk: 'Kirmizi', sayi: 1 }), {
+    blocks: [],
+    total: 0,
+  });
 });
 
 console.log(`OK (${passed} test geçti)`);
