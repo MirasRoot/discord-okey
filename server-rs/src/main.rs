@@ -22,11 +22,12 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::MissedTickBehavior;
 
-use crate::discord::{DiscordClient, DiscordConfig, DiscordError};
+use crate::discord::{DiscordClient, DiscordConfig, DiscordError, ParticipantsFetch};
 use crate::okey::OkeyTiming;
 use crate::protocol::{parse_client_msg, ClientMsg, JoinHataMsg};
 use crate::world::{
-    Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, SEAT_COUNT, TABLE_COUNT, TICK_MS,
+    Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, PARTICIPANT_MISSING_CONFIRM, SEAT_COUNT,
+    TABLE_COUNT, TICK_MS,
 };
 
 const LISTEN_ADDR: &str = "127.0.0.1:3001";
@@ -40,6 +41,7 @@ const WEB_ROOM_KEY: &str = "web";
 const MAX_ROOMS: usize = 64;
 const MAX_DISCORD_ROOMS_PER_USER: usize = 2;
 const DISCORD_ROOM_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+const PARTICIPANT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const TOKEN_MAX_BODY_BYTES: usize = 4 * 1024;
 const TOKEN_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const IP_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -241,12 +243,25 @@ fn extract_client_ip(
     candidate.trim().parse::<IpAddr>().ok()
 }
 
+#[derive(Default)]
+struct ParticipantCheckEntry {
+    last_check_at: Option<Instant>,
+    in_flight: bool,
+    pending: bool,
+    auto_pending: bool,
+    auto_is_error_retry: bool,
+    trailing_scheduled: bool,
+}
+
 #[derive(Clone)]
 struct AppState {
     rooms: Arc<Mutex<RoomStore>>,
     discord: Option<Arc<DiscordClient>>,
     ip_limiter: Arc<Mutex<IpRateLimiter>>,
     token_bad_body_limiter: Arc<Mutex<IpRateLimiter>>,
+    participant_checks: Arc<Mutex<HashMap<String, ParticipantCheckEntry>>>,
+    participant_check_interval: Duration,
+    participant_missing_confirm: Duration,
     client_ip_header: Option<HeaderName>,
     token_body_timeout: Duration,
     web_mode: bool,
@@ -262,6 +277,9 @@ impl AppState {
                 TOKEN_BAD_BODY_LIMIT,
                 IP_RATE_MAX_ENTRIES,
             ))),
+            participant_checks: Arc::new(Mutex::new(HashMap::new())),
+            participant_check_interval: PARTICIPANT_CHECK_INTERVAL,
+            participant_missing_confirm: PARTICIPANT_MISSING_CONFIRM,
             client_ip_header: None,
             token_body_timeout: TOKEN_BODY_TIMEOUT,
             web_mode: true,
@@ -304,6 +322,8 @@ async fn main() {
     let tick_rooms = Arc::clone(&rooms);
     let tick_ip_limiter = Arc::clone(&state.ip_limiter);
     let tick_bad_body_limiter = Arc::clone(&state.token_bad_body_limiter);
+    let tick_participant_checks = Arc::clone(&state.participant_checks);
+    let tick_participant_interval = state.participant_check_interval;
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -316,6 +336,10 @@ async fn main() {
             }
             tick_ip_limiter.lock().await.prune_expired(now);
             tick_bad_body_limiter.lock().await.prune_expired(now);
+            {
+                let mut checks = tick_participant_checks.lock().await;
+                prune_participant_checks(&mut checks, now, tick_participant_interval);
+            }
         }
     });
 
@@ -607,6 +631,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     let mut pending_kick_tx = Some(kick_tx);
 
     let mut room_world: Option<Arc<Mutex<World>>> = None;
+    let mut room_key: Option<String> = None;
     let mut conn_id: u64 = 0;
     let mut player_id: Option<String> = None;
     let mut flush_writer = false;
@@ -803,6 +828,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         };
                         conn_id = cid;
                         room_world = Some(world_arc);
+                        room_key = Some(target_room_key);
                         player_id = Some(assigned_id);
                         for d in deliveries {
                             deliver(d);
@@ -814,50 +840,57 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         else {
                             continue;
                         };
-                        let (still_active, deliveries) = {
+                        let (still_active, trigger_check, deliveries) = {
                             let mut world = world_arc.lock().await;
                             if !world.is_current_conn(pid, conn_id) {
-                                (false, Vec::new())
+                                (false, false, Vec::new())
                             } else {
                                 match other {
                                     ClientMsg::Join { .. } => unreachable!(),
                                     ClientMsg::Move { x, z, ry, anim } => {
                                         world.handle_move(pid, x, z, ry, anim, now);
-                                        (true, Vec::new())
+                                        (true, false, Vec::new())
                                     }
                                     ClientMsg::Punch { target } => (
                                         true,
+                                        false,
                                         world.handle_punch(pid, &target, now).into_iter().collect(),
                                     ),
                                     ClientMsg::Tea { target } => (
                                         true,
+                                        false,
                                         world.handle_tea(pid, &target, now).into_iter().collect(),
                                     ),
                                     ClientMsg::Sit { masa, seat } => (
                                         true,
+                                        false,
                                         world.handle_sit(pid, masa, seat).into_iter().collect(),
                                     ),
                                     ClientMsg::SitSalon { salon } => (
                                         true,
+                                        false,
                                         world.handle_sit_salon(pid, salon).into_iter().collect(),
                                     ),
-                                    ClientMsg::Stand => (true, world.handle_stand(pid, now)),
-                                    ClientMsg::OkeyStart { masa, takimli } => {
-                                        (true, world.handle_okey_start(pid, masa, takimli, now))
-                                    }
+                                    ClientMsg::Stand => (true, false, world.handle_stand(pid, now)),
+                                    ClientMsg::OkeyStart { masa, takimli } => (
+                                        true,
+                                        false,
+                                        world.handle_okey_start(pid, masa, takimli, now),
+                                    ),
                                     ClientMsg::OkeySync { masa } => {
-                                        (true, world.handle_okey_sync(pid, masa, now))
+                                        (true, false, world.handle_okey_sync(pid, masa, now))
                                     }
                                     ClientMsg::OkeyHazir { masa } => {
-                                        (true, world.handle_okey_hazir(pid, masa, now))
+                                        (true, false, world.handle_okey_hazir(pid, masa, now))
                                     }
                                     ClientMsg::Okey { hamle } => {
-                                        (true, world.handle_okey_hamle(pid, hamle, now))
+                                        (true, false, world.handle_okey_hamle(pid, hamle, now))
                                     }
                                     ClientMsg::OkeyInvalid => {
                                         let masa = world.player_table(pid).unwrap_or(0);
                                         (
                                             true,
+                                            false,
                                             world
                                                 .make_okey_error(
                                                     pid,
@@ -868,6 +901,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                                 .collect(),
                                         )
                                     }
+                                    ClientMsg::KatilimciDegisti => {
+                                        (true, world.has_active_okey_game(), Vec::new())
+                                    }
                                 }
                             }
                         };
@@ -877,6 +913,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         }
                         for d in deliveries {
                             deliver(d);
+                        }
+                        if trigger_check {
+                            if let Some(rk) = room_key.as_deref() {
+                                trigger_participant_check(&state, rk, Arc::clone(world_arc)).await;
+                            }
                         }
                     }
                 }
@@ -892,12 +933,20 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
 
     // Bağlantı kapandığında/zaman aşımında oyuncuyu hemen silme; bekleme süresine al
     if let (Some(world_arc), Some(pid)) = (room_world.as_ref(), player_id.as_deref()) {
-        let deliveries = {
+        let (should_check, deliveries) = {
             let mut world = world_arc.lock().await;
-            world.mark_disconnected(pid, conn_id, Instant::now())
+            let was_active_okey =
+                world.is_current_conn(pid, conn_id) && world.is_active_okey_participant(pid);
+            let deliveries = world.mark_disconnected(pid, conn_id, Instant::now());
+            (was_active_okey, deliveries)
         };
         for d in deliveries {
             deliver(d);
+        }
+        if should_check {
+            if let Some(rk) = room_key.as_deref() {
+                trigger_participant_check(&state, rk, Arc::clone(world_arc)).await;
+            }
         }
     }
 
@@ -929,6 +978,260 @@ fn deliver(delivery: Delivery) {
         }
         let _ = tx.try_send(payload.clone());
     }
+}
+
+fn prune_participant_checks(
+    map: &mut HashMap<String, ParticipantCheckEntry>,
+    now: Instant,
+    interval: Duration,
+) {
+    map.retain(|_, entry| {
+        entry.in_flight
+            || entry.trailing_scheduled
+            || entry.pending
+            || entry.auto_pending
+            || entry
+                .last_check_at
+                .map_or(false, |ts| now.saturating_duration_since(ts) < interval)
+    });
+}
+
+/// Oda başına en sık `participant_check_interval` (2 sn) aralıkla Discord instance
+/// katılımcı listesini kontrol eder; arada gelen ipuçları tek izleyen çağrıda birleştirilir.
+/// İlk eksik görülüşte ≥2 sn sonra doğrulama tekrarı otomatik planlanır; Busy/Upstream
+/// nedeniyle atlanan kontrol debounce aralığı sonrası en çok 1 kez tekrarlanır.
+/// Web odasında veya Discord kapalıyken çağrı yapılmaz.
+async fn trigger_participant_check(
+    state: &AppState,
+    room_key: &str,
+    world_arc: Arc<Mutex<World>>,
+) {
+    let Some(instance_id) = room_key.strip_prefix("d:") else {
+        return;
+    };
+    let Some(discord) = state.discord.as_ref().cloned() else {
+        return;
+    };
+
+    let interval = state.participant_check_interval;
+    let confirm_after = state.participant_missing_confirm;
+    let now = Instant::now();
+
+    let spawn_delay = {
+        let mut map = state.participant_checks.lock().await;
+        let entry = map.entry(room_key.to_owned()).or_default();
+        if entry.in_flight || entry.trailing_scheduled {
+            entry.pending = true;
+            None
+        } else if let Some(last) = entry.last_check_at {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < interval {
+                entry.pending = true;
+                entry.trailing_scheduled = true;
+                Some(interval - elapsed)
+            } else {
+                entry.in_flight = true;
+                entry.pending = false;
+                entry.auto_pending = false;
+                entry.auto_is_error_retry = false;
+                entry.last_check_at = Some(now);
+                Some(Duration::ZERO)
+            }
+        } else {
+            entry.in_flight = true;
+            entry.pending = false;
+            entry.auto_pending = false;
+            entry.auto_is_error_retry = false;
+            entry.last_check_at = Some(now);
+            Some(Duration::ZERO)
+        }
+    };
+
+    if let Some(delay) = spawn_delay {
+        spawn_participant_check(
+            discord,
+            Arc::clone(&state.participant_checks),
+            interval,
+            confirm_after,
+            room_key.to_owned(),
+            instance_id.to_owned(),
+            world_arc,
+            delay,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_participant_check(
+    discord: Arc<DiscordClient>,
+    checks: Arc<Mutex<HashMap<String, ParticipantCheckEntry>>>,
+    interval: Duration,
+    confirm_after: Duration,
+    room_key: String,
+    instance_id: String,
+    world_arc: Arc<Mutex<World>>,
+    initial_delay: Duration,
+) {
+    tokio::spawn(async move {
+        let mut delay = initial_delay;
+        let mut current_is_error_retry = false;
+        loop {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+                let has_active_game = world_arc.lock().await.has_active_okey_game();
+                let run_mode = {
+                    let mut map = checks.lock().await;
+                    let Some(entry) = map.get_mut(&room_key) else {
+                        return;
+                    };
+                    entry.trailing_scheduled = false;
+                    let wants_run = entry.pending || entry.auto_pending;
+                    if !wants_run || entry.in_flight || !has_active_game {
+                        entry.pending = false;
+                        entry.auto_pending = false;
+                        entry.auto_is_error_retry = false;
+                        None
+                    } else {
+                        let is_err_retry = !entry.pending && entry.auto_is_error_retry;
+                        entry.pending = false;
+                        entry.auto_pending = false;
+                        entry.auto_is_error_retry = false;
+                        entry.in_flight = true;
+                        entry.last_check_at = Some(Instant::now());
+                        Some(is_err_retry)
+                    }
+                };
+                match run_mode {
+                    Some(is_err_retry) => current_is_error_retry = is_err_retry,
+                    None => return,
+                }
+            }
+
+            let mut follow_up: Option<(Duration, bool)> = None;
+            let has_active_game = world_arc.lock().await.has_active_okey_game();
+            if has_active_game {
+                match discord
+                    .fetch_instance_participants_detailed(&instance_id)
+                    .await
+                {
+                    Ok(ParticipantsFetch::Users(users)) => {
+                        let outcome = {
+                            let mut world = world_arc.lock().await;
+                            world.reconcile_discord_participants_with_confirm(
+                                &users,
+                                Instant::now(),
+                                confirm_after,
+                            )
+                        };
+                        for d in outcome.deliveries {
+                            deliver(d);
+                        }
+                        if let Some(recheck) = outcome.recheck_after {
+                            follow_up = Some((recheck, false));
+                        }
+                    }
+                    Ok(ParticipantsFetch::NotInInstanceFresh) => {
+                        let outcome = {
+                            let mut world = world_arc.lock().await;
+                            world.reconcile_discord_not_in_instance_with_confirm(
+                                Instant::now(),
+                                confirm_after,
+                            )
+                        };
+                        for d in outcome.deliveries {
+                            deliver(d);
+                        }
+                        if let Some(recheck) = outcome.recheck_after {
+                            let wait = recheck
+                                .max(discord.neg_instance_cache_ttl() + Duration::from_millis(5));
+                            follow_up = Some((wait, false));
+                        }
+                    }
+                    Ok(ParticipantsFetch::NotInInstanceCached { retry_after }) => {
+                        let needs_confirm = world_arc.lock().await.has_pending_not_in_instance();
+                        if needs_confirm {
+                            follow_up = Some((retry_after + Duration::from_millis(5), false));
+                        } else if !current_is_error_retry {
+                            follow_up = Some((retry_after + Duration::from_millis(5), true));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[discord] katılımcı kontrolü atlandı (room={room_key}, hata={err:?})"
+                        );
+                        if matches!(err, DiscordError::Busy | DiscordError::Upstream)
+                            && !current_is_error_retry
+                        {
+                            follow_up = Some((interval, true));
+                        }
+                    }
+                }
+            }
+
+            let next_delay = {
+                let mut map = checks.lock().await;
+                let Some(entry) = map.get_mut(&room_key) else {
+                    return;
+                };
+                entry.in_flight = false;
+
+                if let Some((auto_wait, is_err_retry)) = follow_up {
+                    entry.auto_pending = true;
+                    entry.auto_is_error_retry = is_err_retry;
+                    if !entry.trailing_scheduled {
+                        let now = Instant::now();
+                        let elapsed = entry
+                            .last_check_at
+                            .map(|t| now.saturating_duration_since(t))
+                            .unwrap_or(interval);
+                        let debounce_rem = interval.saturating_sub(elapsed);
+                        let wait = debounce_rem.max(auto_wait);
+                        if wait.is_zero() {
+                            let run_is_err_retry = !entry.pending && entry.auto_is_error_retry;
+                            entry.pending = false;
+                            entry.auto_pending = false;
+                            entry.auto_is_error_retry = false;
+                            entry.in_flight = true;
+                            entry.last_check_at = Some(now);
+                            current_is_error_retry = run_is_err_retry;
+                            Some(Duration::ZERO)
+                        } else {
+                            entry.trailing_scheduled = true;
+                            Some(wait)
+                        }
+                    } else {
+                        None
+                    }
+                } else if entry.pending && !entry.trailing_scheduled {
+                    let now = Instant::now();
+                    let elapsed = entry
+                        .last_check_at
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or(interval);
+                    let rem = interval.saturating_sub(elapsed);
+                    if rem.is_zero() {
+                        entry.pending = false;
+                        entry.auto_pending = false;
+                        entry.auto_is_error_retry = false;
+                        entry.in_flight = true;
+                        entry.last_check_at = Some(now);
+                        current_is_error_retry = false;
+                        Some(Duration::ZERO)
+                    } else {
+                        entry.trailing_scheduled = true;
+                        Some(rem)
+                    }
+                } else {
+                    None
+                }
+            };
+
+            match next_delay {
+                Some(d) => delay = d,
+                None => return,
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2144,6 +2447,620 @@ mod tests {
             let msg: Value = serde_json::from_slice(&raw).expect("web welcome JSON");
             assert_eq!(msg["t"], "welcome");
             assert_eq!(msg["name"], expected_name);
+        }
+    }
+
+    fn walk_to(world: &mut World, pid: &str, target_x: f64, target_z: f64, t: &mut Instant) {
+        for _ in 0..12 {
+            *t += Duration::from_millis(250);
+            world.handle_move(pid, target_x, target_z, 0.0, "walk", *t);
+        }
+    }
+
+    fn sit_at_table0(world: &mut World, pid: &str, seat: usize) {
+        let mut t = Instant::now() + Duration::from_secs(1);
+        walk_to(world, pid, 0.0, 5.0, &mut t);
+        match seat {
+            0 => {
+                walk_to(world, pid, 0.0, -5.0, &mut t);
+                walk_to(world, pid, -3.6, -5.0, &mut t);
+            }
+            1 => {
+                walk_to(world, pid, 0.0, -5.0, &mut t);
+                walk_to(world, pid, -6.0, -5.0, &mut t);
+                walk_to(world, pid, -6.0, -2.5, &mut t);
+            }
+            2 => {
+                walk_to(world, pid, -3.6, 0.5, &mut t);
+            }
+            3 => {
+                walk_to(world, pid, 0.0, -2.5, &mut t);
+            }
+            _ => panic!("geçersiz koltuk: {seat}"),
+        }
+        assert!(
+            world.handle_sit(pid, 0, seat).is_some(),
+            "masa 0 koltuk {seat} oturma başarısız"
+        );
+    }
+
+    fn sit_at_lounge3(world: &mut World, pid: &str) {
+        let mut t = Instant::now() + Duration::from_secs(1);
+        walk_to(world, pid, 0.0, 5.0, &mut t);
+        walk_to(world, pid, 0.0, -14.0, &mut t);
+        walk_to(world, pid, 4.9, -14.0, &mut t);
+        assert!(
+            world.handle_sit_salon(pid, 3).is_some(),
+            "salon koltuk 3 oturma başarısız"
+        );
+    }
+
+    async fn ws_read_until_type(
+        stream: &mut TcpStream,
+        buf: &mut Vec<u8>,
+        expected_t: &str,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (opcode, raw) = ws_read_frame(stream, buf)
+                    .await
+                    .expect("ws çerçevesi bekleniyordu");
+                if opcode != 0x1 {
+                    continue;
+                }
+                let msg: Value = serde_json::from_slice(&raw).expect("ws JSON");
+                if msg["t"] == expected_t {
+                    return msg;
+                }
+            }
+        })
+        .await
+        .expect("beklenen ws mesajı zaman aşımına uğradı")
+    }
+
+    async fn wait_for_calls(counter: &Arc<std::sync::atomic::AtomicUsize>, target: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while counter.load(Ordering::SeqCst) < target {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("beklenen Discord API çağrı sayısına ulaşılamadı");
+    }
+
+    async fn spawn_discord_test_server_with_neg_ttl(
+        interval: Option<Duration>,
+        neg_ttl: Option<Duration>,
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<RoomStore>>,
+        crate::discord::test_helpers::MockDiscordState,
+    ) {
+        let (mock_base, mock_state) = spawn_mock_discord_full().await;
+        let cfg = {
+            let _lock = env_lock().lock().await;
+            let _guard = EnvGuard::set(&[
+                ("DISCORD_CLIENT_ID", Some("test_app")),
+                ("DISCORD_CLIENT_SECRET", Some("test_secret")),
+                ("DISCORD_BOT_TOKEN", Some("test_bot_token")),
+                ("DISCORD_API_BASE", Some(&mock_base)),
+            ]);
+            DiscordConfig::from_env().expect("cfg")
+        };
+        let mut client = DiscordClient::new(cfg);
+        if let Some(ttl) = neg_ttl {
+            client = client.with_neg_instance_cache_ttl(ttl);
+        }
+        let rooms = Arc::new(Mutex::new(RoomStore::new()));
+        let mut state = AppState::new(Arc::clone(&rooms), Some(Arc::new(client)));
+        if let Some(iv) = interval {
+            state.participant_check_interval = iv;
+            state.participant_missing_confirm = iv;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("test bind");
+        let addr = listener.local_addr().expect("test addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        (addr, rooms, mock_state)
+    }
+
+    async fn spawn_discord_test_server(
+        interval: Option<Duration>,
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<RoomStore>>,
+        crate::discord::test_helpers::MockDiscordState,
+    ) {
+        spawn_discord_test_server_with_neg_ttl(interval, None).await
+    }
+
+    async fn join_ws_discord(
+        addr: SocketAddr,
+        token: &str,
+        instance_id: &str,
+    ) -> (TcpStream, Vec<u8>, String) {
+        let (mut stream, mut buf) = ws_connect(addr).await;
+        let join_msg = format!(
+            r#"{{"t":"join","mode":"discord","access_token":"{token}","instance_id":"{instance_id}"}}"#
+        );
+        ws_send_text(&mut stream, &join_msg).await;
+        let welcome = ws_read_until_type(&mut stream, &mut buf, "welcome").await;
+        let pid = welcome["id"].as_str().expect("welcome id").to_owned();
+        (stream, buf, pid)
+    }
+
+    async fn setup_ws_discord_okey_game(
+        addr: SocketAddr,
+        rooms: &Arc<Mutex<RoomStore>>,
+        instance_id: &str,
+    ) -> (Arc<Mutex<World>>, Vec<(TcpStream, Vec<u8>, String)>) {
+        let mut clients = Vec::with_capacity(SEAT_COUNT);
+        for tok in ["tok_u1", "tok_u2", "tok_u3", "tok_u4"] {
+            clients.push(join_ws_discord(addr, tok, instance_id).await);
+        }
+        let room_key = format!("d:{instance_id}");
+        let world_arc = {
+            let store = rooms.lock().await;
+            Arc::clone(store.rooms.get(&room_key).expect("Discord odası bulunmalı"))
+        };
+        let deliveries = {
+            let mut world = world_arc.lock().await;
+            for (seat, (_, _, pid)) in clients.iter().enumerate() {
+                sit_at_table0(&mut world, pid, seat);
+            }
+            let dels = world.handle_okey_start(&clients[0].2, 0, false, Instant::now());
+            assert!(world.has_active_okey_game());
+            dels
+        };
+        for d in deliveries {
+            deliver(d);
+        }
+        (world_arc, clients)
+    }
+
+    #[tokio::test]
+    async fn discord_katilimci_ayrildi_aninda_bozulma_ve_listede_olan_degisiklik_yok() {
+        // 1) Listede olan oyuncular: ipucu gelince değişiklik yok, oyun sürer
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            mock_state.set_instance_users("inst-stay", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-stay").await;
+
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let world = world_arc.lock().await;
+            assert!(world.has_active_okey_game());
+            assert!(world.has_discord_player("10002"));
+        }
+
+        // 2) Listede olmayan bağlı oturan oyuncu: ilk eksik bozmaz; otomatik 2. kontrolde bozulur ve soketine kick gider
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(120))).await;
+            mock_state.set_instance_users("inst-leave", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-leave").await;
+
+            mock_state.set_instance_users("inst-leave", &["10001", "10003", "10004"]);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+
+            // İlk eksik kontrolde henüz bozulma olmamalı
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(world_arc.lock().await.has_active_okey_game());
+
+            // Otomatik planlanan 2. kontrol bozmayı tetiklemeli
+            let boz0 = {
+                let c = &mut clients[0];
+                ws_read_until_type(&mut c.0, &mut c.1, "okey_bozuldu").await
+            };
+            assert_eq!(boz0["masa"], 0);
+            assert_eq!(boz0["neden"], "ayrildi");
+            assert_eq!(boz0["oyuncu_adi"], "Oyuncu2");
+            assert!(boz0["defter"].is_object());
+
+            let boz2 = {
+                let c = &mut clients[2];
+                ws_read_until_type(&mut c.0, &mut c.1, "okey_bozuldu").await
+            };
+            assert_eq!(boz2["neden"], "ayrildi");
+            assert_eq!(boz2["oyuncu_adi"], "Oyuncu2");
+
+            // Hâlâ bağlı olan Oyuncu2 soketine join_hata + kapanış (kick) gitmeli; hayalet kalmamalı
+            let kick_msg = {
+                let c = &mut clients[1];
+                ws_read_until_type(&mut c.0, &mut c.1, "join_hata").await
+            };
+            assert_eq!(kick_msg["mesaj"], crate::world::KICK_ERR_DISCORD_LEFT);
+            let closed = {
+                let c = &mut clients[1];
+                ws_read_frame(&mut c.0, &mut c.1).await
+            };
+            assert!(
+                matches!(closed, None | Some((0x8, _))),
+                "kovulan oyuncunun soketi kapanmalıydı, gelen: {closed:?}"
+            );
+
+            let world = world_arc.lock().await;
+            assert!(!world.has_active_okey_game());
+            assert!(!world.has_discord_player("10002"));
+        }
+
+        // 3) Kopma anında kontrol: listede yoksa iki ardışık doğrulamayla 15/30 sn beklemeden bozulma
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(120))).await;
+            mock_state.set_instance_users("inst-disc", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-disc").await;
+
+            mock_state.set_instance_users("inst-disc", &["10001", "10003", "10004"]);
+            // Oyuncu 2 bağlantısını kapatır
+            let _dropped = clients.remove(1);
+            drop(_dropped);
+
+            let boz = {
+                let c = &mut clients[0];
+                ws_read_until_type(&mut c.0, &mut c.1, "okey_bozuldu").await
+            };
+            assert_eq!(boz["masa"], 0);
+            assert_eq!(boz["neden"], "ayrildi");
+            assert_eq!(boz["oyuncu_adi"], "Oyuncu2");
+            assert!(boz["defter"].is_object());
+            assert!(!world_arc.lock().await.has_active_okey_game());
+        }
+
+        // 4) Kopma anında oyuncu hâlâ Discord listesindeyse anında bozulmaz (15+30 sn kuralı sürer)
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            mock_state.set_instance_users("inst-disc-stay", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-disc-stay").await;
+
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            let _dropped = clients.remove(1);
+            drop(_dropped);
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            assert!(world_arc.lock().await.has_active_okey_game());
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_katilimci_api_hatasi_ve_devre_acik_degisiklik_yok() {
+        // 1) Discord API 500 hatası -> oyun bozulmaz
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            mock_state.set_instance_users("inst-err-500", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-err-500").await;
+
+            mock_state.set_instance_status("inst-err-500", StatusCode::INTERNAL_SERVER_ERROR);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            assert!(world_arc.lock().await.has_active_okey_game());
+        }
+
+        // 2) Discord API 429 (devre kesici açılır) -> oyun bozulmaz ve devre açıkken API'ye gidilmez
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(50))).await;
+            mock_state.set_instance_users("inst-err-429", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-err-429").await;
+
+            mock_state.set_instance_status("inst-err-429", StatusCode::TOO_MANY_REQUESTS);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            // Devre açıkken ikinci ipucu API'ye gitmemeli ve oyuncu listeden çıkarılmış olsa bile oyun bozulmamalı
+            mock_state.set_instance_users("inst-err-429", &["10001", "10003", "10004"]);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            assert_eq!(mock_state.verify_calls.load(Ordering::SeqCst), before + 1);
+            assert!(world_arc.lock().await.has_active_okey_game());
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_katilimci_debounce_bes_ipucu_tek_cagri_ve_birlestirme() {
+        assert_eq!(PARTICIPANT_CHECK_INTERVAL, Duration::from_secs(2));
+        assert_eq!(PARTICIPANT_MISSING_CONFIRM, Duration::from_secs(2));
+
+        // 1) Varsayılan 2 sn pencerede 5 ipucu -> yalnız 1 API çağrısı
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            mock_state.set_instance_users("inst-deb", &["10001", "10002", "10003", "10004"]);
+            let (_world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-deb").await;
+
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            for _ in 0..5 {
+                ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            assert_eq!(
+                mock_state.verify_calls.load(Ordering::SeqCst) - before,
+                1,
+                "2 sn içinde 5 ipucu yalnız 1 Discord API çağrısı yapmalı"
+            );
+        }
+
+        // 2) Kısa aralıkla arada gelen 4 ipucu pencere sonunda tek çağrıda birleştirilir,
+        //    ilk eksik sonrası otomatik 2. doğrulama çağrısı ile masa bozulur
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(150))).await;
+            mock_state.set_instance_users("inst-coal", &["10001", "10002", "10003", "10004"]);
+            let (_world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-coal").await;
+
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+
+            // Pencere içinde oyuncu ayrılır ve 4 ipucu peş peşe gelir -> tek birleştirilmiş ilk-eksik + 1 otomatik doğrulama
+            mock_state.set_instance_users("inst-coal", &["10001", "10003", "10004"]);
+            for _ in 0..4 {
+                ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            }
+
+            let boz = {
+                let c = &mut clients[0];
+                ws_read_until_type(&mut c.0, &mut c.1, "okey_bozuldu").await
+            };
+            assert_eq!(boz["neden"], "ayrildi");
+            assert_eq!(boz["oyuncu_adi"], "Oyuncu2");
+            assert_eq!(
+                mock_state.verify_calls.load(Ordering::SeqCst) - before,
+                3,
+                "ilk kontrol + birleştirilmiş ilk-eksik + otomatik doğrulama toplam 3 çağrı olmalı"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_katilimci_okey_disi_oyuncu_ve_web_modu_yok_sayilir() {
+        // 1) Okey dışı (salon koltuğundaki) oyuncu listeden çıkarsa bozulma olmaz
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            mock_state.set_instance_users(
+                "inst-salon",
+                &["10001", "10002", "10003", "10004", "10005"],
+            );
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-salon").await;
+            let (_s5, _b5, pid5) = join_ws_discord(addr, "tok_u5", "inst-salon").await;
+            {
+                let mut world = world_arc.lock().await;
+                sit_at_lounge3(&mut world, &pid5);
+            }
+
+            // Salon oyuncusu (10005) Discord'dan çıkar; 4 okey oyuncusu listede
+            mock_state.set_instance_users("inst-salon", &["10001", "10002", "10003", "10004"]);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let world = world_arc.lock().await;
+            assert!(world.has_active_okey_game());
+            assert!(world.has_discord_player("10005"));
+        }
+
+        // 2) Aktif okey oyunu olmayan odada ipucu bozulma veya API çağrısı üretmez
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            mock_state.set_instance_users("inst-no-game", &["10005"]);
+            let (mut s5, _b5, _pid5) = join_ws_discord(addr, "tok_u5", "inst-no-game").await;
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+
+            mock_state.set_instance_users("inst-no-game", &[]);
+            ws_send_text(&mut s5, r#"{"t":"katilimci_degisti"}"#).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            assert_eq!(mock_state.verify_calls.load(Ordering::SeqCst), before);
+            let world_arc = Arc::clone(
+                rooms
+                    .lock()
+                    .await
+                    .rooms
+                    .get("d:inst-no-game")
+                    .expect("oda bulunmalı"),
+            );
+            assert!(world_arc.lock().await.has_discord_player("10005"));
+        }
+
+        // 3) Web modunda ipucu ve kopma Discord API'ye gitmez, oyun etkilenmez
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server(None).await;
+            let mut web_clients = Vec::with_capacity(SEAT_COUNT);
+            for i in 1..=SEAT_COUNT {
+                let (mut stream, mut buf) = ws_connect(addr).await;
+                ws_send_text(&mut stream, &format!(r#"{{"t":"join","name":"Web{i}"}}"#)).await;
+                let welcome = ws_read_until_type(&mut stream, &mut buf, "welcome").await;
+                let pid = welcome["id"].as_str().expect("web welcome id").to_owned();
+                web_clients.push((stream, buf, pid));
+            }
+            let web_world = Arc::clone(
+                rooms
+                    .lock()
+                    .await
+                    .rooms
+                    .get(WEB_ROOM_KEY)
+                    .expect("web odası"),
+            );
+            {
+                let mut world = web_world.lock().await;
+                for (seat, (_, _, pid)) in web_clients.iter().enumerate() {
+                    sit_at_table0(&mut world, pid, seat);
+                }
+                world.handle_okey_start(&web_clients[0].2, 0, false, Instant::now());
+                assert!(world.has_active_okey_game());
+            }
+
+            assert_eq!(mock_state.verify_calls.load(Ordering::SeqCst), 0);
+            ws_send_text(&mut web_clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            let _dropped = web_clients.remove(1);
+            drop(_dropped);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            assert_eq!(mock_state.verify_calls.load(Ordering::SeqCst), 0);
+            assert!(web_world.lock().await.has_active_okey_game());
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_404_tek_sefer_bozmaz_ve_iki_ardisik_bozar() {
+        // 1) Tek 404 bozmaz; ikinci taze kontrolde liste dönerse oyun sürer
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server_with_neg_ttl(
+                Some(Duration::from_millis(80)),
+                Some(Duration::from_millis(100)),
+            )
+            .await;
+            mock_state.set_instance_users("inst-404-rec", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-404-rec").await;
+
+            mock_state.set_instance_status("inst-404-rec", StatusCode::NOT_FOUND);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(world_arc.lock().await.has_active_okey_game());
+
+            // 2. taze kontrol öncesi Discord yeniden 200 döner -> bozulma olmamalı
+            mock_state.set_instance_users("inst-404-rec", &["10001", "10002", "10003", "10004"]);
+            wait_for_calls(&mock_state.verify_calls, before + 2).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(world_arc.lock().await.has_active_okey_game());
+        }
+
+        // 2) İki ardışık taze 404 masayı bozar ve bağlı tetikleyici sokete kick gider
+        {
+            let (addr, rooms, mock_state) = spawn_discord_test_server_with_neg_ttl(
+                Some(Duration::from_millis(80)),
+                Some(Duration::from_millis(100)),
+            )
+            .await;
+            mock_state.set_instance_users("inst-404-twice", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-404-twice").await;
+
+            mock_state.set_instance_status("inst-404-twice", StatusCode::NOT_FOUND);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(world_arc.lock().await.has_active_okey_game());
+
+            // Otomatik 2. taze 404 bozmayı tetikler
+            let boz = {
+                let c = &mut clients[1];
+                ws_read_until_type(&mut c.0, &mut c.1, "okey_bozuldu").await
+            };
+            assert_eq!(boz["neden"], "ayrildi");
+            assert_eq!(boz["oyuncu_adi"], "Oyuncu1");
+
+            let kick_msg = {
+                let c = &mut clients[0];
+                ws_read_until_type(&mut c.0, &mut c.1, "join_hata").await
+            };
+            assert_eq!(kick_msg["mesaj"], crate::world::KICK_ERR_DISCORD_LEFT);
+            let closed = {
+                let c = &mut clients[0];
+                ws_read_frame(&mut c.0, &mut c.1).await
+            };
+            assert!(matches!(closed, None | Some((0x8, _))));
+            assert!(!world_arc.lock().await.has_active_okey_game());
+        }
+    }
+
+    #[tokio::test]
+    async fn discord_atlanan_kontrol_en_cok_bir_tekrar_ve_429_join_izolasyonu() {
+        // 1) Sürekli 500 -> debounce aralığı sonrası en çok 1 tekrar (sonsuz döngü yok)
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(70))).await;
+            mock_state.set_instance_users("inst-retry-cap", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-retry-cap").await;
+
+            mock_state.set_instance_status("inst-retry-cap", StatusCode::INTERNAL_SERVER_ERROR);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+
+            wait_for_calls(&mock_state.verify_calls, before + 2).await;
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            assert_eq!(
+                mock_state.verify_calls.load(Ordering::SeqCst) - before,
+                2,
+                "atlanan kontrol en çok 1 kez tekrarlanmalı (toplam 2 çağrı)"
+            );
+            assert!(world_arc.lock().await.has_active_okey_game());
+        }
+
+        // 2) İlk kontrol 500 ile atlanır, tek tekrar iyileşen yanıtı yakalar ve doğrulama ile bozar
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(80))).await;
+            mock_state.set_instance_users("inst-retry-ok", &["10001", "10002", "10003", "10004"]);
+            let (world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-retry-ok").await;
+
+            mock_state.set_instance_status("inst-retry-ok", StatusCode::INTERNAL_SERVER_ERROR);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+
+            mock_state.set_instance_users("inst-retry-ok", &["10001", "10003", "10004"]);
+            let boz = {
+                let c = &mut clients[0];
+                ws_read_until_type(&mut c.0, &mut c.1, "okey_bozuldu").await
+            };
+            assert_eq!(boz["neden"], "ayrildi");
+            assert_eq!(boz["oyuncu_adi"], "Oyuncu2");
+            assert!(!world_arc.lock().await.has_active_okey_game());
+        }
+
+        // 3) Katılımcı route 429'u yeni Discord WS join yolunu Busy yapmamalı
+        {
+            let (addr, rooms, mock_state) =
+                spawn_discord_test_server(Some(Duration::from_millis(50))).await;
+            mock_state.set_instance_users("inst-429-iso", &["10001", "10002", "10003", "10004"]);
+            mock_state.set_instance_users("inst-join-ok", &["10005"]);
+            let (_world_arc, mut clients) =
+                setup_ws_discord_okey_game(addr, &rooms, "inst-429-iso").await;
+
+            mock_state.set_instance_status("inst-429-iso", StatusCode::TOO_MANY_REQUESTS);
+            let before = mock_state.verify_calls.load(Ordering::SeqCst);
+            ws_send_text(&mut clients[0].0, r#"{"t":"katilimci_degisti"}"#).await;
+            wait_for_calls(&mock_state.verify_calls, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+
+            // Katılımcı route askıdayken yeni bir Discord oyuncusu başka odaya sorunsuz katılabilmeli
+            let (_s5, _b5, pid5) = join_ws_discord(addr, "tok_u5", "inst-join-ok").await;
+            assert!(!pid5.is_empty());
         }
     }
 }

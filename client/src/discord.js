@@ -125,3 +125,41 @@ export function onParticipants(sdk, cb) {
     }
   };
 }
+
+export function onParticipantsUpdate(sdk, cb) {
+  if (!sdk || typeof cb !== 'function') {
+    return () => {};
+  }
+
+  const handler = () => {
+    try {
+      cb();
+    } catch {
+      // Geri çağırım hatasını sessizce yut
+    }
+  };
+
+  try {
+    if (typeof sdk.subscribe === 'function') {
+      Promise.resolve(sdk.subscribe('ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE', handler)).catch(
+        () => {
+          // Katılımcı abonelik hatasını sessizce yut
+        }
+      );
+    }
+  } catch {
+    // Katılımcı kancası hatasını sessizce yut
+  }
+
+  return () => {
+    try {
+      if (typeof sdk.unsubscribe === 'function') {
+        Promise.resolve(sdk.unsubscribe('ACTIVITY_INSTANCE_PARTICIPANTS_UPDATE', handler)).catch(
+          () => {}
+        );
+      }
+    } catch {
+      // Abonelik iptali hatasını sessizce yut
+    }
+  };
+}

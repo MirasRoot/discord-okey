@@ -46,6 +46,8 @@ pub enum ClientMsg {
         hamle: Hamle,
     },
     OkeyInvalid,
+    /// Discord katılımcı değişikliği ipucu (`{ t: "katilimci_degisti" }`); içerik taşınmaz
+    KatilimciDegisti,
 }
 
 #[derive(Serialize)]
@@ -244,6 +246,7 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
                 Ok(hamle) => Some(ClientMsg::Okey { hamle }),
             }
         }
+        "katilimci_degisti" => Some(ClientMsg::KatilimciDegisti),
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
     }
@@ -348,6 +351,19 @@ mod tests {
         assert!(matches!(
             parse_client_msg(r#"{"t":"sit","salon":null,"masa":1,"seat":2}"#, 4, 2),
             Some(ClientMsg::Sit { masa: 1, seat: 2 })
+        ));
+    }
+
+    #[test]
+    fn katilimci_degisti_ayristirilir() {
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"katilimci_degisti"}"#, 4, 2),
+            Some(ClientMsg::KatilimciDegisti)
+        ));
+        // İstemcinin eklediği alanlar yok sayılır; yalnız ipucu olarak kabul edilir
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"katilimci_degisti","users":["sahte"]}"#, 4, 2),
+            Some(ClientMsg::KatilimciDegisti)
         ));
     }
 }

@@ -24,6 +24,9 @@ const MAX_CACHE_ENTRIES: usize = 4096;
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const TOKEN_BUCKET_RATE_PER_SEC: f64 = 10.0;
 const TOKEN_BUCKET_BURST: f64 = 20.0;
+const PARTICIPANT_MAX_CONCURRENT_REQUESTS: usize = 2;
+const PARTICIPANT_BUCKET_RATE_PER_SEC: f64 = 3.0;
+const PARTICIPANT_BUCKET_BURST: f64 = 6.0;
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
@@ -91,16 +94,27 @@ pub enum DiscordError {
     Upstream,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParticipantsFetch {
+    Users(Vec<String>),
+    NotInInstanceFresh,
+    NotInInstanceCached { retry_after: Duration },
+}
+
 struct GuardState {
     tokens: f64,
+    rate_per_sec: f64,
+    burst: f64,
     last_refill: Instant,
     circuit_open_until: Option<Instant>,
 }
 
 impl GuardState {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, rate_per_sec: f64, burst: f64) -> Self {
         Self {
-            tokens: TOKEN_BUCKET_BURST,
+            tokens: burst,
+            rate_per_sec,
+            burst,
             last_refill: now,
             circuit_open_until: None,
         }
@@ -109,10 +123,29 @@ impl GuardState {
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         if elapsed > 0.0 {
-            self.tokens =
-                (self.tokens + elapsed * TOKEN_BUCKET_RATE_PER_SEC).min(TOKEN_BUCKET_BURST);
+            self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.burst);
             self.last_refill = now;
         }
+    }
+
+    fn is_circuit_open(&mut self, now: Instant) -> bool {
+        match self.circuit_open_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.circuit_open_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn trip_circuit(&mut self, retry_after: Duration) {
+        let clamped = retry_after.min(MAX_RETRY_AFTER);
+        let until = Instant::now() + clamped;
+        self.circuit_open_until = Some(match self.circuit_open_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
     }
 }
 
@@ -121,9 +154,13 @@ pub struct DiscordClient {
     http: reqwest::Client,
     semaphore: Semaphore,
     guard_state: StdMutex<GuardState>,
+    participant_semaphore: Semaphore,
+    participant_guard_state: StdMutex<GuardState>,
+    neg_instance_cache_ttl: Duration,
     hash_state: RandomState,
     instance_cache: StdMutex<HashMap<(String, String), Instant>>,
     neg_instance_cache: StdMutex<HashMap<(String, String), Instant>>,
+    neg_instance_missing_cache: StdMutex<HashMap<String, Instant>>,
     neg_token_cache: StdMutex<HashMap<u64, Instant>>,
     neg_code_cache: StdMutex<HashMap<u64, Instant>>,
 }
@@ -259,21 +296,31 @@ fn is_global_rate_limit(headers: &reqwest::header::HeaderMap) -> bool {
         })
 }
 
+fn cache_remaining_valid<K: Eq + Hash>(
+    cache: &StdMutex<HashMap<K, Instant>>,
+    key: &K,
+    ttl: Duration,
+    now: Instant,
+) -> Option<Duration> {
+    if let Ok(mut map) = cache.lock() {
+        if let Some(&cached_at) = map.get(key) {
+            let elapsed = now.saturating_duration_since(cached_at);
+            if elapsed < ttl {
+                return Some(ttl - elapsed);
+            }
+            map.remove(key);
+        }
+    }
+    None
+}
+
 fn cache_contains_valid<K: Eq + Hash>(
     cache: &StdMutex<HashMap<K, Instant>>,
     key: &K,
     ttl: Duration,
     now: Instant,
 ) -> bool {
-    if let Ok(mut map) = cache.lock() {
-        if let Some(&cached_at) = map.get(key) {
-            if now.saturating_duration_since(cached_at) < ttl {
-                return true;
-            }
-            map.remove(key);
-        }
-    }
-    false
+    cache_remaining_valid(cache, key, ttl, now).is_some()
 }
 
 fn cache_insert<K: Eq + Hash>(
@@ -301,17 +348,40 @@ impl DiscordClient {
             .build()
             .expect("HTTP istemcisi oluşturulamadı");
 
+        let now = Instant::now();
         Self {
             config,
             http,
             semaphore: Semaphore::new(MAX_CONCURRENT_REQUESTS),
-            guard_state: StdMutex::new(GuardState::new(Instant::now())),
+            guard_state: StdMutex::new(GuardState::new(
+                now,
+                TOKEN_BUCKET_RATE_PER_SEC,
+                TOKEN_BUCKET_BURST,
+            )),
+            participant_semaphore: Semaphore::new(PARTICIPANT_MAX_CONCURRENT_REQUESTS),
+            participant_guard_state: StdMutex::new(GuardState::new(
+                now,
+                PARTICIPANT_BUCKET_RATE_PER_SEC,
+                PARTICIPANT_BUCKET_BURST,
+            )),
+            neg_instance_cache_ttl: NEG_INSTANCE_CACHE_TTL,
             hash_state: RandomState::new(),
             instance_cache: StdMutex::new(HashMap::new()),
             neg_instance_cache: StdMutex::new(HashMap::new()),
+            neg_instance_missing_cache: StdMutex::new(HashMap::new()),
             neg_token_cache: StdMutex::new(HashMap::new()),
             neg_code_cache: StdMutex::new(HashMap::new()),
         }
+    }
+
+    pub fn neg_instance_cache_ttl(&self) -> Duration {
+        self.neg_instance_cache_ttl
+    }
+
+    #[cfg(test)]
+    pub fn with_neg_instance_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.neg_instance_cache_ttl = ttl;
+        self
     }
 
     fn hash_value(&self, value: &str) -> u64 {
@@ -321,25 +391,31 @@ impl DiscordClient {
     }
 
     fn is_circuit_open(&self, now: Instant) -> bool {
-        let mut guard = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.circuit_open_until {
-            Some(until) if now < until => true,
-            Some(_) => {
-                guard.circuit_open_until = None;
-                false
-            }
-            None => false,
-        }
+        self.guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_circuit_open(now)
     }
 
     fn trip_circuit(&self, retry_after: Duration) {
-        let clamped = retry_after.min(MAX_RETRY_AFTER);
-        let until = Instant::now() + clamped;
-        let mut guard = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.circuit_open_until = Some(match guard.circuit_open_until {
-            Some(existing) if existing > until => existing,
-            _ => until,
-        });
+        self.guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trip_circuit(retry_after);
+    }
+
+    fn is_participant_circuit_open(&self, now: Instant) -> bool {
+        self.participant_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_circuit_open(now)
+    }
+
+    fn trip_participant_circuit(&self, retry_after: Duration) {
+        self.participant_guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trip_circuit(retry_after);
     }
 
     fn handle_rate_limit(&self, headers: &reqwest::header::HeaderMap, always_trip: bool) {
@@ -348,17 +424,14 @@ impl DiscordClient {
         }
     }
 
-    /// Tüm giden Discord çağrıları için tek küresel koruyucu:
+    /// Join/token/verify_instance için küresel koruyucu:
     /// devre kesici + token kovası (10/sn, patlama 20) + eşzamanlılık semaforu (≤ 8).
     async fn acquire_outbound_permit(&self) -> Result<SemaphorePermit<'_>, DiscordError> {
         {
             let mut guard = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            if let Some(until) = guard.circuit_open_until {
-                if now < until {
-                    return Err(DiscordError::Busy);
-                }
-                guard.circuit_open_until = None;
+            if guard.is_circuit_open(now) {
+                return Err(DiscordError::Busy);
             }
             guard.refill(now);
             if guard.tokens < 1.0 {
@@ -374,6 +447,43 @@ impl DiscordClient {
             .map_err(|_| DiscordError::Busy)?;
 
         if self.is_circuit_open(Instant::now()) {
+            return Err(DiscordError::Busy);
+        }
+
+        Ok(permit)
+    }
+
+    /// Katılımcı kontrolü (`fetch_instance_participants`) için küresel kovadan yalıtılmış pay:
+    /// kendi devre kesicisi + kendi token kovası (3/sn, patlama 6) + kendi semaforu (≤ 2).
+    /// Küresel devre açıksa yine Busy döner, fakat küresel kovadan jeton tüketmez.
+    async fn acquire_participant_permit(&self) -> Result<SemaphorePermit<'_>, DiscordError> {
+        let now = Instant::now();
+        if self.is_circuit_open(now) {
+            return Err(DiscordError::Busy);
+        }
+        {
+            let mut guard = self
+                .participant_guard_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.is_circuit_open(now) {
+                return Err(DiscordError::Busy);
+            }
+            guard.refill(now);
+            if guard.tokens < 1.0 {
+                return Err(DiscordError::Busy);
+            }
+            guard.tokens -= 1.0;
+        }
+
+        let permit = self
+            .participant_semaphore
+            .acquire()
+            .await
+            .map_err(|_| DiscordError::Busy)?;
+
+        let after = Instant::now();
+        if self.is_circuit_open(after) || self.is_participant_circuit_open(after) {
             return Err(DiscordError::Busy);
         }
 
@@ -613,6 +723,101 @@ impl DiscordClient {
 
         Ok(())
     }
+
+    /// Belirtilen Discord Activity instance'ının güncel katılımcı kimlik listesini Bot token ile çeker.
+    /// Pozitif önbellek atlanır; ayrı katılımcı kovası/devre kesicisi ve 404 negatif önbelleği (5 sn) geçerlidir.
+    /// Bu route'un 429'u yalnız bu route'u `Retry-After` kadar askıya alır, küresel devreyi açmaz.
+    pub async fn fetch_instance_participants_detailed(
+        &self,
+        instance_id: &str,
+    ) -> Result<ParticipantsFetch, DiscordError> {
+        if !validate_instance_id(instance_id) {
+            return Err(DiscordError::InvalidInput);
+        }
+
+        let now = Instant::now();
+        if self.is_circuit_open(now) || self.is_participant_circuit_open(now) {
+            return Err(DiscordError::Busy);
+        }
+
+        let inst_key = instance_id.to_owned();
+        if let Some(retry_after) = cache_remaining_valid(
+            &self.neg_instance_missing_cache,
+            &inst_key,
+            self.neg_instance_cache_ttl,
+            now,
+        ) {
+            return Ok(ParticipantsFetch::NotInInstanceCached { retry_after });
+        }
+
+        let _permit = self.acquire_participant_permit().await?;
+
+        let url = format!(
+            "{}/applications/{}/activity-instances/{}",
+            self.config.api_base,
+            percent_encode(&self.config.client_id),
+            instance_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bot {}", self.config.bot_token),
+            )
+            .send()
+            .await
+            .map_err(|_| DiscordError::Upstream)?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.trip_participant_circuit(parse_retry_after(resp.headers()));
+            return Err(DiscordError::Busy);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            cache_insert(
+                &self.neg_instance_missing_cache,
+                inst_key,
+                self.neg_instance_cache_ttl,
+                Instant::now(),
+            );
+            if let Ok(mut map) = self.instance_cache.lock() {
+                map.retain(|(inst, _), _| inst.as_str() != instance_id);
+            }
+            return Ok(ParticipantsFetch::NotInInstanceFresh);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(DiscordError::Unauthorized);
+        }
+        if !status.is_success() {
+            return Err(DiscordError::Upstream);
+        }
+
+        let body: ActivityInstanceResponse =
+            resp.json().await.map_err(|_| DiscordError::Upstream)?;
+
+        // Listeden çıkmış kullanıcıların pozitif önbelleğini temizle ki taze kontrol yapılsın
+        if let Ok(mut map) = self.instance_cache.lock() {
+            map.retain(|(inst, uid), _| {
+                inst.as_str() != instance_id || body.users.iter().any(|u| u == uid)
+            });
+        }
+
+        Ok(ParticipantsFetch::Users(body.users))
+    }
+
+    /// `fetch_instance_participants_detailed` için geriye uyumlu kısa arayüz.
+    #[allow(dead_code)]
+    pub async fn fetch_instance_participants(
+        &self,
+        instance_id: &str,
+    ) -> Result<Vec<String>, DiscordError> {
+        match self.fetch_instance_participants_detailed(instance_id).await? {
+            ParticipantsFetch::Users(users) => Ok(users),
+            ParticipantsFetch::NotInInstanceFresh
+            | ParticipantsFetch::NotInInstanceCached { .. } => Err(DiscordError::NotInInstance),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -666,11 +871,37 @@ pub(crate) mod test_helpers {
         }
     }
 
+    #[derive(Clone)]
+    pub enum MockInstanceBehavior {
+        Users(Vec<String>),
+        Status(StatusCode),
+    }
+
     #[derive(Clone, Default)]
     pub struct MockDiscordState {
         pub token_calls: Arc<AtomicUsize>,
         pub me_calls: Arc<AtomicUsize>,
         pub verify_calls: Arc<AtomicUsize>,
+        pub instance_overrides: Arc<std::sync::Mutex<HashMap<String, MockInstanceBehavior>>>,
+    }
+
+    impl MockDiscordState {
+        pub fn set_instance_users(&self, instance_id: &str, users: &[&str]) {
+            self.instance_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    instance_id.to_owned(),
+                    MockInstanceBehavior::Users(users.iter().map(|s| (*s).to_owned()).collect()),
+                );
+        }
+
+        pub fn set_instance_status(&self, instance_id: &str, status: StatusCode) {
+            self.instance_overrides
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(instance_id.to_owned(), MockInstanceBehavior::Status(status));
+        }
     }
 
     fn too_many_requests(
@@ -788,6 +1019,56 @@ pub(crate) mod test_helpers {
                 })),
             )
                 .into_response(),
+            Some("Bearer tok_u1") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "10001",
+                    "username": "u1",
+                    "global_name": "Oyuncu1",
+                    "avatar": null
+                })),
+            )
+                .into_response(),
+            Some("Bearer tok_u2") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "10002",
+                    "username": "u2",
+                    "global_name": "Oyuncu2",
+                    "avatar": null
+                })),
+            )
+                .into_response(),
+            Some("Bearer tok_u3") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "10003",
+                    "username": "u3",
+                    "global_name": "Oyuncu3",
+                    "avatar": null
+                })),
+            )
+                .into_response(),
+            Some("Bearer tok_u4") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "10004",
+                    "username": "u4",
+                    "global_name": "Oyuncu4",
+                    "avatar": null
+                })),
+            )
+                .into_response(),
+            Some("Bearer tok_u5") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "id": "10005",
+                    "username": "u5",
+                    "global_name": "Saloncu",
+                    "avatar": null
+                })),
+            )
+                .into_response(),
             _ => (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "message": "401: Unauthorized" })),
@@ -807,10 +1088,32 @@ pub(crate) mod test_helpers {
             return StatusCode::UNAUTHORIZED.into_response();
         }
 
+        if let Some(behavior) = state
+            .instance_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance_id)
+            .cloned()
+        {
+            return match behavior {
+                MockInstanceBehavior::Users(users) => (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "application_id": "test_app",
+                        "instance_id": instance_id,
+                        "users": users
+                    })),
+                )
+                    .into_response(),
+                MockInstanceBehavior::Status(code) => code.into_response(),
+            };
+        }
+
         match instance_id.as_str() {
             "inst-429" => too_many_requests(Some("60"), true, None),
             "inst-429-user" => too_many_requests(Some("60"), false, Some("user")),
             "inst-429-plain" => too_many_requests(None, false, None),
+            "inst-500" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             "inst-1:abc" => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1370,5 +1673,160 @@ mod tests {
             Err(DiscordError::NotInInstance)
         );
         assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_instance_participants_pozitif_onbellek_atlar_404_ve_429_uyar() {
+        let (client, state) = client_from_mock_full().await;
+
+        // Pozitif önbelleği verify_instance ile doldur
+        client
+            .verify_instance("inst-1:abc", "111222333")
+            .await
+            .expect("verify_instance başarılı olmalı");
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // fetch_instance_participants pozitif önbelleği atlayıp taze liste çekmeli
+        let users = client
+            .fetch_instance_participants("inst-1:abc")
+            .await
+            .expect("katılımcı listesi dönmeli");
+        assert_eq!(users, vec!["111222333".to_owned(), "999888777".to_owned()]);
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // Kullanıcı listeden çıkınca pozitif önbellekteki eski kaydı temizlenmeli
+        state.set_instance_users("inst-1:abc", &["999888777"]);
+        let users2 = client
+            .fetch_instance_participants("inst-1:abc")
+            .await
+            .expect("güncel katılımcı listesi dönmeli");
+        assert_eq!(users2, vec!["999888777".to_owned()]);
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            client.verify_instance("inst-1:abc", "111222333").await,
+            Err(DiscordError::NotInInstance)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 4);
+
+        // 404 yanıtı 5 sn negatif önbelleğe alınmalı; ikinci çağrı API'ye gitmemeli
+        assert_eq!(
+            client.fetch_instance_participants("inst-missing").await,
+            Err(DiscordError::NotInInstance)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            client.fetch_instance_participants("inst-missing").await,
+            Err(DiscordError::NotInInstance)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 5);
+
+        // 500 API hatası Upstream dönmeli
+        assert_eq!(
+            client.fetch_instance_participants("inst-500").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 6);
+
+        // Geçersiz instance_id dış API çağrısı yapmamalı
+        assert_eq!(
+            client.fetch_instance_participants("../secret").await,
+            Err(DiscordError::InvalidInput)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 6);
+
+        // 429 katılımcı route devre kesicisini açmalı; sonraki katılımcı çağrıları API'ye gitmemeli
+        assert_eq!(
+            client.fetch_instance_participants("inst-429").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            client.fetch_instance_participants("inst-1:abc").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn katilimci_route_429_ve_kovasi_join_yolunu_busy_yapmaz() {
+        // 1) Katılımcı route'undaki 429 yalnız bu route'u askıya alır; küresel join/token/verify_instance çalışır
+        for inst_429 in ["inst-429-plain", "inst-429-user", "inst-429"] {
+            let (client, state) = client_from_mock_full().await;
+
+            assert_eq!(
+                client.fetch_instance_participants(inst_429).await,
+                Err(DiscordError::Busy)
+            );
+            assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+            // Katılımcı route askıda: ikinci çağrı API'ye gitmeden Busy dönmeli
+            assert_eq!(
+                client.fetch_instance_participants("inst-1:abc").await,
+                Err(DiscordError::Busy)
+            );
+            assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+            // Küresel devre kapalı kalmalı: join/token/verify_instance Busy olmamalı
+            assert_eq!(
+                client.exchange_code("good_code").await,
+                Ok("tok_ok".to_owned()),
+                "{inst_429} sonrası exchange_code Busy olmamalı"
+            );
+            assert!(
+                client.fetch_me("tok_ok").await.is_ok(),
+                "{inst_429} sonrası fetch_me Busy olmamalı"
+            );
+            assert_eq!(
+                client.verify_instance("inst-1:abc", "111222333").await,
+                Ok(()),
+                "{inst_429} sonrası verify_instance Busy olmamalı"
+            );
+            assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+        }
+
+        // 2) Katılımcı kovası boşalsa bile küresel join/token/verify_instance kovası etkilenmez
+        let (client, state) = client_from_mock_full().await;
+        let futs: Vec<_> = (0..12)
+            .map(|_| {
+                let c = &client;
+                async move { c.fetch_instance_participants("inst-1:abc").await }
+            })
+            .collect();
+        let results = futures_util::future::join_all(futs).await;
+        let busy_count = results
+            .iter()
+            .filter(|r| matches!(r, Err(DiscordError::Busy)))
+            .count();
+        assert!(
+            busy_count >= 4,
+            "katılımcı kovası (patlama 6) aşılınca Busy dönmeli; busy={busy_count}"
+        );
+        assert_eq!(client.exchange_code("good_code").await, Ok("tok_ok".to_owned()));
+        assert!(client.fetch_me("tok_ok").await.is_ok());
+        assert_eq!(
+            client.verify_instance("inst-1:abc", "111222333").await,
+            Ok(())
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
+
+        // 3) 404 taze vs önbellekli ayrımı
+        let (client_404, state_404) = client_from_mock_full().await;
+        assert_eq!(
+            client_404
+                .fetch_instance_participants_detailed("inst-missing")
+                .await,
+            Ok(ParticipantsFetch::NotInInstanceFresh)
+        );
+        assert_eq!(state_404.verify_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            client_404
+                .fetch_instance_participants_detailed("inst-missing")
+                .await,
+            Ok(ParticipantsFetch::NotInInstanceCached { retry_after }) if !retry_after.is_zero()
+        ));
+        assert_eq!(state_404.verify_calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
 import { INTERACT, LOUNGE_SEATS, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
-import { bootDiscord, isInDiscord } from './discord.js';
+import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
 import { TABLE_Y, getSeatedCameraPose } from './okey-tiles.js';
@@ -307,6 +307,7 @@ if (inDiscord) {
         accessToken: session.accessToken,
         instanceId: session.instanceId,
       });
+      onParticipantsUpdate(session.sdk, () => net.notifyParticipantsChanged());
     })
     .catch((err) => {
       const safeErr =

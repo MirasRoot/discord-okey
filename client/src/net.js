@@ -313,5 +313,11 @@ export function createNetClient(handlers) {
     }
   }
 
-  return { connect, connectDiscord, send };
+  function notifyParticipantsChanged() {
+    // Yalnız Discord modunda, welcome alındıktan sonra içeriksiz ipucu gönder
+    if (mode !== 'discord' || !myId || replaced) return;
+    send({ t: 'katilimci_degisti' });
+  }
+
+  return { connect, connectDiscord, send, notifyParticipantsChanged };
 }
