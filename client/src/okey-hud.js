@@ -1,14 +1,227 @@
 // 3D Okey masası için ince DOM HUD (#okey-hud).
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
-import { isSoundMuted, toggleSoundMuted } from './okey-sound.js';
+import { computeRemainingSeconds } from './okey-flow.js';
+import { isSoundMuted, playOkeySound, toggleSoundMuted } from './okey-sound.js';
+
+const STYLE_ID = 'okey-v1-flow-styles';
+
+function ensureHudStyles() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+    .okey-timer-pill {
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgba(18, 40, 26, 0.9);
+      border: 1px solid rgba(210, 236, 214, 0.42);
+      color: #f4fff4;
+      font-size: 0.82rem;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      min-width: 56px;
+      text-align: center;
+    }
+    .okey-timer-pill.hidden {
+      display: none;
+    }
+    .okey-timer-pill.urgent {
+      background: rgba(168, 28, 24, 0.96);
+      border-color: #ffd166;
+      color: #fff8eb;
+      box-shadow: 0 0 14px rgba(255, 92, 72, 0.65);
+      transform: scale(1.06);
+    }
+    .okey-roundend-card {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: min(560px, calc(100vw - 24px));
+      max-height: calc(100vh - 130px);
+      overflow-y: auto;
+      padding: 16px 18px;
+      border-radius: 14px;
+      background: rgba(24, 42, 30, 0.96);
+      border: 2px solid rgba(226, 176, 112, 0.72);
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.62);
+      color: #fff6ea;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      pointer-events: auto;
+      z-index: 24;
+    }
+    .okey-roundend-head {
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .okey-roundend-title {
+      font-size: 1.06rem;
+      font-weight: 800;
+      color: #ffe285;
+    }
+    .okey-roundend-sub {
+      font-size: 0.86rem;
+      color: #d9edd9;
+    }
+    .okey-roundend-table {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .okey-roundend-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.7fr) minmax(0, 0.7fr) minmax(0, 0.85fr);
+      gap: 8px;
+      align-items: start;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(14, 28, 19, 0.72);
+      border: 1px solid rgba(190, 232, 200, 0.16);
+      font-size: 0.84rem;
+    }
+    .okey-roundend-row.head {
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid rgba(255, 224, 150, 0.28);
+      border-radius: 0;
+      padding: 2px 8px 5px;
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: #e6d4b5;
+    }
+    .okey-roundend-row.me {
+      border-color: rgba(246, 196, 83, 0.65);
+      background: rgba(74, 62, 18, 0.45);
+    }
+    .okey-roundend-name {
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .okey-roundend-col-num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+    }
+    .okey-roundend-col-num.neg {
+      color: #7ae582;
+    }
+    .okey-roundend-pens {
+      grid-column: 1 / -1;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 2px;
+    }
+    .okey-roundend-pen {
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(154, 34, 28, 0.78);
+      border: 1px solid rgba(255, 165, 155, 0.45);
+      color: #ffecea;
+    }
+    .okey-roundend-ready {
+      text-align: right;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #c8d8cc;
+    }
+    .okey-roundend-ready.ok {
+      color: #7ae582;
+    }
+    .okey-roundend-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding-top: 4px;
+      border-top: 1px solid rgba(255, 224, 150, 0.22);
+    }
+    .okey-roundend-progress {
+      font-size: 0.82rem;
+      color: #d9edd9;
+      font-weight: 600;
+    }
+    .okey-cift-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(20, 108, 92, 0.9);
+      border: 1px solid rgba(110, 236, 212, 0.65);
+      color: #eafffa;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+    .okey-broken-card {
+      width: min(440px, 92vw);
+    }
+    .okey-broken-summary {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(20, 12, 8, 0.56);
+      border: 1px solid rgba(255, 214, 155, 0.24);
+      text-align: left;
+    }
+    .okey-broken-subtitle {
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #ffd58a;
+      margin-bottom: 2px;
+    }
+    .okey-broken-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.84rem;
+      color: #fff3e6;
+    }
+    .okey-broken-name {
+      font-weight: 600;
+    }
+    .okey-broken-score {
+      font-variant-numeric: tabular-nums;
+      color: #ffe2b3;
+    }
+  `;
+  document.head.appendChild(style);
+}
 
 function soundLabel() {
   return isSoundMuted() ? 'Ses: Kapalı' : 'Ses: Açık';
 }
 
+function formatScore(val) {
+  const n = Number.isFinite(val) ? val : 0;
+  return n > 0 ? `+${n}` : String(n);
+}
+
 export function createOkeyHUD({ onIntent }) {
+  ensureHudStyles();
   const hudEl = document.getElementById('okey-hud');
   let lastHudKey = '';
+
+  // Geri sayım durumu (DOM'u her saniye sıfırdan kurmadan yalnız zamanlayıcı rozetini günceller)
+  let timerEl = null;
+  let activeTimer = null;
+  let timerIntervalId = null;
+  let lastTickDeadline = null;
+  let lastTickSec = null;
 
   function emit(intent) {
     onIntent?.(intent);
@@ -25,9 +238,55 @@ export function createOkeyHUD({ onIntent }) {
     return btn;
   }
 
+  function stopTimerLoop() {
+    if (timerIntervalId !== null) {
+      clearInterval(timerIntervalId);
+      timerIntervalId = null;
+    }
+    activeTimer = null;
+    timerEl = null;
+  }
+
+  function refreshTimerBadge() {
+    if (!timerEl || !activeTimer) return;
+    const sec = computeRemainingSeconds(
+      activeTimer.siraBitisMs,
+      activeTimer.clockAnchor,
+      performance.now()
+    );
+    if (sec === null) {
+      timerEl.classList.add('hidden');
+      return;
+    }
+    timerEl.classList.remove('hidden');
+    timerEl.textContent = `${sec} sn`;
+    timerEl.classList.toggle('urgent', sec <= 10);
+
+    if (activeTimer.myTurn && sec > 0 && sec <= 10) {
+      if (sec !== lastTickSec || activeTimer.siraBitisMs !== lastTickDeadline) {
+        lastTickSec = sec;
+        lastTickDeadline = activeTimer.siraBitisMs;
+        playOkeySound('tick', { volume: sec <= 3 ? 0.85 : 0.45 });
+      }
+    }
+  }
+
+  function syncTimerLoop(turnTimer) {
+    if (!turnTimer) {
+      stopTimerLoop();
+      return;
+    }
+    activeTimer = turnTimer;
+    refreshTimerBadge();
+    if (timerIntervalId === null) {
+      timerIntervalId = setInterval(refreshTimerBadge, 200);
+    }
+  }
+
   function update(vm) {
     if (!hudEl) return;
     if (!vm) {
+      stopTimerLoop();
       if (lastHudKey !== 'empty') {
         lastHudKey = 'empty';
         hudEl.className = 'hidden';
@@ -42,6 +301,7 @@ export function createOkeyHUD({ onIntent }) {
 
     const visible = vm.phase === 'game' || vm.phase === 'spectate';
     if (!visible) {
+      stopTimerLoop();
       hudEl.className = 'hidden';
       hudEl.replaceChildren();
       return;
@@ -62,6 +322,15 @@ export function createOkeyHUD({ onIntent }) {
     statusPill.textContent = vm.statusText;
     topBar.appendChild(statusPill);
 
+    if (vm.turnTimer) {
+      timerEl = document.createElement('span');
+      timerEl.className = 'okey-timer-pill';
+      topBar.appendChild(timerEl);
+      syncTimerLoop(vm.turnTimer);
+    } else {
+      stopTimerLoop();
+    }
+
     const meta = document.createElement('div');
     meta.className = 'okey-hud-meta';
 
@@ -69,7 +338,7 @@ export function createOkeyHUD({ onIntent }) {
     infoSpan.className = 'okey-hud-info';
     const tableTag = `Masa ${(vm.tableId ?? 0) + 1}`;
     const teamTag = vm.takimli ? ' · Takımlı' : '';
-    infoSpan.textContent = `${tableTag}${teamTag} · ${vm.roundText} · Okey: ${vm.okeyText}`;
+    infoSpan.textContent = `${tableTag}${teamTag} · ${vm.roundText}`;
     meta.appendChild(infoSpan);
 
     if (vm.hasScorebook) {
@@ -106,7 +375,7 @@ export function createOkeyHUD({ onIntent }) {
     topBar.appendChild(meta);
     hudEl.appendChild(topBar);
 
-    // --- 2) Oyun Bitti (5 el tamamlandı) kartı ---
+    // --- 2) Oyun Bitti (tüm eller tamamlandı) kartı ---
     if (vm.gameOver) {
       const card = document.createElement('div');
       card.className = 'okey-hud-gameover okey-gameover-banner';
@@ -157,6 +426,113 @@ export function createOkeyHUD({ onIntent }) {
       }
 
       hudEl.appendChild(card);
+    } else if (vm.roundEnd) {
+      // --- 2b) El Sonu Ara Kartı ---
+      const re = vm.roundEnd;
+      const card = document.createElement('div');
+      card.className = 'okey-roundend-card';
+
+      const head = document.createElement('div');
+      head.className = 'okey-roundend-head';
+
+      const title = document.createElement('div');
+      title.className = 'okey-roundend-title';
+      title.textContent = `El Sonu · ${re.bitisTypeText}`;
+      head.appendChild(title);
+
+      if (re.bitisSummary && re.bitisSummary !== re.bitisTypeText) {
+        const sub = document.createElement('div');
+        sub.className = 'okey-roundend-sub';
+        sub.textContent = re.bitisSummary;
+        head.appendChild(sub);
+      }
+      card.appendChild(head);
+
+      const table = document.createElement('div');
+      table.className = 'okey-roundend-table';
+
+      const headRow = document.createElement('div');
+      headRow.className = 'okey-roundend-row head';
+      const h1 = document.createElement('span');
+      h1.textContent = 'Oyuncu';
+      const h2 = document.createElement('span');
+      h2.className = 'okey-roundend-col-num';
+      h2.textContent = 'El';
+      const h3 = document.createElement('span');
+      h3.className = 'okey-roundend-col-num';
+      h3.textContent = 'Toplam';
+      const h4 = document.createElement('span');
+      h4.className = 'okey-roundend-ready';
+      h4.textContent = 'Hazır';
+      headRow.appendChild(h1);
+      headRow.appendChild(h2);
+      headRow.appendChild(h3);
+      headRow.appendChild(h4);
+      table.appendChild(headRow);
+
+      for (let i = 0; i < re.rows.length; i++) {
+        const r = re.rows[i];
+        const row = document.createElement('div');
+        row.className = r.isMine ? 'okey-roundend-row me' : 'okey-roundend-row';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'okey-roundend-name';
+        nameEl.textContent = r.name;
+        row.appendChild(nameEl);
+
+        const elScore = document.createElement('span');
+        elScore.className =
+          r.elPuani < 0 ? 'okey-roundend-col-num neg' : 'okey-roundend-col-num';
+        elScore.textContent = formatScore(r.elPuani);
+        row.appendChild(elScore);
+
+        const totScore = document.createElement('span');
+        totScore.className = 'okey-roundend-col-num';
+        totScore.textContent = String(r.toplam);
+        row.appendChild(totScore);
+
+        const readyEl = document.createElement('span');
+        readyEl.className = r.hazir ? 'okey-roundend-ready ok' : 'okey-roundend-ready';
+        readyEl.textContent = r.hazir ? '✓ Hazır' : 'Bekliyor';
+        row.appendChild(readyEl);
+
+        if (r.cezalar.length > 0) {
+          const pensWrap = document.createElement('div');
+          pensWrap.className = 'okey-roundend-pens';
+          for (let pi = 0; pi < r.cezalar.length; pi++) {
+            const pen = document.createElement('span');
+            pen.className = 'okey-roundend-pen';
+            pen.textContent = r.cezalar[pi];
+            pensWrap.appendChild(pen);
+          }
+          row.appendChild(pensWrap);
+        }
+
+        table.appendChild(row);
+      }
+      card.appendChild(table);
+
+      const footer = document.createElement('div');
+      footer.className = 'okey-roundend-footer';
+
+      const prog = document.createElement('span');
+      prog.className = 'okey-roundend-progress';
+      prog.textContent = `Hazır: ${re.readyCount}/4`;
+      footer.appendChild(prog);
+
+      if (re.canReady) {
+        footer.appendChild(
+          makeBtn(
+            re.myReady ? 'Hazırsın ✓' : 'Hazırım',
+            'okey-btn okey-btn-primary',
+            () => emit({ type: 'readyNextHand' }),
+            re.myReady
+          )
+        );
+      }
+
+      card.appendChild(footer);
+      hudEl.appendChild(card);
     }
 
     // İzleyici modunda alt araç çubuğu yok
@@ -184,9 +560,15 @@ export function createOkeyHUD({ onIntent }) {
     }
     bottomBar.appendChild(leftGroup);
 
-    // Orta: Geri bırak / Grup yap / Aç / Yeni dizi
+    // Orta: Pas / Alma, Geri Bırak, Aç (OtomatikAc), Yeni dizi / Çift işleme durumu
     const midGroup = document.createElement('div');
     midGroup.className = 'okey-btn-group';
+
+    if (vm.canPassEmptyDeck) {
+      midGroup.appendChild(
+        makeBtn('Pas / Alma', 'okey-btn okey-btn-gold', () => emit({ type: 'passEmptyDeck' }))
+      );
+    }
 
     if (vm.canReturnLeft) {
       midGroup.appendChild(
@@ -199,73 +581,10 @@ export function createOkeyHUD({ onIntent }) {
     if (!vm.myOpened) {
       midGroup.appendChild(
         makeBtn(
-          'Grup yap',
-          'okey-btn okey-btn-gold',
-          () => emit({ type: 'createDraftGroup' }),
-          vm.selectedIds.size < 2
-        )
-      );
-
-      if (vm.draftSummaries.length > 0) {
-        const tray = document.createElement('div');
-        tray.className = 'okey-draft-tray';
-        for (let i = 0; i < vm.draftSummaries.length; i++) {
-          const item = vm.draftSummaries[i];
-          const chip = document.createElement('span');
-          chip.className = 'okey-draft-chip';
-
-          const txt = document.createElement('span');
-          txt.textContent = item.label;
-          chip.appendChild(txt);
-
-          const rem = document.createElement('button');
-          rem.type = 'button';
-          rem.className = 'okey-draft-remove';
-          rem.textContent = '×';
-          rem.title = 'Grubu boz';
-          rem.addEventListener('click', () =>
-            emit({ type: 'removeDraftGroup', index: item.index })
-          );
-          chip.appendChild(rem);
-          tray.appendChild(chip);
-        }
-        midGroup.appendChild(tray);
-      }
-
-      const ev = vm.draftEval;
-      if (ev && ev.mode !== 'empty') {
-        const meter = document.createElement('span');
-        meter.className = 'okey-live-meter';
-        if (ev.mode === 'cift') {
-          meter.textContent = ev.reason
-            ? `Çift: ${ev.count}/5 · ${ev.reason}`
-            : `Çift: ${ev.count}/5${ev.meetsThreshold ? ' ✓' : ''}`;
-          if (ev.valid) meter.classList.add('ready');
-          else if (ev.reason) meter.classList.add('warn');
-        } else if (ev.mode === 'seri') {
-          meter.textContent = ev.reason
-            ? `Toplam: ${ev.total}/101 · ${ev.reason}`
-            : `Toplam: ${ev.total}/101${ev.meetsThreshold ? ' ✓' : ''}`;
-          if (ev.valid) meter.classList.add('ready');
-          else if (ev.reason) meter.classList.add('warn');
-        } else {
-          meter.textContent = ev.reason || 'Geçersiz taslak';
-          meter.classList.add('warn');
-        }
-        midGroup.appendChild(meter);
-      } else if (vm.selectedPreview) {
-        const preview = document.createElement('span');
-        preview.className = 'okey-live-meter';
-        preview.textContent = vm.selectedPreview;
-        midGroup.appendChild(preview);
-      }
-
-      midGroup.appendChild(
-        makeBtn(
           'Aç',
           'okey-btn okey-btn-primary',
           () => emit({ type: 'openMelds' }),
-          !(vm.canPlay && ev && ev.valid)
+          !vm.canPlay
         )
       );
     } else {
@@ -279,25 +598,40 @@ export function createOkeyHUD({ onIntent }) {
           )
         );
       }
-      const tip = document.createElement('span');
-      tip.className = 'okey-hud-tip';
-      tip.textContent = vm.canPlay
-        ? 'İşle: taşı masadaki diziye sürükle veya seçip tıkla'
-        : 'Sıra sende değil';
-      midGroup.appendChild(tip);
+
+      if (vm.pendingCiftMeld) {
+        const chip = document.createElement('span');
+        chip.className = 'okey-cift-chip';
+        chip.textContent = `Çift işleme (${vm.pendingCiftMeld.targetName}): 2. taşı da bırak`;
+        midGroup.appendChild(chip);
+        midGroup.appendChild(
+          makeBtn('İptal', 'okey-btn', () => emit({ type: 'cancelCiftMeld' }))
+        );
+      } else {
+        const tip = document.createElement('span');
+        tip.className = 'okey-hud-tip';
+        tip.textContent = vm.canPlay
+          ? 'İşle: taşı diziye veya 2 taşı çift alanına sürükle'
+          : 'Sıra sende değil';
+        midGroup.appendChild(tip);
+      }
     }
 
     bottomBar.appendChild(midGroup);
 
-    // Sağ: hamle ipucu (atma artık sürükle-bırak; "Seçili Taşı At" düğmesi kaldırıldı)
+    // Sağ: hamle ipucu
     const rightGroup = document.createElement('div');
     rightGroup.className = 'okey-btn-group';
     const hint = document.createElement('span');
     hint.className = 'okey-hud-tip';
     if (vm.canDraw) {
-      hint.textContent = vm.canTakeLeft
-        ? 'Desteden ya da soldaki yığından taşı ıstakana sürükle'
-        : 'Desteden taşı ıstakana sürükle';
+      if (vm.canPassEmptyDeck) {
+        hint.textContent = 'Deste boş — soldan al ya da Pas / Alma';
+      } else {
+        hint.textContent = vm.canTakeLeft
+          ? 'Desteden ya da soldaki yığından taşı ıstakana sürükle'
+          : 'Desteden taşı ıstakana sürükle';
+      }
     } else if (vm.canPlay) {
       hint.textContent = 'Atmak için taşı sağdaki AT alanına sürükle (çift tık da olur)';
     } else {

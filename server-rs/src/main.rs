@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::time::MissedTickBehavior;
 
 use crate::discord::{DiscordClient, DiscordConfig, DiscordError};
+use crate::okey::OkeyTiming;
 use crate::protocol::{parse_client_msg, ClientMsg, JoinHataMsg};
 use crate::world::{
     Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, SEAT_COUNT, TABLE_COUNT, TICK_MS,
@@ -53,15 +54,25 @@ const JOIN_ERR_WEB_DISABLED: &str = "Bu sunucu yalnız Discord üzerinden açıl
 struct RoomStore {
     rooms: HashMap<String, Arc<Mutex<World>>>,
     empty_since: HashMap<String, Instant>,
+    okey_timing: OkeyTiming,
 }
 
 impl RoomStore {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_timing(OkeyTiming::default())
+    }
+
+    fn with_timing(okey_timing: OkeyTiming) -> Self {
         let mut rooms = HashMap::new();
-        rooms.insert(WEB_ROOM_KEY.to_owned(), Arc::new(Mutex::new(World::new())));
+        rooms.insert(
+            WEB_ROOM_KEY.to_owned(),
+            Arc::new(Mutex::new(World::with_timing(okey_timing))),
+        );
         Self {
             rooms,
             empty_since: HashMap::new(),
+            okey_timing,
         }
     }
 
@@ -73,7 +84,7 @@ impl RoomStore {
         if self.rooms.len() >= MAX_ROOMS {
             return None;
         }
-        let world = Arc::new(Mutex::new(World::new()));
+        let world = Arc::new(Mutex::new(World::with_timing(self.okey_timing)));
         self.rooms.insert(key.to_owned(), Arc::clone(&world));
         self.empty_since.remove(key);
         Some(world)
@@ -284,7 +295,7 @@ async fn main() {
         println!("Discord Activity modu kapalı (env eksik); yalnız web modu etkin.");
     }
 
-    let rooms = Arc::new(Mutex::new(RoomStore::new()));
+    let rooms = Arc::new(Mutex::new(RoomStore::with_timing(OkeyTiming::from_env())));
     let mut state = AppState::new(Arc::clone(&rooms), discord);
     state.client_ip_header = client_ip_header_from_env();
     state.web_mode = web_mode_from_env();
@@ -361,7 +372,8 @@ async fn tick_all_rooms(
     for (key, world_arc) in &snapshot {
         let (deliveries, is_empty) = {
             let mut world = world_arc.lock().await;
-            let mut out = world.expire_disconnected(now);
+            let mut out = world.tick_okey(now);
+            out.extend(world.expire_disconnected(now));
             if let Some(d) = world.build_state_broadcast() {
                 out.push(d);
             }
@@ -802,44 +814,41 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         else {
                             continue;
                         };
-                        let (still_active, deliveries, next_hand_timer) = {
+                        let (still_active, deliveries) = {
                             let mut world = world_arc.lock().await;
                             if !world.is_current_conn(pid, conn_id) {
-                                (false, Vec::new(), None)
+                                (false, Vec::new())
                             } else {
                                 match other {
                                     ClientMsg::Join { .. } => unreachable!(),
                                     ClientMsg::Move { x, z, ry, anim } => {
                                         world.handle_move(pid, x, z, ry, anim, now);
-                                        (true, Vec::new(), None)
+                                        (true, Vec::new())
                                     }
                                     ClientMsg::Punch { target } => (
                                         true,
                                         world.handle_punch(pid, &target, now).into_iter().collect(),
-                                        None,
                                     ),
                                     ClientMsg::Tea { target } => (
                                         true,
                                         world.handle_tea(pid, &target, now).into_iter().collect(),
-                                        None,
                                     ),
                                     ClientMsg::Sit { masa, seat } => (
                                         true,
                                         world.handle_sit(pid, masa, seat).into_iter().collect(),
-                                        None,
                                     ),
-                                    ClientMsg::Stand => (true, world.handle_stand(pid, now), None),
-                                    ClientMsg::OkeyStart { masa, takimli } => (
-                                        true,
-                                        world.handle_okey_start(pid, masa, takimli),
-                                        None,
-                                    ),
+                                    ClientMsg::Stand => (true, world.handle_stand(pid, now)),
+                                    ClientMsg::OkeyStart { masa, takimli } => {
+                                        (true, world.handle_okey_start(pid, masa, takimli, now))
+                                    }
                                     ClientMsg::OkeySync { masa } => {
-                                        (true, world.handle_okey_sync(pid, masa), None)
+                                        (true, world.handle_okey_sync(pid, masa, now))
+                                    }
+                                    ClientMsg::OkeyHazir { masa } => {
+                                        (true, world.handle_okey_hazir(pid, masa, now))
                                     }
                                     ClientMsg::Okey { hamle } => {
-                                        let (d, timer) = world.handle_okey_hamle(pid, hamle);
-                                        (true, d, timer)
+                                        (true, world.handle_okey_hamle(pid, hamle, now))
                                     }
                                     ClientMsg::OkeyInvalid => {
                                         let masa = world.player_table(pid).unwrap_or(0);
@@ -853,7 +862,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                                 )
                                                 .into_iter()
                                                 .collect(),
-                                            None,
                                         )
                                     }
                                 }
@@ -865,19 +873,6 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         }
                         for d in deliveries {
                             deliver(d);
-                        }
-                        if let Some((masa, session_id, el_no)) = next_hand_timer {
-                            let timer_world = Arc::clone(world_arc);
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(3)).await;
-                                let next_deliveries = {
-                                    let mut world = timer_world.lock().await;
-                                    world.start_next_okey_hand(masa, session_id, el_no)
-                                };
-                                for d in next_deliveries {
-                                    deliver(d);
-                                }
-                            });
                         }
                     }
                 }

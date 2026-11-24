@@ -136,7 +136,7 @@ function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneM
   }
 }
 
-// kind: 'place' | 'discard' | 'draw' | 'meld' | 'select'
+// kind: 'place' | 'discard' | 'draw' | 'meld' | 'select' | 'tick'
 export function playOkeySound(kind, { volume = 1, delay = 0 } = {}) {
   if (muted || !ctx || ctx.state !== 'running' || !noiseBuf) return;
   const t = ctx.currentTime + Math.max(0, delay) + 0.005;
@@ -159,6 +159,9 @@ export function playOkeySound(kind, { volume = 1, delay = 0 } = {}) {
         break;
       case 'select':
         tak(t, { vol: 0.35 * v, bp: 3000, q: 1.6, noiseMs: 12, toneVol: 0 });
+        break;
+      case 'tick':
+        tak(t, { vol: 0.32 * v, bp: 2800, q: 2.2, noiseMs: 10, toneHz: 880, toneMs: 28, toneVol: 0.08 });
         break;
       default:
         break;

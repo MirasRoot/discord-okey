@@ -35,6 +35,9 @@ pub enum ClientMsg {
     OkeySync {
         masa: Option<usize>,
     },
+    OkeyHazir {
+        masa: Option<usize>,
+    },
     Okey {
         hamle: Hamle,
     },
@@ -216,6 +219,13 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             };
             Some(ClientMsg::OkeySync { masa })
         }
+        "okey_hazir" => {
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_index(v, table_count)?),
+            };
+            Some(ClientMsg::OkeyHazir { masa })
+        }
         "okey" => {
             let hamle_val = obj.get("hamle")?;
             match serde_json::from_value::<Hamle>(hamle_val.clone()) {
@@ -302,5 +312,22 @@ mod tests {
             }
             _ => panic!("CiftIsle ayrıştırılmalıydı"),
         }
+    }
+
+    #[test]
+    fn okey_hazir_ayristirilir() {
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"okey_hazir","masa":0}"#, 4, 2),
+            Some(ClientMsg::OkeyHazir { masa: Some(0) })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"okey_hazir","masa":1}"#, 4, 2),
+            Some(ClientMsg::OkeyHazir { masa: Some(1) })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"okey_hazir"}"#, 4, 2),
+            Some(ClientMsg::OkeyHazir { masa: None })
+        ));
+        assert!(parse_client_msg(r#"{"t":"okey_hazir","masa":5}"#, 4, 2).is_none());
     }
 }

@@ -522,7 +522,7 @@ export function createTileMesh(ft, okey, opts = {}) {
 }
 
 export function updateTileVisual(mesh, ft, okey, opts = {}) {
-  const { rep = null, isSelected = false, draftIndex = -1, isLeftPending = false } = opts;
+  const { rep = null, isSelected = false, isCiftPending = false, isLeftPending = false } = opts;
   const t = mesh.userData._tile;
   if (t) {
     const info = tileFaceInfo(ft, okey, rep);
@@ -532,19 +532,19 @@ export function updateTileVisual(mesh, ft, okey, opts = {}) {
       t.star = info.isOkey;
       t.baseTint = info.isOkey ? TINT_OKEY : TINT_NORMAL;
     }
-    t.tint = isSelected ? TINT_SELECTED : isLeftPending ? TINT_LEFT : t.baseTint;
+    t.tint = isSelected || isCiftPending ? TINT_SELECTED : isLeftPending ? TINT_LEFT : t.baseTint;
   }
 
   const frame = mesh.userData._frame;
   const badge = mesh.userData._badge;
   if (!frame || !badge) return;
 
-  if (isSelected) {
+  if (isCiftPending) {
+    frame.visible = true;
+    frame.material.color.setHex(0x1abc9c);
+  } else if (isSelected) {
     frame.visible = true;
     frame.material.color.setHex(0xffd43b);
-  } else if (draftIndex >= 0) {
-    frame.visible = true;
-    frame.material.color.setHex(DRAFT_COLORS[draftIndex % DRAFT_COLORS.length]);
   } else if (isLeftPending) {
     frame.visible = true;
     frame.material.color.setHex(0x40d9ff);
@@ -552,10 +552,8 @@ export function updateTileVisual(mesh, ft, okey, opts = {}) {
     frame.visible = false;
   }
 
-  if (draftIndex >= 0) {
-    const label = `G${draftIndex + 1}`;
-    const hex = DRAFT_HEX[draftIndex % DRAFT_HEX.length];
-    badge.material = getBadgeMaterial(label, hex);
+  if (isCiftPending) {
+    badge.material = getBadgeMaterial('ÇİFT', '#148c74');
     badge.visible = true;
   } else if (isLeftPending) {
     badge.material = getBadgeMaterial('SOL', '#1785a8');

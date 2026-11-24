@@ -98,14 +98,17 @@ function drawSeatNameplate(canvas, ctx, seat) {
   ctx.clearRect(0, 0, w, h);
   if (!seat || !seat.occupied) return;
 
+  const isDisconnected = Boolean(seat.dusmus);
   const teamTag = seat.team ? ` (${seat.team})` : '';
   const baseName = seat.isMine ? `${seat.name}${teamTag} (Sen)` : `${seat.name}${teamTag}`;
-  const awayTag = seat.away ? ' (uzakta)' : '';
+  const awayTag = !isDisconnected && seat.away ? ' (uzakta)' : '';
   const openTag =
     seat.openType === 'Cift' ? ' · Çift' : seat.openType === 'SeriVeyaPer' ? ' · Açık' : '';
   const dealerTag = seat.isDealer ? ' [D]' : '';
   const line1 = `${baseName}${awayTag}${dealerTag}`;
-  const line2 = `${seat.handCount} taş${openTag}`;
+  const line2 = isDisconnected
+    ? `bağlantı koptu · ${seat.handCount} taş${openTag}`
+    : `${seat.handCount} taş${openTag}`;
 
   const padX = 18;
   const pillW = w - 16;
@@ -126,19 +129,23 @@ function drawSeatNameplate(canvas, ctx, seat) {
   ctx.quadraticCurveTo(x, y, x + r, y);
   ctx.closePath();
 
-  ctx.fillStyle = seat.isTurn
-    ? 'rgba(148, 98, 12, 0.90)'
-    : seat.away
-      ? 'rgba(72, 34, 26, 0.80)'
-      : 'rgba(18, 36, 24, 0.82)';
+  ctx.fillStyle = isDisconnected
+    ? 'rgba(116, 26, 26, 0.90)'
+    : seat.isTurn
+      ? 'rgba(148, 98, 12, 0.90)'
+      : seat.away
+        ? 'rgba(72, 34, 26, 0.80)'
+        : 'rgba(18, 36, 24, 0.82)';
   ctx.fill();
 
-  ctx.lineWidth = seat.isTurn ? 5 : 2.5;
-  ctx.strokeStyle = seat.isTurn
-    ? '#ffe066'
-    : seat.away
-      ? 'rgba(255, 170, 140, 0.7)'
-      : 'rgba(195, 236, 204, 0.45)';
+  ctx.lineWidth = seat.isTurn || isDisconnected ? 5 : 2.5;
+  ctx.strokeStyle = isDisconnected
+    ? '#ff8474'
+    : seat.isTurn
+      ? '#ffe066'
+      : seat.away
+        ? 'rgba(255, 170, 140, 0.7)'
+        : 'rgba(195, 236, 204, 0.45)';
   ctx.stroke();
 
   ctx.textAlign = 'center';
@@ -148,7 +155,7 @@ function drawSeatNameplate(canvas, ctx, seat) {
   ctx.fillText(line1, w * 0.5, h * 0.36, pillW - padX * 2);
 
   ctx.font = '600 24px "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = seat.isTurn ? '#ffebb3' : '#cfe8d4';
+  ctx.fillStyle = isDisconnected ? '#ffc2b8' : seat.isTurn ? '#ffebb3' : '#cfe8d4';
   ctx.fillText(line2, w * 0.5, h * 0.72, pillW - padX * 2);
 }
 
@@ -360,12 +367,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     color: 0x0b2b18,
     transparent: true,
     opacity: 0.42,
-    depthWrite: false,
-  });
-  const meldTrayAcceptMat = new THREE.MeshBasicMaterial({
-    color: 0x2a7a42,
-    transparent: true,
-    opacity: 0.55,
     depthWrite: false,
   });
   const meldTrayHoverMat = new THREE.MeshBasicMaterial({
@@ -580,7 +581,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
   // Masa dizileri havuzu + vurgu kutuları
   const meldTilePool = new Map(); // tasId -> Mesh
-  let meldHitBoxes = []; // { hitBox, trayMesh, masaDizi, canAccept, isCift }
+  let meldHitBoxes = []; // { hitBox, trayMesh, masaDizi, ownerSeat, canDrop, isCift }
+  let ciftAreaHitBoxes = []; // { hitBox, targetSeat, canDrop }
   let meldTrayGeos = [];
   let lastMeldSig = '';
 
@@ -601,6 +603,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     tasId: null,
     hoverSlot: -1,
     hoverMeldIdx: -1,
+    hoverCiftSeat: -1,
     hoverDiscard: false,
   };
 
@@ -621,11 +624,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     slotHighlight.visible = false;
     drag.hoverSlot = -1;
     drag.hoverMeldIdx = -1;
+    drag.hoverCiftSeat = -1;
     drag.hoverDiscard = false;
 
     for (let i = 0; i < meldHitBoxes.length; i++) {
-      const m = meldHitBoxes[i];
-      m.trayMesh.material = m.canAccept ? meldTrayAcceptMat : meldTrayNormalMat;
+      meldHitBoxes[i].trayMesh.material = meldTrayNormalMat;
     }
     if (lastVm && lastVm.mySeat !== null && seatNodes[lastVm.mySeat]) {
       seatNodes[lastVm.mySeat].dropZone.material = lastVm.canPlay ? discardZoneMat : discardZoneIdleMat;
@@ -641,10 +644,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
   }
 
-  // Istaka yuvası hedef pozu: seçili taş kalkar, üstüne gelinen taş hafifçe öne eğilip yükselir
+  // Istaka yuvası hedef pozu: seçili veya çift işleme bekleyen taş kalkar, üstüne gelinen hafifçe yükselir
   function rackTargetPose(entry, tasId, outPos, outQuat) {
     slotPos(entry.slot, outPos);
-    const selected = Boolean(lastVm && lastVm.selectedIds.has(tasId));
+    const isCiftPending = Boolean(
+      lastVm && lastVm.pendingCiftMeld && lastVm.pendingCiftMeld.tileId === tasId
+    );
+    const selected = Boolean(lastVm && (lastVm.selectedIds.has(tasId) || isCiftPending));
     const hovered = hoverTasId === tasId && drag.mode === 'IDLE';
     let tilt = RACK_TILT_X;
     if (selected) {
@@ -735,7 +741,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   function dragSourceOf(hit) {
     if (!hit || !lastVm) return null;
     if (hit.hitKind === 'rackTile') return 'rack';
-    if (hit.hitKind === 'deck' && lastVm.canDraw) return 'deck';
+    if (hit.hitKind === 'deck' && lastVm.canDraw && lastVm.desteSayisi > 0) return 'deck';
     if (isLeftPileHit(hit) && lastVm.canTakeLeft) return 'left';
     return null;
   }
@@ -839,11 +845,22 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
     // Desteden / soldan çekilen taş yalnız ıstakaya bırakılabilir
     if (drag.source === 'rack') {
-      // Bırakma hedefini değerlendir: 1) Açılmış dizi, 2) Atık bölgesi, 3) Istaka yuvası
+      // Bırakma hedefini değerlendir: 1) Açılmış dizi / çift alanı, 2) Atık bölgesi, 3) Istaka yuvası
       if (lastVm.canMeld && acceptMeldTargets.length > 0) {
         const mHits = _raycaster.intersectObjects(acceptMeldTargets, false);
         if (mHits.length > 0) {
-          const idx = mHits[0].object.userData.masaDizi;
+          const ud = mHits[0].object.userData;
+          if (ud.hitKind === 'ciftArea' || (ud.hitKind === 'tableMeld' && ud.isCift)) {
+            const targetSeat = ud.hitKind === 'ciftArea' ? ud.targetSeat : ud.ownerSeat;
+            drag.hoverCiftSeat = targetSeat;
+            for (let i = 0; i < meldHitBoxes.length; i++) {
+              if (meldHitBoxes[i].isCift && meldHitBoxes[i].ownerSeat === targetSeat) {
+                meldHitBoxes[i].trayMesh.material = meldTrayHoverMat;
+              }
+            }
+            return;
+          }
+          const idx = ud.masaDizi;
           drag.hoverMeldIdx = idx;
           for (let i = 0; i < meldHitBoxes.length; i++) {
             if (meldHitBoxes[i].masaDizi === idx) {
@@ -917,7 +934,10 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
           domElement.style.cursor = '';
         } else if (dragSourceOf(hit)) {
           domElement.style.cursor = 'grab';
-        } else if (hit.hitKind === 'tableMeld' && lastVm.canMeld && hit.canAccept) {
+        } else if (
+          (hit.hitKind === 'tableMeld' || hit.hitKind === 'ciftArea') &&
+          lastVm.canMeld
+        ) {
           domElement.style.cursor = 'pointer';
         } else {
           domElement.style.cursor = '';
@@ -948,6 +968,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     const hit = drag.hit;
     const tasId = drag.tasId;
     const hoverMeldIdx = drag.hoverMeldIdx;
+    const hoverCiftSeat = drag.hoverCiftSeat;
     const hoverDiscard = drag.hoverDiscard;
     const hoverSlot = drag.hoverSlot;
 
@@ -969,15 +990,21 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     domElement.style.cursor = '';
 
     if (mode === 'PRESSED' && hit) {
-      // Tıklama: yedek yol (deste / sol yığın tıkla-al, taş seç, diziye işle)
+      // Tıklama: yedek yol (deste / sol yığın tıkla-al, taş seç, diziye veya çift alanına işle)
       if (hit.hitKind === 'rackTile') {
         onIntent?.({ type: 'clickTile', tasId: hit.tasId });
       } else if (hit.hitKind === 'deck') {
         onIntent?.({ type: 'drawDeck' });
       } else if (isLeftPileHit(hit)) {
         onIntent?.({ type: 'takeLeft' });
+      } else if (hit.hitKind === 'ciftArea') {
+        onIntent?.({ type: 'ciftMeldClick', targetSeat: hit.targetSeat });
       } else if (hit.hitKind === 'tableMeld') {
-        onIntent?.({ type: 'meldToTable', masaDizi: hit.masaDizi });
+        if (hit.isCift) {
+          onIntent?.({ type: 'ciftMeldClick', targetSeat: hit.ownerSeat });
+        } else {
+          onIntent?.({ type: 'meldToTable', masaDizi: hit.masaDizi });
+        }
       }
       return;
     }
@@ -993,6 +1020,27 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
 
     if (source === 'rack' && tasId !== null) {
+      if (hoverCiftSeat >= 0) {
+        const willSendCift = Boolean(
+          lastVm &&
+            ((lastVm.selectedIds.size === 2 && lastVm.selectedIds.has(tasId)) ||
+              (lastVm.pendingCiftMeld &&
+                lastVm.pendingCiftMeld.targetSeat === hoverCiftSeat &&
+                lastVm.pendingCiftMeld.tileId !== tasId))
+        );
+        if (willSendCift) {
+          const entry = rackTilePool.get(tasId);
+          if (entry) {
+            motion.stop(entry.mesh);
+            entry.holdUntil = performance.now() + DROP_HOLD_MS;
+          }
+        } else {
+          snapTileToSlot(tasId);
+        }
+        onIntent?.({ type: 'ciftMeldDrop', targetSeat: hoverCiftSeat, tasId });
+        return;
+      }
+
       if (hoverMeldIdx >= 0 || hoverDiscard) {
         // Taş bırakıldığı yerde (atık alanı / dizi üstünde) sunucu yanıtını bekler; onay gelirse
         // oradan yığına/diziye oturur, gelmezse DROP_HOLD_MS sonra yuvasına döner.
@@ -1045,6 +1093,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       if (m.trayMesh.parent) m.trayMesh.parent.remove(m.trayMesh);
     }
     meldHitBoxes = [];
+    for (let i = 0; i < ciftAreaHitBoxes.length; i++) {
+      const c = ciftAreaHitBoxes[i];
+      if (c.hitBox.parent) c.hitBox.parent.remove(c.hitBox);
+    }
+    ciftAreaHitBoxes = [];
     for (let i = 0; i < meldTrayGeos.length; i++) {
       meldTrayGeos[i].dispose();
     }
@@ -1259,15 +1312,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       currentMySeatParent = mySeat;
     }
 
-    // Taslak grup indeks haritası
-    const draftMap = new Map();
-    for (let gi = 0; gi < vm.draftGroups.length; gi++) {
-      const g = vm.draftGroups[gi];
-      for (let j = 0; j < g.length; j++) {
-        draftMap.set(g[j], gi);
-      }
-    }
-
     const now = performance.now();
     const deckDropped = prev.valid && vm.desteSayisi < prev.deck;
     const leftTopPrev = Number.isInteger(vm.leftSeat) && vm.leftSeat >= 0 ? prev.topId[vm.leftSeat] : null;
@@ -1306,7 +1350,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       if (!ft) continue;
 
       const isSelected = vm.selectedIds.has(tasId);
-      const draftIndex = draftMap.has(tasId) ? draftMap.get(tasId) : -1;
+      const isCiftPending = Boolean(vm.pendingCiftMeld && vm.pendingCiftMeld.tileId === tasId);
       const isLeftPending = vm.leftPendingId !== null && vm.leftPendingId === tasId;
 
       let entry = rackTilePool.get(tasId);
@@ -1325,7 +1369,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       entry.hitBox.userData = { hitKind: 'rackTile', tasId, slot };
       updateTileVisual(entry.mesh, ft, vm.okey, {
         isSelected,
-        draftIndex,
+        isCiftPending,
         isLeftPending,
       });
       if (!isNew && entry.wasSelected !== isSelected) selectChanged = true;
@@ -1452,6 +1496,12 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     const trayDepth = TILE_H * tileScale + 0.014;
     const tileY = (TILE_D * tileScale) * 0.5 + 0.004;
 
+    let hasCift = false;
+    let ciftMinX = Infinity;
+    let ciftMaxX = -Infinity;
+    let ciftMinZ = Infinity;
+    let ciftMaxZ = -Infinity;
+
     for (let r = 0; r < rows.length; r++) {
       const row = rows[r];
       const z = baseZ - r * rowStep;
@@ -1460,16 +1510,21 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       for (let mi = 0; mi < row.items.length; mi++) {
         const { md, w } = row.items[mi];
         const centerX = cursorX + w * 0.5;
-        const isCift = md.dizi && md.dizi.tur === 'Cift';
-        const canAccept = Boolean(vm.canMeld && !isCift);
+        const isCift = Boolean(md.dizi && md.dizi.tur === 'Cift');
+        const canDrop = Boolean(vm.canMeld);
 
-        // Dizi altlığı (işleme vurgusu)
+        if (isCift) {
+          hasCift = true;
+          ciftMinX = Math.min(ciftMinX, centerX - w * 0.5);
+          ciftMaxX = Math.max(ciftMaxX, centerX + w * 0.5);
+          ciftMinZ = Math.min(ciftMinZ, z - trayDepth * 0.5);
+          ciftMaxZ = Math.max(ciftMaxZ, z + trayDepth * 0.5);
+        }
+
+        // Dizi altlığı (beklemede nötr; el tutma / işlenebilir vurgu yok)
         const trayGeo = new THREE.PlaneGeometry(w + 0.016, trayDepth);
         meldTrayGeos.push(trayGeo);
-        const trayMesh = new THREE.Mesh(
-          trayGeo,
-          canAccept ? meldTrayAcceptMat : meldTrayNormalMat
-        );
+        const trayMesh = new THREE.Mesh(trayGeo, meldTrayNormalMat);
         trayMesh.rotation.x = -Math.PI / 2;
         trayMesh.position.set(centerX, 0.0025, z);
         seatNode.meldsGroup.add(trayMesh);
@@ -1483,10 +1538,19 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         hitBox.userData = {
           hitKind: 'tableMeld',
           masaDizi: md.indeks,
-          canAccept,
+          ownerSeat: md.sahip,
+          isCift,
+          canDrop,
         };
         seatNode.meldsGroup.add(hitBox);
-        meldHitBoxes.push({ hitBox, trayMesh, masaDizi: md.indeks, canAccept, isCift });
+        meldHitBoxes.push({
+          hitBox,
+          trayMesh,
+          masaDizi: md.indeks,
+          ownerSeat: md.sahip,
+          canDrop,
+          isCift,
+        });
 
         // Dizi içindeki taşlar (orderTableMeldTiles sırası)
         const tiles = md.ordered;
@@ -1542,6 +1606,28 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         cursorX += w + gap;
       }
     }
+
+    // Çiftle açmış oyuncunun tüm çift alanını kapsayan görünmez bırakma kutusu (aralara bırakınca da yakalar)
+    if (hasCift) {
+      const areaW = Math.max(0.18, ciftMaxX - ciftMinX + 0.06);
+      const areaD = Math.max(0.14, ciftMaxZ - ciftMinZ + 0.06);
+      const areaGeo = new THREE.BoxGeometry(areaW, 0.045, areaD);
+      meldTrayGeos.push(areaGeo);
+      const areaHit = new THREE.Mesh(areaGeo, invisMat);
+      areaHit.visible = false;
+      areaHit.position.set((ciftMinX + ciftMaxX) * 0.5, 0.022, (ciftMinZ + ciftMaxZ) * 0.5);
+      areaHit.userData = {
+        hitKind: 'ciftArea',
+        targetSeat: seatNode.seatIndex,
+        canDrop: Boolean(vm.canMeld),
+      };
+      seatNode.meldsGroup.add(areaHit);
+      ciftAreaHitBoxes.push({
+        hitBox: areaHit,
+        targetSeat: seatNode.seatIndex,
+        canDrop: Boolean(vm.canMeld),
+      });
+    }
   }
 
   // Bu güncellemede yeni dizi taşı sayısı (kademeli iniş ve ses için)
@@ -1569,16 +1655,21 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
 
     if (meldSig === lastMeldSig) {
+      const canDrop = Boolean(vm.canMeld);
       for (let i = 0; i < meldHitBoxes.length; i++) {
         const m = meldHitBoxes[i];
-        const canAccept = Boolean(vm.canMeld && !m.isCift);
-        if (m.canAccept !== canAccept) {
-          m.canAccept = canAccept;
-          m.hitBox.userData.canAccept = canAccept;
-          if (drag.hoverMeldIdx !== m.masaDizi) {
-            m.trayMesh.material = canAccept ? meldTrayAcceptMat : meldTrayNormalMat;
-          }
+        m.canDrop = canDrop;
+        m.hitBox.userData.canDrop = canDrop;
+        const hovered =
+          drag.hoverMeldIdx === m.masaDizi ||
+          (m.isCift && drag.hoverCiftSeat === m.ownerSeat);
+        if (!hovered) {
+          m.trayMesh.material = meldTrayNormalMat;
         }
+      }
+      for (let i = 0; i < ciftAreaHitBoxes.length; i++) {
+        ciftAreaHitBoxes[i].canDrop = canDrop;
+        ciftAreaHitBoxes[i].hitBox.userData.canDrop = canDrop;
       }
       return;
     }
@@ -1719,11 +1810,17 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       pickTargets.push(discardHitBoxes[vm.leftSeat]);
     }
 
-    // 4) Açılmış diziler
+    // 4) Açılmış diziler ve çift alanları
     for (let i = 0; i < meldHitBoxes.length; i++) {
       pickTargets.push(meldHitBoxes[i].hitBox);
-      if (meldHitBoxes[i].canAccept) {
+      if (meldHitBoxes[i].canDrop) {
         acceptMeldTargets.push(meldHitBoxes[i].hitBox);
+      }
+    }
+    for (let i = 0; i < ciftAreaHitBoxes.length; i++) {
+      pickTargets.push(ciftAreaHitBoxes[i].hitBox);
+      if (ciftAreaHitBoxes[i].canDrop) {
+        acceptMeldTargets.push(ciftAreaHitBoxes[i].hitBox);
       }
     }
 
@@ -1885,7 +1982,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
       // Otururken kendi isim etiketim kameranın tam önünü kapatmasın diye gizlenir
       node.nameSprite.visible = !isMinePlaying && seat.occupied;
-      const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.team || ''}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}`;
+      const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.team || ''}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}:${seat.dusmus ? 1 : 0}`;
       if (nameSig !== node.lastNameSig) {
         node.lastNameSig = nameSig;
         drawSeatNameplate(node.nameCanvas, node.nameCtx, seat);
@@ -2040,7 +2137,6 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     if (leftGhost) tileRender.untrack(leftGhost);
     slotHighlightMat.dispose();
     meldTrayNormalMat.dispose();
-    meldTrayAcceptMat.dispose();
     meldTrayHoverMat.dispose();
     deckCountTex.dispose();
     deckCountMat.dispose();

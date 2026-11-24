@@ -1,17 +1,82 @@
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use okey_kural::{
-    Ceza, El, ElKaydi, IzleyiciGorunumu, Oyun, OyuncuGorunumu, OYUNCU_SAYISI,
+    Bitis, Ceza, El, ElKaydi, IzleyiciGorunumu, Oyun, OyuncuGorunumu, OYUNCU_SAYISI,
 };
 use serde::Serialize;
 
+pub const TURN_BASE_MS_DEFAULT: u64 = 45_000;
+pub const TURN_DRAW_BONUS_MS: u64 = 5_000;
+pub const TURN_MELD_BONUS_MS: u64 = 10_000;
+pub const DISCONNECT_DROP_MS_DEFAULT: u64 = 15_000;
+pub const DROP_GRACE_MS_DEFAULT: u64 = 30_000;
+pub const TEST_SURE_MS_ENV: &str = "KAHVEHANE_TEST_SURE_MS";
+
+/// 101 Okey hamle süresi ve bağlantı/düşme pencereleri yapılandırması.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OkeyTiming {
+    pub turn_base: Duration,
+    pub draw_bonus: Duration,
+    pub meld_bonus: Duration,
+    pub disconnect_drop: Duration,
+    pub drop_grace: Duration,
+}
+
+impl Default for OkeyTiming {
+    fn default() -> Self {
+        Self {
+            turn_base: Duration::from_millis(TURN_BASE_MS_DEFAULT),
+            draw_bonus: Duration::from_millis(TURN_DRAW_BONUS_MS),
+            meld_bonus: Duration::from_millis(TURN_MELD_BONUS_MS),
+            disconnect_drop: Duration::from_millis(DISCONNECT_DROP_MS_DEFAULT),
+            drop_grace: Duration::from_millis(DROP_GRACE_MS_DEFAULT),
+        }
+    }
+}
+
+impl OkeyTiming {
+    /// Prod'da varsayılan kurallar geçerlidir; yalnız `KAHVEHANE_TEST_SURE_MS` verilirse taban hamle süresi kısalır.
+    pub fn from_env() -> Self {
+        let mut timing = Self::default();
+        if let Ok(raw) = std::env::var(TEST_SURE_MS_ENV) {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                if ms > 0 {
+                    timing.turn_base = Duration::from_millis(ms);
+                }
+            }
+        }
+        timing
+    }
+}
+
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn instant_to_epoch_ms(target: Instant, now: Instant, now_ms: u64) -> u64 {
+    if target >= now {
+        now_ms.saturating_add(target.saturating_duration_since(now).as_millis() as u64)
+    } else {
+        now_ms.saturating_sub(now.saturating_duration_since(target).as_millis() as u64)
+    }
+}
+
 /// Masada devam eden (veya yeni bitmiş) 101 Okey oturumu.
 pub struct OkeySession {
-    pub id: u64,
     pub el_no: u64,
     pub oyun: Oyun,
     pub el: El,
     pub oyuncu_idleri: [String; OYUNCU_SAYISI],
     pub oyuncu_adlari: [String; OYUNCU_SAYISI],
     pub sonraki_el_bekliyor: bool,
+    pub hazir: [bool; OYUNCU_SAYISI],
+    pub sira_bitis: Option<Instant>,
+    pub ardisik_zaman_asimi: [u8; OYUNCU_SAYISI],
+    pub dusmus: [bool; OYUNCU_SAYISI],
+    pub kopma_zamani: [Option<Instant>; OYUNCU_SAYISI],
 }
 
 impl OkeySession {
@@ -52,6 +117,22 @@ impl OkeySession {
     pub fn seat_of(&self, player_id: &str) -> Option<usize> {
         self.oyuncu_idleri.iter().position(|id| id == player_id)
     }
+
+    pub fn hazir_durumu(&self) -> Option<[bool; OYUNCU_SAYISI]> {
+        if self.sonraki_el_bekliyor && !self.oyun.bitti_mi() {
+            Some(self.hazir)
+        } else {
+            None
+        }
+    }
+
+    pub fn sira_bitis_ms(&self, now: Instant, sunucu_ms: u64) -> Option<u64> {
+        if self.sonraki_el_bekliyor || self.oyun.bitti_mi() || self.el.bitti_mi() {
+            return None;
+        }
+        self.sira_bitis
+            .map(|deadline| instant_to_epoch_ms(deadline, now, sunucu_ms))
+    }
 }
 
 #[derive(Serialize)]
@@ -77,6 +158,10 @@ pub struct OkeyDurumOyuncuMsg<'a> {
     pub rol: &'static str,
     pub gorunum: OyuncuGorunumu,
     pub defter: &'a DefterSnapshot,
+    pub sira_bitis_ms: Option<u64>,
+    pub sunucu_ms: u64,
+    pub dusmus: [bool; OYUNCU_SAYISI],
+    pub hazir: Option<[bool; OYUNCU_SAYISI]>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +171,32 @@ pub struct OkeyDurumIzleyiciMsg<'a> {
     pub takimli: bool,
     pub rol: &'static str,
     pub gorunum: IzleyiciGorunumu,
+    pub defter: &'a DefterSnapshot,
+    pub sira_bitis_ms: Option<u64>,
+    pub sunucu_ms: u64,
+    pub dusmus: [bool; OYUNCU_SAYISI],
+    pub hazir: Option<[bool; OYUNCU_SAYISI]>,
+}
+
+#[derive(Serialize)]
+pub struct OkeyElSonuMsg<'a> {
+    pub t: &'static str,
+    pub masa: usize,
+    pub bitis: Bitis,
+    pub el_puanlari: [i32; OYUNCU_SAYISI],
+    pub cezalar: &'a [Ceza],
+    pub toplamlar: [i32; OYUNCU_SAYISI],
+    pub oyuncu_adlari: &'a [String; OYUNCU_SAYISI],
+    pub hazir: [bool; OYUNCU_SAYISI],
+    pub oyun_bitti: bool,
+}
+
+#[derive(Serialize)]
+pub struct OkeyBozulduMsg<'a> {
+    pub t: &'static str,
+    pub masa: usize,
+    pub neden: &'static str,
+    pub oyuncu_adi: &'a str,
     pub defter: &'a DefterSnapshot,
 }
 

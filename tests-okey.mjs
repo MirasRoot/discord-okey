@@ -69,6 +69,22 @@ const sizma = P.some((c, i) => P.some((d, j) => j !== i && [...ids[j]].some((x) 
 ok('oyuncuya başkasının eli sızmıyor', !sizma);
 ok('defter geldi', !!P[0].okey?.defter && P[0].okey.defter.el_sayisi === 5, JSON.stringify(P[0].okey?.defter?.el_sayisi));
 ok('masa 0 varsayılan alanları', P[0].okey?.masa === 0 && P[0].okey?.takimli === false, JSON.stringify({ masa: P[0].okey?.masa, takimli: P[0].okey?.takimli }));
+ok(
+  'okey_durum zamanlayıcı ve durum alanları',
+  typeof P[0].okey?.sunucu_ms === 'number' &&
+    typeof P[0].okey?.sira_bitis_ms === 'number' &&
+    P[0].okey.sira_bitis_ms > P[0].okey.sunucu_ms &&
+    Array.isArray(P[0].okey?.dusmus) &&
+    P[0].okey.dusmus.length === 4 &&
+    P[0].okey.dusmus.every((x) => x === false) &&
+    P[0].okey?.hazir === null,
+  JSON.stringify({
+    sunucu_ms: P[0].okey?.sunucu_ms,
+    sira_bitis_ms: P[0].okey?.sira_bitis_ms,
+    dusmus: P[0].okey?.dusmus,
+    hazir: P[0].okey?.hazir,
+  })
+);
 
 const masa = () => P[0].okey.gorunum.masa;
 let sira = masa().sira;
@@ -128,8 +144,66 @@ const bitisDagitici = masa().dagitici;
 ok('deste bitişi el sayılmaz', P[0].okey.defter.tamamlanan_el === 0 && P[0].okey.defter.el_gecmisi.length === 1, `tamamlanan=${P[0].okey.defter.tamamlanan_el} gecmis=${P[0].okey.defter.el_gecmisi.length}`);
 ok('ceza deftere işlendi', JSON.stringify(P[0].okey.defter.el_gecmisi).includes('SoldanAlamadi'), JSON.stringify(P[0].okey.defter.toplamlar));
 ok('deste bitişi puanı yazıldı', P[0].okey.defter.toplamlar.every((t) => t >= 202), JSON.stringify(P[0].okey.defter.toplamlar));
-for (let i = 0; i < 80 && masa().durum !== 'DevamEdiyor'; i++) await sleep(100);
-ok('yeni el otomatik başladı', masa().durum === 'DevamEdiyor' && P[0].okey.defter.aktif_el_no === 1, `aktif=${P[0].okey.defter.aktif_el_no}`);
+
+// V1 Faz 2: el bitince okey_el_sonu yayılır, süre durur, 4 okey_hazir ile yeni el başlar
+const sonElSonu = (c) => {
+  const evs = c.events.filter((e) => e.t === 'okey_el_sonu');
+  return evs[evs.length - 1];
+};
+ok(
+  'el bitince herkese okey_el_sonu',
+  [...P, izci].every((c) => {
+    const m = sonElSonu(c);
+    return (
+      m &&
+      m.masa === 0 &&
+      m.bitis === 'DesteBitti' &&
+      m.oyun_bitti === false &&
+      Array.isArray(m.el_puanlari) &&
+      m.el_puanlari.length === 4 &&
+      Array.isArray(m.toplamlar) &&
+      m.toplamlar.length === 4 &&
+      Array.isArray(m.oyuncu_adlari) &&
+      m.oyuncu_adlari.length === 4 &&
+      Array.isArray(m.cezalar) &&
+      JSON.stringify(m.hazir) === '[false,false,false,false]'
+    );
+  }),
+  JSON.stringify(sonElSonu(P[0]))
+);
+ok(
+  'el arasında süre durur ve hazir dizi gelir',
+  P[0].okey.sira_bitis_ms === null && JSON.stringify(P[0].okey.hazir) === '[false,false,false,false]',
+  JSON.stringify({ sira_bitis_ms: P[0].okey.sira_bitis_ms, hazir: P[0].okey.hazir })
+);
+
+// İzleyici okey_hazir gönderemez
+const izciErrBefore = izci.errs().length;
+izci.send({ t: 'okey_hazir', masa: 0 }); await sleep(200);
+ok('izleyici okey_hazir reddi', izci.errs().length === izciErrBefore + 1 && masa().durum !== 'DevamEdiyor');
+
+// İlk 3 oyuncu hazır deyince hazir yayılır, yeni el henüz başlamaz
+for (let i = 0; i < 3; i++) {
+  P[i].send({ t: 'okey_hazir', masa: 0 });
+  await sleep(200);
+}
+ok(
+  '3 hazir ile yeni el başlamaz, hazir yayılır',
+  masa().durum !== 'DevamEdiyor' &&
+    JSON.stringify(P[0].okey.hazir) === '[true,true,true,false]' &&
+    JSON.stringify(sonElSonu(izci)?.hazir) === '[true,true,true,false]',
+  JSON.stringify({ durum: masa().durum, hazir: P[0].okey.hazir, elSonu: sonElSonu(izci)?.hazir })
+);
+
+// 4. oyuncu hazır deyince yeni el başlar
+P[3].send({ t: 'okey_hazir', masa: 0 });
+for (let i = 0; i < 40 && masa().durum !== 'DevamEdiyor'; i++) await sleep(50);
+ok('4 hazir ile yeni el başladı', masa().durum === 'DevamEdiyor' && P[0].okey.defter.aktif_el_no === 1, `aktif=${P[0].okey.defter.aktif_el_no}`);
+ok(
+  'yeni elde hazir null ve süre yeniden başlar',
+  P[0].okey.hazir === null && typeof P[0].okey.sira_bitis_ms === 'number' && P[0].okey.sira_bitis_ms > P[0].okey.sunucu_ms,
+  JSON.stringify({ hazir: P[0].okey.hazir, sira_bitis_ms: P[0].okey.sira_bitis_ms, sunucu_ms: P[0].okey.sunucu_ms })
+);
 ok('dağıtıcı döndü', masa().dagitici !== bitisDagitici, `${bitisDagitici} -> ${masa().dagitici}`);
 ok('yeni elde dağıtım yeni', P.map((c) => c.okey.gorunum.el.length).sort().join(',') === '21,21,21,22');
 

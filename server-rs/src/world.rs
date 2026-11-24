@@ -4,15 +4,16 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use okey_kural::{
-    gorunum, izleyici_gorunumu, Hamle, Oyun, OyunAyarlari, OYUNCU_SAYISI, VARSAYILAN_EL_SAYISI,
+    gorunum, izleyici_gorunumu, Hamle, Olay, Oyun, OyunAyarlari, OYUNCU_SAYISI,
+    VARSAYILAN_EL_SAYISI,
 };
 use rand::Rng;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::okey::{
-    DefterSnapshot, OkeyBittiMsg, OkeyDurumIzleyiciMsg, OkeyDurumOyuncuMsg, OkeyHataMsg,
-    OkeyIptalMsg, OkeySession,
+    current_unix_ms, DefterSnapshot, OkeyBittiMsg, OkeyBozulduMsg, OkeyDurumIzleyiciMsg,
+    OkeyDurumOyuncuMsg, OkeyElSonuMsg, OkeyHataMsg, OkeyIptalMsg, OkeySession, OkeyTiming,
 };
 use crate::protocol::{
     LeftMsg, PlayerSnapshot, PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg,
@@ -174,11 +175,16 @@ pub struct World {
     next_player_num: u64,
     next_conn_id: u64,
     next_color_idx: usize,
-    next_okey_session_id: u64,
+    okey_timing: OkeyTiming,
 }
 
 impl World {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_timing(OkeyTiming::default())
+    }
+
+    pub fn with_timing(okey_timing: OkeyTiming) -> Self {
         let tables = TABLE_DEFS
             .iter()
             .enumerate()
@@ -190,7 +196,7 @@ impl World {
             next_player_num: 1,
             next_conn_id: 1,
             next_color_idx: 0,
-            next_okey_session_id: 1,
+            okey_timing,
         }
     }
 
@@ -231,9 +237,25 @@ impl World {
     fn oldest_away_id(&self) -> Option<String> {
         self.players
             .values()
-            .filter_map(|p| p.disconnected_at.map(|ts| (ts, &p.id)))
-            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
-            .map(|(_, id)| id.clone())
+            .filter_map(|p| {
+                let ts = p.disconnected_at?;
+                let in_active_okey = self.is_active_okey_participant(&p.id);
+                Some((in_active_okey, ts, &p.id))
+            })
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(b.2))
+            })
+            .map(|(_, _, id)| id.clone())
+    }
+
+    fn is_active_okey_participant(&self, player_id: &str) -> bool {
+        self.tables.iter().any(|t| {
+            t.okey
+                .as_ref()
+                .map_or(false, |s| !s.oyun.bitti_mi() && s.seat_of(player_id).is_some())
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -334,7 +356,35 @@ impl World {
                 deliveries.push(state_delivery);
             }
             if let Some(participant_masa) = self.okey_table_of(&existing_id) {
-                deliveries.extend(self.handle_okey_sync(&existing_id, Some(participant_masa)));
+                let mut was_dropped = false;
+                let mut is_waiting_next_hand = false;
+                if let Some(session) = self.tables[participant_masa].okey.as_mut() {
+                    if let Some(seat) = session.seat_of(&existing_id) {
+                        session.kopma_zamani[seat] = None;
+                        if session.dusmus[seat] {
+                            session.dusmus[seat] = false;
+                            was_dropped = true;
+                        }
+                    }
+                    is_waiting_next_hand =
+                        session.sonraki_el_bekliyor && !session.oyun.bitti_mi();
+                }
+                if was_dropped {
+                    deliveries.extend(self.build_okey_state_deliveries(participant_masa, now));
+                    if is_waiting_next_hand {
+                        if let Some(d) =
+                            self.build_okey_el_sonu_single(participant_masa, tx.clone())
+                        {
+                            deliveries.push(d);
+                        }
+                    }
+                } else {
+                    deliveries.extend(self.handle_okey_sync(
+                        &existing_id,
+                        Some(participant_masa),
+                        now,
+                    ));
+                }
             } else if let Some((seat_masa, _)) =
                 self.players.get(&existing_id).and_then(|p| p.seat)
             {
@@ -351,7 +401,7 @@ impl World {
             } else {
                 for masa in 0..self.tables.len() {
                     if let Some(okey_delivery) =
-                        self.build_spectator_okey_delivery(masa, tx.clone())
+                        self.build_spectator_okey_delivery(masa, tx.clone(), now)
                     {
                         deliveries.push(okey_delivery);
                     } else if let Ok(raw) = serde_json::to_string(&OkeyIptalMsg {
@@ -437,7 +487,7 @@ impl World {
             deliveries.push(state_delivery);
         }
         for masa in 0..self.tables.len() {
-            if let Some(okey_delivery) = self.build_spectator_okey_delivery(masa, tx.clone()) {
+            if let Some(okey_delivery) = self.build_spectator_okey_delivery(masa, tx.clone(), now) {
                 deliveries.push(okey_delivery);
             }
         }
@@ -682,7 +732,7 @@ impl World {
                 if other_masa == masa {
                     continue;
                 }
-                if let Some(d) = self.build_spectator_okey_delivery(other_masa, tx.clone()) {
+                if let Some(d) = self.build_spectator_okey_delivery(other_masa, tx.clone(), now) {
                     deliveries.push(d);
                 }
             }
@@ -709,6 +759,16 @@ impl World {
             player.disconnected_at = Some(now);
         }
 
+        if let Some(masa) = self.okey_table_of(player_id) {
+            if let Some(session) = self.tables[masa].okey.as_mut() {
+                if !session.oyun.bitti_mi() {
+                    if let Some(seat) = session.seat_of(player_id) {
+                        session.kopma_zamani[seat] = Some(now);
+                    }
+                }
+            }
+        }
+
         let mut deliveries = Vec::new();
         while self
             .players
@@ -730,11 +790,15 @@ impl World {
     }
 
     pub fn expire_disconnected(&mut self, now: Instant) -> Vec<Delivery> {
+        // Aktif okey masasındaki oyuncuların kopma/düşme süresi 15+30 kuralıyla tick_okey'de yönetilir.
         let expired_ids: Vec<String> = self
             .players
             .values()
             .filter_map(|p| {
                 let disc_at = p.disconnected_at?;
+                if self.is_active_okey_participant(&p.id) {
+                    return None;
+                }
                 (now.saturating_duration_since(disc_at) >= RESUME_GRACE).then(|| p.id.clone())
             })
             .collect();
@@ -792,6 +856,7 @@ impl World {
         player_id: &str,
         masa: usize,
         takimli: bool,
+        now: Instant,
     ) -> Vec<Delivery> {
         if masa >= self.tables.len() {
             return Vec::new();
@@ -872,27 +937,40 @@ impl World {
             return Vec::new();
         };
 
-        let session_id = self.next_okey_session_id;
-        self.next_okey_session_id = self.next_okey_session_id.wrapping_add(1);
+        let mut kopma_zamani = [None; OYUNCU_SAYISI];
+        for (seat_idx, pid) in oyuncu_idleri.iter().enumerate() {
+            if self
+                .players
+                .get(pid)
+                .map_or(false, |p| p.disconnected_at.is_some())
+            {
+                kopma_zamani[seat_idx] = Some(now);
+            }
+        }
 
         self.tables[masa].okey = Some(OkeySession {
-            id: session_id,
             el_no: 1,
             oyun,
             el,
             oyuncu_idleri,
             oyuncu_adlari,
             sonraki_el_bekliyor: false,
+            hazir: [false; OYUNCU_SAYISI],
+            sira_bitis: Some(now + self.okey_timing.turn_base),
+            ardisik_zaman_asimi: [0; OYUNCU_SAYISI],
+            dusmus: [false; OYUNCU_SAYISI],
+            kopma_zamani,
         });
 
-        self.build_okey_state_deliveries(masa)
+        self.build_okey_state_deliveries(masa, now)
     }
 
     pub fn handle_okey_hamle(
         &mut self,
         player_id: &str,
         hamle: Hamle,
-    ) -> (Vec<Delivery>, Option<(usize, u64, u64)>) {
+        now: Instant,
+    ) -> Vec<Delivery> {
         let Some(masa) = self.okey_table_of(player_id) else {
             let err_masa = self
                 .players
@@ -910,15 +988,14 @@ impl World {
             } else {
                 "Aktif bir 101 Okey oyunu yok."
             };
-            return (
-                self.make_okey_error(player_id, err_masa, msg)
-                    .into_iter()
-                    .collect(),
-                None,
-            );
+            return self
+                .make_okey_error(player_id, err_masa, msg)
+                .into_iter()
+                .collect();
         };
 
-        let mut next_hand_timer = None;
+        let timing = self.okey_timing;
+        let mut hand_ended = false;
         let mut game_finished = false;
         let apply_res: Result<(), String> = (|| {
             let session = self
@@ -933,108 +1010,377 @@ impl World {
                 return Err("Oyun tamamlandı.".to_owned());
             }
             if session.sonraki_el_bekliyor || session.el.bitti_mi() {
-                return Err("Yeni el başlıyor, lütfen bekleyin.".to_owned());
+                return Err("Yeni el için oyuncuların hazır olması bekleniyor.".to_owned());
             }
-            session
+            let prev_sira = session.el.sira();
+            let olaylar = session
                 .oyun
                 .hamle_uygula(seat, hamle.clone())
-                .map(|_| ())
                 .map_err(|err| err.to_string())?;
+
+            // Oyuncu kendi bir hamlesini yaptı: ardışık zaman aşımı sayacı sıfırlanır.
+            session.ardisik_zaman_asimi[seat] = 0;
 
             // Oyun::hamle_uygula el bittiğinde aktif_el'i alıp puanı kaydeder; istemciye
             // bitiş anının görünümünü gösterebilmek için session.el'i birebir güncel tutarız.
             if let Some(aktif) = session.oyun.aktif_el() {
                 session.el = aktif.clone();
+                if session.el.sira() != prev_sira {
+                    session.sira_bitis = Some(now + timing.turn_base);
+                } else {
+                    let bonus = hamle_sure_bonusu(&hamle, &olaylar, timing);
+                    if !bonus.is_zero() {
+                        let base = session
+                            .sira_bitis
+                            .unwrap_or_else(|| now + timing.turn_base);
+                        session.sira_bitis = Some(base + bonus);
+                    }
+                }
             } else {
                 let _ = session.el.uygula(seat, hamle);
+                session.sira_bitis = None;
+                session.hazir = [false; OYUNCU_SAYISI];
+                hand_ended = true;
                 if session.oyun.bitti_mi() {
                     session.sonraki_el_bekliyor = false;
                     game_finished = true;
                 } else {
                     session.sonraki_el_bekliyor = true;
-                    next_hand_timer = Some((masa, session.id, session.el_no));
                 }
             }
             Ok(())
         })();
 
         if let Err(msg) = apply_res {
-            return (
-                self.make_okey_error(player_id, masa, &msg)
-                    .into_iter()
-                    .collect(),
-                None,
-            );
+            return self
+                .make_okey_error(player_id, masa, &msg)
+                .into_iter()
+                .collect();
         }
 
-        let mut deliveries = self.build_okey_state_deliveries(masa);
+        self.build_okey_post_move_deliveries(masa, hand_ended, game_finished, now)
+    }
 
-        if game_finished {
-            if let Some(session) = self.tables[masa].okey.as_ref() {
-                let defter = session.build_defter();
-                let siralama = session.oyun.siralama();
-                let kazanan = session.oyun.kazanan().unwrap_or(siralama[0]);
-                let kazanan_adi = session.oyuncu_adlari[kazanan].as_str();
-                let bitti_msg = OkeyBittiMsg {
-                    t: "okey_bitti",
-                    masa,
-                    takimli: session.takimli(),
-                    kazanan,
-                    kazanan_adi,
-                    siralama,
-                    toplamlar: *session.oyun.toplamlar(),
-                    oyuncu_adlari: &session.oyuncu_adlari,
-                    defter: &defter,
+    pub fn handle_okey_hazir(
+        &mut self,
+        player_id: &str,
+        requested_masa: Option<usize>,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let participant_masa = self.okey_table_of(player_id);
+        let masa = match requested_masa {
+            Some(req) => {
+                if req >= self.tables.len() {
+                    return Vec::new();
+                }
+                if participant_masa != Some(req) {
+                    let msg = if self.tables[req].okey.is_some() {
+                        "Bu oyunda oturmuyorsun."
+                    } else {
+                        "Aktif bir 101 Okey oyunu yok."
+                    };
+                    return self
+                        .make_okey_error(player_id, req, msg)
+                        .into_iter()
+                        .collect();
+                }
+                req
+            }
+            None => {
+                let Some(m) = participant_masa else {
+                    let err_masa = self
+                        .players
+                        .get(player_id)
+                        .and_then(|p| p.seat)
+                        .map(|(m, _)| m)
+                        .unwrap_or(0);
+                    let msg = if self
+                        .tables
+                        .get(err_masa)
+                        .and_then(|t| t.okey.as_ref())
+                        .is_some()
+                    {
+                        "Bu oyunda oturmuyorsun."
+                    } else {
+                        "Aktif bir 101 Okey oyunu yok."
+                    };
+                    return self
+                        .make_okey_error(player_id, err_masa, msg)
+                        .into_iter()
+                        .collect();
                 };
-                if let Some(d) =
-                    self.make_table_broadcast(masa, Some(&session.oyuncu_idleri), &bitti_msg)
-                {
+                m
+            }
+        };
+
+        enum HazirOutcome {
+            NoOp,
+            Updated,
+            NextHandStarted,
+        }
+
+        let timing = self.okey_timing;
+        let outcome = {
+            let Some(session) = self.tables.get_mut(masa).and_then(|t| t.okey.as_mut()) else {
+                return Vec::new();
+            };
+            let Some(seat) = session.seat_of(player_id) else {
+                return Vec::new();
+            };
+            if session.oyun.bitti_mi() || !session.sonraki_el_bekliyor || session.hazir[seat] {
+                HazirOutcome::NoOp
+            } else {
+                session.hazir[seat] = true;
+                if session.hazir.iter().all(|&h| h) {
+                    let mut rng = rand::thread_rng();
+                    match session.oyun.sonraki_el_baslat(&mut rng) {
+                        Ok(yeni_el) => {
+                            session.el = yeni_el.clone();
+                            session.el_no = session.el_no.wrapping_add(1);
+                            session.sonraki_el_bekliyor = false;
+                            session.hazir = [false; OYUNCU_SAYISI];
+                            session.ardisik_zaman_asimi = [0; OYUNCU_SAYISI];
+                            session.sira_bitis = Some(now + timing.turn_base);
+                            HazirOutcome::NextHandStarted
+                        }
+                        Err(_) => HazirOutcome::NoOp,
+                    }
+                } else {
+                    HazirOutcome::Updated
+                }
+            }
+        };
+
+        match outcome {
+            HazirOutcome::NoOp => Vec::new(),
+            HazirOutcome::Updated => {
+                let mut deliveries = Vec::with_capacity(OYUNCU_SAYISI + 2);
+                if let Some(d) = self.build_okey_el_sonu_broadcast(masa) {
+                    deliveries.push(d);
+                }
+                deliveries.extend(self.build_okey_state_deliveries(masa, now));
+                deliveries
+            }
+            HazirOutcome::NextHandStarted => self.build_okey_state_deliveries(masa, now),
+        }
+    }
+
+    pub fn tick_okey(&mut self, now: Instant) -> Vec<Delivery> {
+        let mut deliveries = Vec::new();
+        let table_count = self.tables.len();
+        for masa in 0..table_count {
+            deliveries.extend(self.tick_okey_table(masa, now));
+        }
+        deliveries
+    }
+
+    fn tick_okey_table(&mut self, masa: usize, now: Instant) -> Vec<Delivery> {
+        let timing = self.okey_timing;
+        let drop_after = timing.disconnect_drop;
+        let abort_after = timing.disconnect_drop + timing.drop_grace;
+
+        enum TickAction {
+            None,
+            BroadcastState,
+            Abort {
+                neden: &'static str,
+                seat: usize,
+                remove_player: bool,
+            },
+            PostTimeoutMove {
+                hand_ended: bool,
+                game_finished: bool,
+            },
+        }
+
+        let action = {
+            let Some(session) = self.tables.get_mut(masa).and_then(|t| t.okey.as_mut()) else {
+                return Vec::new();
+            };
+            if session.oyun.bitti_mi() {
+                return Vec::new();
+            }
+
+            // 1) Bağlantı düşme kontrolü (15 sn -> dusmus=true, +30 sn -> okey_bozuldu)
+            let mut abort_seat: Option<(Instant, usize)> = None;
+            let mut dusmus_changed = false;
+            for seat in 0..OYUNCU_SAYISI {
+                let Some(disc_at) = session.kopma_zamani[seat] else {
+                    continue;
+                };
+                let elapsed = now.saturating_duration_since(disc_at);
+                if elapsed >= abort_after {
+                    let replace = match abort_seat {
+                        None => true,
+                        Some((prev_ts, _)) => disc_at < prev_ts,
+                    };
+                    if replace {
+                        abort_seat = Some((disc_at, seat));
+                    }
+                } else if elapsed >= drop_after && !session.dusmus[seat] {
+                    session.dusmus[seat] = true;
+                    dusmus_changed = true;
+                }
+            }
+
+            if let Some((_, seat)) = abort_seat {
+                TickAction::Abort {
+                    neden: "baglanti",
+                    seat,
+                    remove_player: true,
+                }
+            } else if !session.sonraki_el_bekliyor && !session.el.bitti_mi() {
+                // 2) Hamle süresi kontrolü (el arasında işlemez)
+                let timed_out = session.sira_bitis.map_or(false, |deadline| now >= deadline);
+                if timed_out {
+                    let seat = session.el.sira();
+                    if session.ardisik_zaman_asimi[seat] >= 1 {
+                        TickAction::Abort {
+                            neden: "sure_asimi",
+                            seat,
+                            remove_player: false,
+                        }
+                    } else if session.oyun.hamle_uygula(seat, Hamle::ZamanAsimi).is_ok() {
+                        session.ardisik_zaman_asimi[seat] =
+                            session.ardisik_zaman_asimi[seat].saturating_add(1);
+                        if let Some(aktif) = session.oyun.aktif_el() {
+                            session.el = aktif.clone();
+                            session.sira_bitis = Some(now + timing.turn_base);
+                            TickAction::PostTimeoutMove {
+                                hand_ended: false,
+                                game_finished: false,
+                            }
+                        } else {
+                            let _ = session.el.uygula(seat, Hamle::ZamanAsimi);
+                            session.sira_bitis = None;
+                            session.hazir = [false; OYUNCU_SAYISI];
+                            let game_finished = session.oyun.bitti_mi();
+                            session.sonraki_el_bekliyor = !game_finished;
+                            TickAction::PostTimeoutMove {
+                                hand_ended: true,
+                                game_finished,
+                            }
+                        }
+                    } else {
+                        session.sira_bitis = None;
+                        if dusmus_changed {
+                            TickAction::BroadcastState
+                        } else {
+                            TickAction::None
+                        }
+                    }
+                } else if dusmus_changed {
+                    TickAction::BroadcastState
+                } else {
+                    TickAction::None
+                }
+            } else if dusmus_changed {
+                TickAction::BroadcastState
+            } else {
+                TickAction::None
+            }
+        };
+
+        match action {
+            TickAction::None => Vec::new(),
+            TickAction::BroadcastState => self.build_okey_state_deliveries(masa, now),
+            TickAction::Abort {
+                neden,
+                seat,
+                remove_player,
+            } => self.abort_okey_table(masa, neden, seat, remove_player, now),
+            TickAction::PostTimeoutMove {
+                hand_ended,
+                game_finished,
+            } => self.build_okey_post_move_deliveries(masa, hand_ended, game_finished, now),
+        }
+    }
+
+    fn abort_okey_table(
+        &mut self,
+        masa: usize,
+        neden: &'static str,
+        trigger_seat: usize,
+        remove_trigger_player: bool,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some(session) = self.tables[masa].okey.take() else {
+            return Vec::new();
+        };
+        let defter = session.build_defter();
+        let oyuncu_adi = session.oyuncu_adlari[trigger_seat].clone();
+        let trigger_pid = session.oyuncu_idleri[trigger_seat].clone();
+        let participant_ids = session.oyuncu_idleri.clone();
+
+        let mut deliveries = Vec::new();
+
+        // 1) okey_bozuldu yayını (masa oyuncuları + izleyiciler)
+        let bozuldu_msg = OkeyBozulduMsg {
+            t: "okey_bozuldu",
+            masa,
+            neden,
+            oyuncu_adi: &oyuncu_adi,
+            defter: &defter,
+        };
+        if let Some(d) = self.make_table_broadcast(masa, Some(&participant_ids), &bozuldu_msg) {
+            deliveries.push(d);
+        }
+
+        // 2) Masadaki herkes otomatik kalkar (mevcut kalkma akışı)
+        let mut stood_up_txs = Vec::with_capacity(SEATS_PER_TABLE);
+        let seats_copy = self.tables[masa].seats;
+        for seat_idx in 0..SEATS_PER_TABLE {
+            let occupant_id = self.tables[masa].occupants[seat_idx].take();
+            let Some(pid) = occupant_id else {
+                continue;
+            };
+            if let Some(player) = self.players.get_mut(&pid) {
+                if player.seat == Some((masa, seat_idx)) {
+                    let seat_def = seats_copy[seat_idx];
+                    player.seat = None;
+                    player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
+                    player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+                    player.anim = "idle";
+                    player.last_move_at = now;
+                }
+                if !(remove_trigger_player && pid == trigger_pid) {
+                    if let Some(tx) = player.tx.as_ref() {
+                        stood_up_txs.push(tx.clone());
+                    }
+                }
+            }
+        }
+
+        // 3) Bağlantı düşmesi nedeniyle bozulduysa düşen oyuncunun devam oturumu sona erer
+        if remove_trigger_player {
+            deliveries.extend(self.remove_player(&trigger_pid));
+        }
+
+        // 4) Güncel dünya durumunu yayınla (koltuklar boş, oyuncular ayakta)
+        if let Some(d) = self.build_state_broadcast() {
+            deliveries.push(d);
+        }
+
+        // 5) Ayağa kalkan oyunculara diğer masalardaki aktif oyunların izleyici görünümünü gönder
+        for tx in stood_up_txs {
+            for other_masa in 0..self.tables.len() {
+                if other_masa == masa {
+                    continue;
+                }
+                if let Some(d) = self.build_spectator_okey_delivery(other_masa, tx.clone(), now) {
                     deliveries.push(d);
                 }
             }
         }
 
-        (deliveries, next_hand_timer)
-    }
-
-    pub fn start_next_okey_hand(
-        &mut self,
-        masa: usize,
-        session_id: u64,
-        expected_el_no: u64,
-    ) -> Vec<Delivery> {
-        let started = {
-            let Some(session) = self.tables.get_mut(masa).and_then(|t| t.okey.as_mut()) else {
-                return Vec::new();
-            };
-            if session.id != session_id
-                || session.el_no != expected_el_no
-                || !session.sonraki_el_bekliyor
-                || session.oyun.bitti_mi()
-            {
-                return Vec::new();
-            }
-            let mut rng = rand::thread_rng();
-            let yeni_el = match session.oyun.sonraki_el_baslat(&mut rng) {
-                Ok(el) => el.clone(),
-                Err(_) => return Vec::new(),
-            };
-            session.el = yeni_el;
-            session.el_no = session.el_no.wrapping_add(1);
-            session.sonraki_el_bekliyor = false;
-            true
-        };
-        if started {
-            self.build_okey_state_deliveries(masa)
-        } else {
-            Vec::new()
-        }
+        deliveries
     }
 
     pub fn handle_okey_sync(
         &self,
         player_id: &str,
         requested_masa: Option<usize>,
+        now: Instant,
     ) -> Vec<Delivery> {
         let Some(player) = self.players.get(player_id) else {
             return Vec::new();
@@ -1047,17 +1393,38 @@ impl World {
             let Some(session) = self.tables.get(masa).and_then(|t| t.okey.as_ref()) else {
                 return Vec::new();
             };
+            let sunucu_ms = current_unix_ms();
+            let mut deliveries = Vec::with_capacity(2);
             if let Some(seat) = session.seat_of(player_id) {
                 let defter = session.build_defter();
-                return Self::build_player_okey_delivery(masa, session, seat, &defter, tx)
-                    .into_iter()
-                    .collect();
+                if let Some(d) = Self::build_player_okey_delivery(
+                    masa,
+                    session,
+                    seat,
+                    &defter,
+                    now,
+                    sunucu_ms,
+                    tx.clone(),
+                ) {
+                    deliveries.push(d);
+                }
+                if session.sonraki_el_bekliyor && !session.oyun.bitti_mi() {
+                    if let Some(d) = self.build_okey_el_sonu_single(masa, tx) {
+                        deliveries.push(d);
+                    }
+                }
+                return deliveries;
             }
             if Self::is_table_audience(player, masa, None) {
-                return self
-                    .build_spectator_okey_delivery(masa, tx)
-                    .into_iter()
-                    .collect();
+                if let Some(d) = self.build_spectator_okey_delivery(masa, tx.clone(), now) {
+                    deliveries.push(d);
+                }
+                if session.sonraki_el_bekliyor && !session.oyun.bitti_mi() {
+                    if let Some(d) = self.build_okey_el_sonu_single(masa, tx) {
+                        deliveries.push(d);
+                    }
+                }
+                return deliveries;
             }
             return Vec::new();
         }
@@ -1065,10 +1432,26 @@ impl World {
         if let Some(masa) = self.okey_table_of(player_id) {
             if let Some(session) = self.tables.get(masa).and_then(|t| t.okey.as_ref()) {
                 if let Some(seat) = session.seat_of(player_id) {
+                    let sunucu_ms = current_unix_ms();
                     let defter = session.build_defter();
-                    return Self::build_player_okey_delivery(masa, session, seat, &defter, tx)
-                        .into_iter()
-                        .collect();
+                    let mut deliveries = Vec::with_capacity(2);
+                    if let Some(d) = Self::build_player_okey_delivery(
+                        masa,
+                        session,
+                        seat,
+                        &defter,
+                        now,
+                        sunucu_ms,
+                        tx.clone(),
+                    ) {
+                        deliveries.push(d);
+                    }
+                    if session.sonraki_el_bekliyor && !session.oyun.bitti_mi() {
+                        if let Some(d) = self.build_okey_el_sonu_single(masa, tx) {
+                            deliveries.push(d);
+                        }
+                    }
+                    return deliveries;
                 }
             }
         }
@@ -1079,7 +1462,7 @@ impl World {
 
         let mut deliveries = Vec::new();
         for masa in 0..self.tables.len() {
-            if let Some(d) = self.build_spectator_okey_delivery(masa, tx.clone()) {
+            if let Some(d) = self.build_spectator_okey_delivery(masa, tx.clone(), now) {
                 deliveries.push(d);
             }
         }
@@ -1125,11 +1508,103 @@ impl World {
         self.make_table_broadcast(masa, Some(&participant_ids), &msg)
     }
 
+    fn build_okey_post_move_deliveries(
+        &self,
+        masa: usize,
+        hand_ended: bool,
+        game_finished: bool,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let mut deliveries = self.build_okey_state_deliveries(masa, now);
+
+        if hand_ended {
+            if let Some(d) = self.build_okey_el_sonu_broadcast(masa) {
+                deliveries.push(d);
+            }
+        }
+
+        if game_finished {
+            if let Some(session) = self.tables[masa].okey.as_ref() {
+                let defter = session.build_defter();
+                let siralama = session.oyun.siralama();
+                let kazanan = session.oyun.kazanan().unwrap_or(siralama[0]);
+                let kazanan_adi = session.oyuncu_adlari[kazanan].as_str();
+                let bitti_msg = OkeyBittiMsg {
+                    t: "okey_bitti",
+                    masa,
+                    takimli: session.takimli(),
+                    kazanan,
+                    kazanan_adi,
+                    siralama,
+                    toplamlar: *session.oyun.toplamlar(),
+                    oyuncu_adlari: &session.oyuncu_adlari,
+                    defter: &defter,
+                };
+                if let Some(d) =
+                    self.make_table_broadcast(masa, Some(&session.oyuncu_idleri), &bitti_msg)
+                {
+                    deliveries.push(d);
+                }
+            }
+        }
+
+        deliveries
+    }
+
+    fn build_okey_el_sonu_payload(&self, masa: usize) -> Option<String> {
+        let session = self.tables.get(masa).and_then(|t| t.okey.as_ref())?;
+        let kayit = session.oyun.el_gecmisi().last()?;
+        let msg = OkeyElSonuMsg {
+            t: "okey_el_sonu",
+            masa,
+            bitis: kayit.bitis,
+            el_puanlari: kayit.toplam_puanlar,
+            cezalar: &kayit.cezalar,
+            toplamlar: *session.oyun.toplamlar(),
+            oyuncu_adlari: &session.oyuncu_adlari,
+            hazir: session.hazir,
+            oyun_bitti: session.oyun.bitti_mi(),
+        };
+        serde_json::to_string(&msg).ok()
+    }
+
+    fn build_okey_el_sonu_broadcast(&self, masa: usize) -> Option<Delivery> {
+        let session = self.tables.get(masa).and_then(|t| t.okey.as_ref())?;
+        let payload = self.build_okey_el_sonu_payload(masa)?;
+        let recipients: Vec<mpsc::Sender<String>> = self
+            .players
+            .values()
+            .filter(|p| Self::is_table_audience(p, masa, Some(&session.oyuncu_idleri)))
+            .filter_map(|p| p.tx.as_ref().cloned())
+            .collect();
+        if recipients.is_empty() {
+            return None;
+        }
+        Some(Delivery {
+            recipients,
+            payload,
+        })
+    }
+
+    fn build_okey_el_sonu_single(
+        &self,
+        masa: usize,
+        tx: mpsc::Sender<String>,
+    ) -> Option<Delivery> {
+        let payload = self.build_okey_el_sonu_payload(masa)?;
+        Some(Delivery {
+            recipients: vec![tx],
+            payload,
+        })
+    }
+
     fn build_player_okey_delivery(
         masa: usize,
         session: &OkeySession,
         seat: usize,
         defter: &DefterSnapshot,
+        now: Instant,
+        sunucu_ms: u64,
         tx: mpsc::Sender<String>,
     ) -> Option<Delivery> {
         let g = gorunum(&session.el, seat).ok()?;
@@ -1140,6 +1615,10 @@ impl World {
             rol: "oyuncu",
             gorunum: g,
             defter,
+            sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
+            sunucu_ms,
+            dusmus: session.dusmus,
+            hazir: session.hazir_durumu(),
         };
         let raw = serde_json::to_string(&msg).ok()?;
         Some(Delivery {
@@ -1152,9 +1631,11 @@ impl World {
         &self,
         masa: usize,
         tx: mpsc::Sender<String>,
+        now: Instant,
     ) -> Option<Delivery> {
         let session = self.tables.get(masa).and_then(|t| t.okey.as_ref())?;
         let defter = session.build_defter();
+        let sunucu_ms = current_unix_ms();
         let msg = OkeyDurumIzleyiciMsg {
             t: "okey_durum",
             masa,
@@ -1162,6 +1643,10 @@ impl World {
             rol: "izleyici",
             gorunum: izleyici_gorunumu(&session.el),
             defter: &defter,
+            sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
+            sunucu_ms,
+            dusmus: session.dusmus,
+            hazir: session.hazir_durumu(),
         };
         let raw = serde_json::to_string(&msg).ok()?;
         Some(Delivery {
@@ -1170,11 +1655,12 @@ impl World {
         })
     }
 
-    fn build_okey_state_deliveries(&self, masa: usize) -> Vec<Delivery> {
+    fn build_okey_state_deliveries(&self, masa: usize, now: Instant) -> Vec<Delivery> {
         let Some(session) = self.tables.get(masa).and_then(|t| t.okey.as_ref()) else {
             return Vec::new();
         };
         let defter = session.build_defter();
+        let sunucu_ms = current_unix_ms();
         let mut deliveries = Vec::with_capacity(OYUNCU_SAYISI + 1);
         let mut spectator_txs = Vec::new();
 
@@ -1183,9 +1669,15 @@ impl World {
                 continue;
             };
             if let Some(seat) = session.seat_of(&player.id) {
-                if let Some(delivery) =
-                    Self::build_player_okey_delivery(masa, session, seat, &defter, tx.clone())
-                {
+                if let Some(delivery) = Self::build_player_okey_delivery(
+                    masa,
+                    session,
+                    seat,
+                    &defter,
+                    now,
+                    sunucu_ms,
+                    tx.clone(),
+                ) {
                     deliveries.push(delivery);
                 }
             } else if Self::is_table_audience(player, masa, None) {
@@ -1201,6 +1693,10 @@ impl World {
                 rol: "izleyici",
                 gorunum: izleyici_gorunumu(&session.el),
                 defter: &defter,
+                sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
+                sunucu_ms,
+                dusmus: session.dusmus,
+                hazir: session.hazir_durumu(),
             };
             if let Ok(raw) = serde_json::to_string(&msg) {
                 deliveries.push(Delivery {
@@ -1307,6 +1803,26 @@ impl World {
             recipients,
             payload: raw,
         })
+    }
+}
+
+fn hamle_sure_bonusu(hamle: &Hamle, olaylar: &[Olay], timing: OkeyTiming) -> Duration {
+    match hamle {
+        Hamle::DestedenCek | Hamle::SoldanAl => timing.draw_bonus,
+        Hamle::Ac { .. }
+        | Hamle::YeniDizi { .. }
+        | Hamle::Isle { .. }
+        | Hamle::CiftIsle { .. } => timing.meld_bonus,
+        Hamle::OtomatikAc { .. } => {
+            if olaylar.iter().any(|o| matches!(o, Olay::Acildi { .. })) {
+                timing.meld_bonus
+            } else {
+                Duration::ZERO
+            }
+        }
+        Hamle::SoldanAlma | Hamle::SoldanGeriBirak | Hamle::At { .. } | Hamle::ZamanAsimi => {
+            Duration::ZERO
+        }
     }
 }
 
@@ -1660,9 +2176,9 @@ mod tests {
             .expect("izleyici katılımı");
 
         // İki masada ayrı ayrı oyun başlat (masa 0 takımsız, masa 1 takımlı)
-        let d0 = world.handle_okey_start(&t0_pids[0], 0, false);
+        let d0 = world.handle_okey_start(&t0_pids[0], 0, false, now);
         dispatch_deliveries(d0);
-        let d1 = world.handle_okey_start(&t1_pids[0], 1, true);
+        let d1 = world.handle_okey_start(&t1_pids[0], 1, true, now);
         dispatch_deliveries(d1);
 
         assert!(world.tables[0].okey.is_some());
@@ -1699,7 +2215,7 @@ mod tests {
 
         let t0_sira = world.tables[0].okey.as_ref().unwrap().el.sira();
         let atilacak = world.tables[0].okey.as_ref().unwrap().el.eller()[t0_sira][0].id;
-        let (hamle_dels, _) = world.handle_okey_hamle(&t0_pids[t0_sira], Hamle::At { tas: atilacak });
+        let hamle_dels = world.handle_okey_hamle(&t0_pids[t0_sira], Hamle::At { tas: atilacak }, now);
         dispatch_deliveries(hamle_dels);
 
         assert_eq!(
@@ -1791,7 +2307,7 @@ mod tests {
             _kicks.push(krx);
         }
 
-        let dels = world.handle_okey_start(&pids[0], 0, true);
+        let dels = world.handle_okey_start(&pids[0], 0, true, now);
         dispatch_deliveries(dels);
 
         let session = world.tables[0].okey.as_ref().expect("oturum kurulmalı");
@@ -1806,5 +2322,672 @@ mod tests {
         assert_eq!(msgs[0]["masa"], 0);
         assert_eq!(msgs[0]["takimli"], true);
         assert_eq!(msgs[0]["defter"]["takimli"], true);
+    }
+
+    fn setup_okey_table(
+        world: &mut World,
+        masa: usize,
+        now: Instant,
+    ) -> (
+        Vec<String>,
+        Vec<mpsc::Receiver<String>>,
+        Vec<oneshot::Receiver<()>>,
+        String,
+        mpsc::Receiver<String>,
+        oneshot::Receiver<()>,
+    ) {
+        let mut pids = Vec::with_capacity(SEATS_PER_TABLE);
+        let mut rxs = Vec::with_capacity(SEATS_PER_TABLE);
+        let mut kicks = Vec::with_capacity(SEATS_PER_TABLE);
+        for s in 0..SEATS_PER_TABLE {
+            let (pid, rx, krx) = join_and_sit(world, &format!("O_{masa}_{s}"), masa, s, now);
+            pids.push(pid);
+            rxs.push(rx);
+            kicks.push(krx);
+        }
+        let (spec_tx, spec_rx) = mpsc::channel(64);
+        let (spec_ktx, spec_krx) = oneshot::channel();
+        let spec_cid = world.next_conn_id();
+        let (spec_id, _) = world
+            .handle_join(spec_cid, Some("Izci"), None, None, None, spec_tx, spec_ktx, now)
+            .expect("izleyici katılımı");
+
+        let start_dels = world.handle_okey_start(&pids[0], masa, false, now);
+        dispatch_deliveries(start_dels);
+        (pids, rxs, kicks, spec_id, spec_rx, spec_krx)
+    }
+
+    #[test]
+    fn sure_uzatma_cekme_ve_acma_isleme_hesabi() {
+        use okey_kural::{AcilisTuru, Ceza, CezaTuru, TasId};
+
+        let timing = OkeyTiming::default();
+        assert_eq!(timing.turn_base, Duration::from_secs(45));
+        assert_eq!(timing.draw_bonus, Duration::from_secs(5));
+        assert_eq!(timing.meld_bonus, Duration::from_secs(10));
+
+        // Saf bonus fonksiyonu doğrulaması
+        assert_eq!(
+            hamle_sure_bonusu(&Hamle::DestedenCek, &[], timing),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(&Hamle::SoldanAl, &[], timing),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(&Hamle::Ac { diziler: vec![] }, &[], timing),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(&Hamle::YeniDizi { taslar: vec![] }, &[], timing),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(
+                &Hamle::Isle {
+                    masa_dizi: 0,
+                    tas: TasId(1),
+                },
+                &[],
+                timing,
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(
+                &Hamle::CiftIsle {
+                    hedef_oyuncu: 1,
+                    taslar: [TasId(1), TasId(2)],
+                },
+                &[],
+                timing,
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(
+                &Hamle::OtomatikAc { bloklar: vec![] },
+                &[Olay::Acildi {
+                    oyuncu: 0,
+                    tur: AcilisTuru::SeriVeyaPer,
+                    dizi_indeksleri: vec![0],
+                    toplam_deger: 105,
+                }],
+                timing,
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(
+                &Hamle::OtomatikAc { bloklar: vec![] },
+                &[Olay::CezaKesildi(Ceza {
+                    oyuncu: 0,
+                    tur: CezaTuru::HataliAcma,
+                    puan: 101,
+                })],
+                timing,
+            ),
+            Duration::ZERO
+        );
+        assert_eq!(
+            hamle_sure_bonusu(&Hamle::SoldanGeriBirak, &[], timing),
+            Duration::ZERO
+        );
+
+        // Gerçek World oturumunda başlangıç 45 sn, At sonrası yeni 45 sn, DestedenCek +5,
+        // başarısız OtomatikAc +0, SoldanAl +5, SoldanGeriBirak +0 akışı
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, _spec_id, _spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+
+        let msgs0 = drain_json(&mut rxs[0]);
+        assert_eq!(msgs0.len(), 1);
+        assert_eq!(msgs0[0]["t"], "okey_durum");
+        assert!(msgs0[0]["sunucu_ms"].is_u64());
+        assert!(msgs0[0]["sira_bitis_ms"].is_u64());
+        assert_eq!(
+            msgs0[0]["sira_bitis_ms"].as_u64().unwrap() - msgs0[0]["sunucu_ms"].as_u64().unwrap(),
+            45_000
+        );
+        assert_eq!(msgs0[0]["dusmus"], serde_json::json!([false, false, false, false]));
+        assert!(msgs0[0]["hazir"].is_null());
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t0 + Duration::from_secs(45))
+        );
+
+        // İlk 22 taşlı oyuncu t0 + 10 sn'de taş atar -> yeni sıraya t0 + 55 sn verilir
+        let s0 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let t_at0 = t0 + Duration::from_secs(10);
+        let tas0 = world.tables[0].okey.as_ref().unwrap().el.eller()[s0][0].id;
+        world.handle_okey_hamle(&pids[s0], Hamle::At { tas: tas0 }, t_at0);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t_at0 + Duration::from_secs(45))
+        );
+
+        // Sıradaki oyuncu DestedenCek yapar -> +5 sn (t_at0 + 50 sn)
+        let s1 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let t_cek1 = t0 + Duration::from_secs(15);
+        world.handle_okey_hamle(&pids[s1], Hamle::DestedenCek, t_cek1);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t_at0 + Duration::from_secs(50))
+        );
+
+        // Başarısız OtomatikAc (boş blok -> HataliAcma) süre eklememeli
+        let t_hatali = t0 + Duration::from_secs(20);
+        world.handle_okey_hamle(&pids[s1], Hamle::OtomatikAc { bloklar: vec![] }, t_hatali);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t_at0 + Duration::from_secs(50))
+        );
+
+        // s1 taş atar -> s2 için t_at1 + 45 sn
+        let t_at1 = t0 + Duration::from_secs(25);
+        let tas1 = world.tables[0].okey.as_ref().unwrap().el.eller()[s1][0].id;
+        world.handle_okey_hamle(&pids[s1], Hamle::At { tas: tas1 }, t_at1);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t_at1 + Duration::from_secs(45))
+        );
+
+        // s2 SoldanAl yapar -> +5 sn; SoldanGeriBirak -> +0 sn
+        let s2 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let t_sol = t0 + Duration::from_secs(30);
+        world.handle_okey_hamle(&pids[s2], Hamle::SoldanAl, t_sol);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t_at1 + Duration::from_secs(50))
+        );
+        world.handle_okey_hamle(&pids[s2], Hamle::SoldanGeriBirak, t0 + Duration::from_secs(32));
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t_at1 + Duration::from_secs(50))
+        );
+    }
+
+    #[test]
+    fn zaman_asiminda_hamle_ve_ikinci_ardisik_bozulma() {
+        use okey_kural::CezaTuru;
+
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, _spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        let s0 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let s0_name = world.tables[0].okey.as_ref().unwrap().oyuncu_adlari[s0].clone();
+
+        // 44. saniyede zaman aşımı olmamalı
+        assert!(world.tick_okey(t0 + Duration::from_secs(44)).is_empty());
+        assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), s0);
+
+        // 45. saniyede ilk zaman aşımı: Hamle::ZamanAsimi (+202) uygulanır, sıra geçer
+        let t1 = t0 + Duration::from_secs(45);
+        let dels1 = world.tick_okey(t1);
+        dispatch_deliveries(dels1);
+        {
+            let sess = world.tables[0].okey.as_ref().expect("oyun sürmeli");
+            assert_eq!(sess.ardisik_zaman_asimi[s0], 1);
+            assert_eq!(sess.el.sira(), (s0 + 1) % OYUNCU_SAYISI);
+            assert!(sess
+                .el
+                .cezalar()
+                .iter()
+                .any(|c| c.oyuncu == s0 && c.tur == CezaTuru::SureAsimi && c.puan == 202));
+            assert_eq!(sess.sira_bitis, Some(t1 + Duration::from_secs(45)));
+        }
+        for rx in &mut rxs {
+            let msgs = drain_json(rx);
+            assert!(msgs.iter().any(|m| m["t"] == "okey_durum"));
+        }
+        assert!(drain_json(&mut spec_rx).iter().any(|m| m["t"] == "okey_durum"));
+
+        // Diğer 3 oyuncu oynar (s1 zaman aşımıyla, s2 ve s3 elle), sıra tekrar s0'a döner
+        let t2 = t1 + Duration::from_secs(45);
+        dispatch_deliveries(world.tick_okey(t2));
+        let s1 = (s0 + 1) % OYUNCU_SAYISI;
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().ardisik_zaman_asimi[s1],
+            1
+        );
+
+        let mut t = t2;
+        for _ in 0..2 {
+            t += Duration::from_secs(5);
+            let sr = world.tables[0].okey.as_ref().unwrap().el.sira();
+            dispatch_deliveries(world.handle_okey_hamle(&pids[sr], Hamle::DestedenCek, t));
+            t += Duration::from_secs(1);
+            let tas = world.tables[0].okey.as_ref().unwrap().el.eller()[sr][0].id;
+            dispatch_deliveries(world.handle_okey_hamle(&pids[sr], Hamle::At { tas }, t));
+        }
+        assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), s0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // s0 ikinci ardışık sırasında da süreyi doldurur -> ZamanAsimi uygulanmaz, okey_bozuldu
+        let t_abort = t + Duration::from_secs(45);
+        let abort_dels = world.tick_okey(t_abort);
+        dispatch_deliveries(abort_dels);
+
+        assert!(world.tables[0].okey.is_none());
+        assert!(world.tables[0].occupants.iter().all(|o| o.is_none()));
+        for pid in &pids {
+            let p = world.players.get(pid).expect("oyuncu dünyada kalmalı");
+            assert!(p.seat.is_none());
+            assert_eq!(p.anim, "idle");
+        }
+
+        for rx in &mut rxs {
+            let msgs = drain_json(rx);
+            let boz = msgs
+                .iter()
+                .find(|m| m["t"] == "okey_bozuldu")
+                .expect("okey_bozuldu gelmeli");
+            assert_eq!(boz["masa"], 0);
+            assert_eq!(boz["neden"], "sure_asimi");
+            assert_eq!(boz["oyuncu_adi"], s0_name);
+            assert!(boz["defter"].is_object());
+            // İkinci ardışık zaman aşımında ekstra SureAsimi cezası eklenmemeli
+            let s0_sure_ceza_sayisi = boz["defter"]["aktif_cezalar"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["oyuncu"] == s0 && c["tur"] == "SureAsimi")
+                .count();
+            assert_eq!(s0_sure_ceza_sayisi, 1);
+            assert!(!msgs.iter().any(|m| m["t"] == "okey_iptal"));
+        }
+        let spec_msgs = drain_json(&mut spec_rx);
+        assert!(spec_msgs
+            .iter()
+            .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "sure_asimi"));
+    }
+
+    #[test]
+    fn zaman_asimi_sayaci_manuel_hamlede_sifirlanir() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, _rxs, _kicks, _spec_id, _spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+
+        let s0 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let t1 = t0 + Duration::from_secs(45);
+        world.tick_okey(t1);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().ardisik_zaman_asimi[s0],
+            1
+        );
+
+        // Diğer 3 oyuncu oynar, sıra s0'a döner
+        let mut t = t1;
+        for _ in 0..3 {
+            t += Duration::from_secs(2);
+            let sr = world.tables[0].okey.as_ref().unwrap().el.sira();
+            world.handle_okey_hamle(&pids[sr], Hamle::DestedenCek, t);
+            t += Duration::from_secs(1);
+            let tas = world.tables[0].okey.as_ref().unwrap().el.eller()[sr][0].id;
+            world.handle_okey_hamle(&pids[sr], Hamle::At { tas }, t);
+        }
+        assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), s0);
+
+        // s0 kendi bir hamlesini (DestedenCek) yapar -> sayaç sıfırlanır ve +5 sn kazanır
+        let t_cek = t + Duration::from_secs(1);
+        world.handle_okey_hamle(&pids[s0], Hamle::DestedenCek, t_cek);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().ardisik_zaman_asimi[s0],
+            0
+        );
+
+        // 45. sn'de henüz dolmamış olmalı (+5 sn nedeniyle 50. sn'de dolar)
+        assert!(world.tick_okey(t + Duration::from_secs(45)).is_empty());
+
+        // 50. sn'de zaman aşımı olur ama sayaç sıfırlandığı için oyun bozulmaz, ZamanAsimi uygulanır
+        let dels = world.tick_okey(t + Duration::from_secs(50));
+        assert!(!dels.is_empty());
+        let sess = world.tables[0].okey.as_ref().expect("oyun bozulmamalı");
+        assert_eq!(sess.ardisik_zaman_asimi[s0], 1);
+        assert_eq!(sess.el.sira(), (s0 + 1) % OYUNCU_SAYISI);
+    }
+
+    #[test]
+    fn el_sonu_ve_hazir_sayimi_ile_yeni_el() {
+        use okey_kural::TurAsamasi;
+
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // Eli deste bitene kadar oynat
+        let mut t = t0;
+        let mut guard = 0;
+        while world.tables[0]
+            .okey
+            .as_ref()
+            .map_or(false, |s| !s.sonraki_el_bekliyor && !s.oyun.bitti_mi())
+            && guard < 300
+        {
+            guard += 1;
+            t += Duration::from_secs(1);
+            let (sira, asama, deste_bos, ilk_tas) = {
+                let s = world.tables[0].okey.as_ref().unwrap();
+                let sr = s.el.sira();
+                (
+                    sr,
+                    s.el.tur_asamasi(),
+                    s.el.deste().is_empty(),
+                    s.el.eller()[sr][0].id,
+                )
+            };
+            let hamle = if asama == TurAsamasi::Cekme {
+                if deste_bos {
+                    Hamle::SoldanAlma
+                } else {
+                    Hamle::DestedenCek
+                }
+            } else {
+                Hamle::At { tas: ilk_tas }
+            };
+            dispatch_deliveries(world.handle_okey_hamle(&pids[sira], hamle, t));
+            // Sınırlı kanal dolmasın: el bitmeden önceki mesajları boşalt.
+            let el_bitti = world.tables[0].okey.as_ref().map_or(true, |s| s.sonraki_el_bekliyor);
+            if !el_bitti {
+                for rx in &mut rxs {
+                    drain_json(rx);
+                }
+                drain_json(&mut spec_rx);
+            }
+        }
+
+        let bitis_dagitici = {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            assert!(sess.sonraki_el_bekliyor);
+            assert!(sess.sira_bitis.is_none());
+            assert_eq!(sess.hazir, [false; OYUNCU_SAYISI]);
+            sess.el.dagitici()
+        };
+
+        // Tüm oyuncular ve izleyici okey_el_sonu almış olmalı
+        for rx in &mut rxs {
+            let msgs = drain_json(rx);
+            let el_sonu = msgs
+                .iter()
+                .rev()
+                .find(|m| m["t"] == "okey_el_sonu")
+                .expect("okey_el_sonu bekleniyordu");
+            assert_eq!(el_sonu["masa"], 0);
+            assert_eq!(el_sonu["bitis"], "DesteBitti");
+            assert_eq!(el_sonu["oyun_bitti"], false);
+            assert_eq!(
+                el_sonu["hazir"],
+                serde_json::json!([false, false, false, false])
+            );
+            let durum = msgs
+                .iter()
+                .rev()
+                .find(|m| m["t"] == "okey_durum")
+                .expect("okey_durum bekleniyordu");
+            assert!(durum["sira_bitis_ms"].is_null());
+            assert_eq!(
+                durum["hazir"],
+                serde_json::json!([false, false, false, false])
+            );
+        }
+        assert!(drain_json(&mut spec_rx)
+            .iter()
+            .any(|m| m["t"] == "okey_el_sonu" && m["masa"] == 0));
+
+        // El arasında süre işlemez
+        assert!(world.tick_okey(t + Duration::from_secs(120)).is_empty());
+
+        // İzleyici okey_hazir gönderirse okey_hata alır
+        dispatch_deliveries(world.handle_okey_hazir(&spec_id, Some(0), t + Duration::from_secs(1)));
+        assert!(drain_json(&mut spec_rx).iter().any(|m| m["t"] == "okey_hata"));
+
+        // 1., 2., 3. oyuncu hazır -> yayın yapılır, yeni el başlamaz; tekrar gönderim etkisiz
+        dispatch_deliveries(world.handle_okey_hazir(&pids[0], Some(0), t + Duration::from_secs(2)));
+        assert!(world
+            .handle_okey_hazir(&pids[0], Some(0), t + Duration::from_secs(3))
+            .is_empty());
+        dispatch_deliveries(world.handle_okey_hazir(&pids[1], Some(0), t + Duration::from_secs(4)));
+        dispatch_deliveries(world.handle_okey_hazir(&pids[2], Some(0), t + Duration::from_secs(5)));
+        {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            assert!(sess.sonraki_el_bekliyor);
+            assert_eq!(sess.hazir, [true, true, true, false]);
+        }
+        let msgs0 = drain_json(&mut rxs[0]);
+        let son_el_sonu = msgs0
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "okey_el_sonu")
+            .unwrap();
+        assert_eq!(
+            son_el_sonu["hazir"],
+            serde_json::json!([true, true, true, false])
+        );
+        for rx in &mut rxs[1..] {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // 4. oyuncu hazır -> yeni el anında başlar, süre yeniden 45 sn kurulur
+        let t_yeni = t + Duration::from_secs(6);
+        dispatch_deliveries(world.handle_okey_hazir(&pids[3], Some(0), t_yeni));
+        {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            assert!(!sess.sonraki_el_bekliyor);
+            assert_eq!(sess.el_no, 2);
+            assert_eq!(sess.sira_bitis, Some(t_yeni + Duration::from_secs(45)));
+            assert_ne!(sess.el.dagitici(), bitis_dagitici);
+        }
+        let yeni_msgs = drain_json(&mut rxs[0]);
+        let yeni_durum = yeni_msgs
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "okey_durum")
+            .expect("yeni el okey_durum bekleniyordu");
+        assert!(yeni_durum["hazir"].is_null());
+        assert!(yeni_durum["sira_bitis_ms"].is_u64());
+        assert_eq!(yeni_durum["gorunum"]["masa"]["durum"], "DevamEdiyor");
+    }
+
+    #[test]
+    fn baglanti_kopma_dusme_ve_bozulma_gecisleri() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, _spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // Ayakta duran başka bir oyuncu (oturma reddi ve 120 sn non-okey devam kontrolü için)
+        let (b_tx, _b_rx) = mpsc::channel(32);
+        let (b_ktx, _b_krx) = oneshot::channel();
+        let b_cid = world.next_conn_id();
+        let (bystander_id, _) = world
+            .handle_join(b_cid, Some("Misafir"), None, None, None, b_tx, b_ktx, t0)
+            .expect("misafir katılımı");
+
+        // Sırası gelmeyen bir koltuğu seç (s0, s1 ve s2 oynarken sırası gelmeyecek olan s3)
+        let sira0 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let target_seat = (sira0 + 3) % OYUNCU_SAYISI;
+        let target_pid = pids[target_seat].clone();
+        let target_name = world.tables[0].okey.as_ref().unwrap().oyuncu_adlari[target_seat].clone();
+        let resume_tok = world.players.get(&target_pid).unwrap().resume_token.clone();
+        let conn1 = world.players.get(&target_pid).unwrap().conn_id.unwrap();
+
+        // A) 15 sn içinde dönüş: dusmus hiç true olmaz, hamle süresi normal işler
+        world.mark_disconnected(&target_pid, conn1, t0);
+        assert!(world.tick_okey(t0 + Duration::from_secs(14)).is_empty());
+        assert!(!world.tables[0].okey.as_ref().unwrap().dusmus[target_seat]);
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().sira_bitis,
+            Some(t0 + Duration::from_secs(45))
+        );
+
+        let (tx2, rx2) = mpsc::channel(64);
+        let (ktx2, _krx2) = oneshot::channel();
+        let conn2 = world.next_conn_id();
+        let (res_pid, res_dels) = world
+            .handle_join(
+                conn2,
+                Some(&target_name),
+                Some(&resume_tok),
+                None,
+                None,
+                tx2,
+                ktx2,
+                t0 + Duration::from_secs(14),
+            )
+            .expect("15 sn içinde dönüş");
+        assert_eq!(res_pid, target_pid);
+        dispatch_deliveries(res_dels);
+        rxs[target_seat] = rx2;
+        drain_json(&mut rxs[target_seat]);
+        assert!(!world.tables[0].okey.as_ref().unwrap().dusmus[target_seat]);
+
+        // Sırayı ilerlet ki hamle süresi test penceresiyle çakışmasın
+        let t1 = t0 + Duration::from_secs(14);
+        let tas0 = world.tables[0].okey.as_ref().unwrap().el.eller()[sira0][0].id;
+        world.handle_okey_hamle(&pids[sira0], Hamle::At { tas: tas0 }, t1);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // B) 15 sn sonra dusmus=true, koltuk oturmaya kapalı, 30 sn içinde dönünce dusmus=false
+        world.mark_disconnected(&target_pid, conn2, t1);
+        let drop_dels = world.tick_okey(t1 + Duration::from_secs(15));
+        dispatch_deliveries(drop_dels);
+        assert!(world.tables[0].okey.as_ref().unwrap().dusmus[target_seat]);
+        let other_seat = (target_seat + 1) % OYUNCU_SAYISI;
+        let other_msgs = drain_json(&mut rxs[other_seat]);
+        assert!(other_msgs
+            .iter()
+            .any(|m| m["t"] == "okey_durum" && m["dusmus"][target_seat] == true));
+
+        // Düşme penceresinde o koltuğa başka kimse oturamaz
+        let seat_def = world.tables[0].seats[target_seat];
+        if let Some(bp) = world.players.get_mut(&bystander_id) {
+            bp.x = seat_def.stand_x;
+            bp.z = seat_def.stand_z;
+        }
+        assert!(world.handle_sit(&bystander_id, 0, target_seat).is_none());
+
+        // 44. sn'de (düşmeden 29 sn sonra) hâlâ bozulmamış ve dönebilir
+        assert!(world.tick_okey(t1 + Duration::from_secs(44)).is_empty());
+        let (tx3, rx3) = mpsc::channel(64);
+        let (ktx3, _krx3) = oneshot::channel();
+        let conn3 = world.next_conn_id();
+        let (res_pid2, res_dels2) = world
+            .handle_join(
+                conn3,
+                Some(&target_name),
+                Some(&resume_tok),
+                None,
+                None,
+                tx3,
+                ktx3,
+                t1 + Duration::from_secs(44),
+            )
+            .expect("30 sn düşme penceresinde dönüş");
+        assert_eq!(res_pid2, target_pid);
+        dispatch_deliveries(res_dels2);
+        rxs[target_seat] = rx3;
+        assert!(!world.tables[0].okey.as_ref().unwrap().dusmus[target_seat]);
+        assert_eq!(
+            world.players.get(&target_pid).unwrap().seat,
+            Some((0, target_seat))
+        );
+        let other_msgs2 = drain_json(&mut rxs[other_seat]);
+        assert!(other_msgs2
+            .iter()
+            .any(|m| m["t"] == "okey_durum" && m["dusmus"][target_seat] == false));
+
+        // C) 15 + 30 sn dolunca okey_bozuldu { neden:"baglanti" } ve koltuklar boşalır
+        let t2 = t1 + Duration::from_secs(44);
+        let sr = world.tables[0].okey.as_ref().unwrap().el.sira();
+        world.handle_okey_hamle(&pids[sr], Hamle::DestedenCek, t2);
+        let tas = world.tables[0].okey.as_ref().unwrap().el.eller()[sr][0].id;
+        world.handle_okey_hamle(&pids[sr], Hamle::At { tas }, t2);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        world.mark_disconnected(&target_pid, conn3, t2);
+        dispatch_deliveries(world.tick_okey(t2 + Duration::from_secs(15)));
+        assert!(world.tables[0].okey.as_ref().unwrap().dusmus[target_seat]);
+        // expire_disconnected aktif okey oyuncusuna dokunmamalı
+        assert!(world
+            .expire_disconnected(t2 + Duration::from_secs(15))
+            .is_empty());
+
+        // Hamle süresini t2 + 20'de ilerlet ki t2 + 45'te yalnız bağlantı düşmesi tetiklensin
+        let sr2 = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let t_mid = t2 + Duration::from_secs(20);
+        world.handle_okey_hamle(&pids[sr2], Hamle::DestedenCek, t_mid);
+        let tas2 = world.tables[0].okey.as_ref().unwrap().el.eller()[sr2][0].id;
+        world.handle_okey_hamle(&pids[sr2], Hamle::At { tas: tas2 }, t_mid);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        let abort_dels = world.tick_okey(t2 + Duration::from_secs(45));
+        dispatch_deliveries(abort_dels);
+
+        assert!(world.tables[0].okey.is_none());
+        assert!(world.tables[0].occupants.iter().all(|o| o.is_none()));
+        assert!(!world.players.contains_key(&target_pid));
+        for (i, pid) in pids.iter().enumerate() {
+            if i == target_seat {
+                continue;
+            }
+            assert!(world.players.get(pid).unwrap().seat.is_none());
+            let msgs = drain_json(&mut rxs[i]);
+            let boz = msgs
+                .iter()
+                .find(|m| m["t"] == "okey_bozuldu")
+                .expect("okey_bozuldu bekleniyordu");
+            assert_eq!(boz["masa"], 0);
+            assert_eq!(boz["neden"], "baglanti");
+            assert_eq!(boz["oyuncu_adi"], target_name);
+            assert!(boz["defter"].is_object());
+            assert!(!msgs.iter().any(|m| m["t"] == "okey_iptal"));
+        }
+        assert!(drain_json(&mut spec_rx)
+            .iter()
+            .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "baglanti"));
+
+        // Masa artık yeni oyuna açık: bystander boşalan koltuğa oturabilir
+        assert!(world.handle_sit(&bystander_id, 0, target_seat).is_some());
+
+        // D) Masada olmayan (aktif oyunda olmayan) oyuncunun 120 sn devam davranışı korunur
+        let t3 = t2 + Duration::from_secs(50);
+        world.handle_stand(&bystander_id, t3);
+        world.mark_disconnected(&bystander_id, b_cid, t3);
+        world.tick_okey(t3 + Duration::from_secs(45));
+        world.expire_disconnected(t3 + Duration::from_secs(45));
+        assert!(world.players.contains_key(&bystander_id));
+        world.expire_disconnected(t3 + Duration::from_secs(120));
+        assert!(!world.players.contains_key(&bystander_id));
     }
 }
