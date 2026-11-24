@@ -5,7 +5,16 @@ set -eu
 cd "$(dirname "$0")/.."
 test -f deploy/.env || { echo "deploy/.env yok (bkz. deploy/.env.example)"; exit 1; }
 git fetch --quiet origin
-git merge --ff-only origin/master
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]; then
+  echo "Gelen commit'ler:"; git log --oneline HEAD..origin/master
+  # deploy/ root olarak calisir: degisikligi gormeden uygulama
+  if ! git diff --quiet HEAD origin/master -- deploy/; then
+    echo "UYARI: deploy/ degisiyor:"; git diff HEAD origin/master -- deploy/
+  fi
+  printf "Uygulansin mi? (evet/hayir): "; read -r cevap
+  [ "$cevap" = "evet" ] || { echo "Iptal."; exit 1; }
+  git merge --ff-only origin/master
+fi
 echo "Surum: $(git log --oneline -1)"
 cd deploy
 docker compose build --pull

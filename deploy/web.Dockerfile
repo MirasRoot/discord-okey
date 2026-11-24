@@ -3,7 +3,7 @@
 FROM node:22-slim AS build
 WORKDIR /src
 COPY package.json package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --no-audit --no-fund
 COPY client ./client
 # Public Application ID (sir degil); deploy/.env'den derleme argumani olarak gelir
 ARG VITE_DISCORD_CLIENT_ID

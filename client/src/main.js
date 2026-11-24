@@ -228,6 +228,8 @@ const net = createNetClient({
     if (info?.fatal) {
       joined = false;
       ui.setReconnecting(false);
+      // Web modu kalıcı ret: eski sahnede kalmasın, mesaj okunduktan sonra giriş ekranına dön
+      setTimeout(() => window.location.reload(), 3000);
     }
     ui.showToast(text, 'error');
   },
