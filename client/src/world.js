@@ -4,9 +4,8 @@ import {
   CIRCLE_COLLIDERS,
   MAP_LIMIT,
   MAP_SIZE,
-  OKEY_TABLE,
+  OKEY_TABLES,
   PLAYER_RADIUS,
-  SEATS,
   SEMAVER_COUNTER,
   SIDE_TABLES,
   TREES,
@@ -129,10 +128,13 @@ export function buildWorld(scene) {
   patio.receiveShadow = true;
   scene.add(patio);
 
-  const rug = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.02, 5.2), rugMat);
-  rug.position.set(OKEY_TABLE.x, 0.01, OKEY_TABLE.z - 0.5);
-  rug.receiveShadow = true;
-  scene.add(rug);
+  const rugGeo = new THREE.BoxGeometry(5.6, 0.02, 5.2);
+  for (const tbl of OKEY_TABLES) {
+    const rug = new THREE.Mesh(rugGeo, rugMat);
+    rug.position.set(tbl.x, 0.01, tbl.z - 0.5);
+    rug.receiveShadow = true;
+    scene.add(rug);
+  }
 
   // --- Salon kısmında alçak duvarlar ---
   const wallHeight = 1.75;
@@ -163,94 +165,95 @@ export function buildWorld(scene) {
     scene.add(trim);
   }
 
-  // --- Ortada Yeşil Çuhalı Okey Masası + 4 Sandalye ---
-  const tableGroup = new THREE.Group();
-  tableGroup.position.set(OKEY_TABLE.x, 0, OKEY_TABLE.z);
-  scene.add(tableGroup);
-
-  const tableBase = new THREE.Mesh(
-    new THREE.BoxGeometry(OKEY_TABLE.width, 0.14, OKEY_TABLE.depth),
-    woodDarkMat
-  );
-  tableBase.position.y = OKEY_TABLE.height - 0.07;
-  tableBase.castShadow = true;
-  tableBase.receiveShadow = true;
-  tableGroup.add(tableBase);
-
-  const feltTop = new THREE.Mesh(
-    new THREE.BoxGeometry(OKEY_TABLE.width - 0.22, 0.03, OKEY_TABLE.depth - 0.22),
-    feltMat
-  );
-  feltTop.position.y = OKEY_TABLE.height + 0.01;
-  feltTop.receiveShadow = true;
-  tableGroup.add(feltTop);
-
-  const tableLegGeo = new THREE.BoxGeometry(0.14, OKEY_TABLE.height - 0.12, 0.14);
-  const legOffset = OKEY_TABLE.width / 2 - 0.2;
-  for (const lx of [-legOffset, legOffset]) {
-    for (const lz of [-legOffset, legOffset]) {
-      const leg = new THREE.Mesh(tableLegGeo, woodDarkMat);
-      leg.position.set(lx, (OKEY_TABLE.height - 0.12) / 2, lz);
-      leg.castShadow = true;
-      tableGroup.add(leg);
-    }
-  }
-
-  // Masada dekoratif ıstakalar ve okey taşları (aktif oyunda gizlenir)
-  const okeyDecorGroup = new THREE.Group();
-  tableGroup.add(okeyDecorGroup);
-
+  // --- Yeşil Çuhalı Okey Masaları + 4'er Sandalye (paylaşılan geometriler ve malzemeler) ---
+  const baseRef = OKEY_TABLES[0];
+  const tableBaseGeo = new THREE.BoxGeometry(baseRef.width, 0.14, baseRef.depth);
+  const feltTopGeo = new THREE.BoxGeometry(baseRef.width - 0.22, 0.03, baseRef.depth - 0.22);
+  const tableLegGeo = new THREE.BoxGeometry(0.14, baseRef.height - 0.12, 0.14);
   const rackGeo = new THREE.BoxGeometry(0.82, 0.06, 0.08);
   const tileStackGeo = new THREE.BoxGeometry(0.08, 0.1, 0.06);
   const tileMat = new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.45 });
-
-  for (let i = 0; i < 4; i++) {
-    const rack = new THREE.Mesh(rackGeo, woodLightMat);
-    const angle = (i * Math.PI) / 2;
-    const rackR = OKEY_TABLE.width / 2 - 0.38; // masa boyutundan (2.8 m -> 1.02)
-    rack.position.set(Math.sin(angle) * rackR, OKEY_TABLE.height + 0.055, Math.cos(angle) * rackR);
-    rack.rotation.y = angle;
-    okeyDecorGroup.add(rack);
-  }
-
-  for (let i = -1; i <= 1; i++) {
-    const stack = new THREE.Mesh(tileStackGeo, tileMat);
-    stack.position.set(i * 0.16, OKEY_TABLE.height + 0.07, 0);
-    okeyDecorGroup.add(stack);
-  }
-
-  // 4 Sandalye (paylaşılan geometriler)
   const seatGeo = new THREE.BoxGeometry(0.56, 0.08, 0.56);
   const backGeo = new THREE.BoxGeometry(0.56, 0.52, 0.08);
   const chairLegGeo = new THREE.BoxGeometry(0.07, 0.44, 0.07);
 
-  for (const s of SEATS) {
-    const chair = new THREE.Group();
-    chair.position.set(s.x, 0, s.z);
-    chair.rotation.y = s.ry;
+  const okeyDecorGroups = new Map();
 
-    const cushion = new THREE.Mesh(seatGeo, woodLightMat);
-    cushion.position.y = 0.44;
-    cushion.castShadow = true;
-    cushion.receiveShadow = true;
-    chair.add(cushion);
+  for (const tbl of OKEY_TABLES) {
+    const tableGroup = new THREE.Group();
+    tableGroup.position.set(tbl.x, 0, tbl.z);
+    scene.add(tableGroup);
 
-    // Sırtlık oyuncunun arkasında (-Z) durur
-    const back = new THREE.Mesh(backGeo, woodDarkMat);
-    back.position.set(0, 0.72, -0.24);
-    back.castShadow = true;
-    chair.add(back);
+    const tableBase = new THREE.Mesh(tableBaseGeo, woodDarkMat);
+    tableBase.position.y = tbl.height - 0.07;
+    tableBase.castShadow = true;
+    tableBase.receiveShadow = true;
+    tableGroup.add(tableBase);
 
-    for (const cx of [-0.22, 0.22]) {
-      for (const cz of [-0.22, 0.22]) {
-        const cLeg = new THREE.Mesh(chairLegGeo, woodDarkMat);
-        cLeg.position.set(cx, 0.22, cz);
-        cLeg.castShadow = true;
-        chair.add(cLeg);
+    const feltTop = new THREE.Mesh(feltTopGeo, feltMat);
+    feltTop.position.y = tbl.height + 0.01;
+    feltTop.receiveShadow = true;
+    tableGroup.add(feltTop);
+
+    const legOffset = tbl.width / 2 - 0.2;
+    for (const lx of [-legOffset, legOffset]) {
+      for (const lz of [-legOffset, legOffset]) {
+        const leg = new THREE.Mesh(tableLegGeo, woodDarkMat);
+        leg.position.set(lx, (tbl.height - 0.12) / 2, lz);
+        leg.castShadow = true;
+        tableGroup.add(leg);
       }
     }
 
-    scene.add(chair);
+    // Masada dekoratif ıstakalar ve okey taşları (aktif oyunda gizlenir)
+    const okeyDecorGroup = new THREE.Group();
+    tableGroup.add(okeyDecorGroup);
+    okeyDecorGroups.set(tbl.id, okeyDecorGroup);
+
+    for (let i = 0; i < 4; i++) {
+      const rack = new THREE.Mesh(rackGeo, woodLightMat);
+      const angle = (i * Math.PI) / 2;
+      const rackR = tbl.width / 2 - 0.38; // masa boyutundan (2.8 m -> 1.02)
+      rack.position.set(Math.sin(angle) * rackR, tbl.height + 0.055, Math.cos(angle) * rackR);
+      rack.rotation.y = angle;
+      okeyDecorGroup.add(rack);
+    }
+
+    for (let i = -1; i <= 1; i++) {
+      const stack = new THREE.Mesh(tileStackGeo, tileMat);
+      stack.position.set(i * 0.16, tbl.height + 0.07, 0);
+      okeyDecorGroup.add(stack);
+    }
+
+    // Masanın 4 sandalyesi
+    for (const s of tbl.seats) {
+      const chair = new THREE.Group();
+      chair.position.set(s.x, 0, s.z);
+      chair.rotation.y = s.ry;
+
+      const cushion = new THREE.Mesh(seatGeo, woodLightMat);
+      cushion.position.y = 0.44;
+      cushion.castShadow = true;
+      cushion.receiveShadow = true;
+      chair.add(cushion);
+
+      // Sırtlık oyuncunun arkasında (-Z) durur
+      const back = new THREE.Mesh(backGeo, woodDarkMat);
+      back.position.set(0, 0.72, -0.24);
+      back.castShadow = true;
+      chair.add(back);
+
+      for (const cx of [-0.22, 0.22]) {
+        for (const cz of [-0.22, 0.22]) {
+          const cLeg = new THREE.Mesh(chairLegGeo, woodDarkMat);
+          cLeg.position.set(cx, 0.22, cz);
+          cLeg.castShadow = true;
+          chair.add(cLeg);
+        }
+      }
+
+      scene.add(chair);
+    }
   }
 
   // --- Köşede Semaver Tezgâhı (silindir + üstte küçük silindir) ---
@@ -433,8 +436,14 @@ export function buildWorld(scene) {
   addStringLights([-11.2, 4.2, 10.2], [11.2, 4.2, 10.2], 10, 0.85);
 
   return {
-    setOkeyDecorVisible(visible) {
-      okeyDecorGroup.visible = Boolean(visible);
+    setOkeyDecorVisible(tableIdOrVisible, maybeVisible) {
+      if (typeof tableIdOrVisible === 'number') {
+        const group = okeyDecorGroups.get(tableIdOrVisible);
+        if (group) group.visible = Boolean(maybeVisible);
+      } else {
+        const group = okeyDecorGroups.get(0);
+        if (group) group.visible = Boolean(tableIdOrVisible);
+      }
     },
   };
 }

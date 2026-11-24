@@ -24,11 +24,17 @@ pub enum ClientMsg {
         target: String,
     },
     Sit {
+        masa: usize,
         seat: usize,
     },
     Stand,
-    OkeyStart,
-    OkeySync,
+    OkeyStart {
+        masa: usize,
+        takimli: bool,
+    },
+    OkeySync {
+        masa: Option<usize>,
+    },
     Okey {
         hamle: Hamle,
     },
@@ -66,6 +72,12 @@ fn is_false(b: &bool) -> bool {
 }
 
 #[derive(Serialize)]
+pub struct SeatRef {
+    pub masa: usize,
+    pub koltuk: usize,
+}
+
+#[derive(Serialize)]
 pub struct PlayerSnapshot {
     pub id: String,
     pub name: String,
@@ -77,6 +89,8 @@ pub struct PlayerSnapshot {
     #[serde(rename = "teaGiven")]
     pub tea_given: u32,
     pub seat: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub koltuk: Option<SeatRef>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,7 +126,7 @@ pub struct LeftMsg<'a> {
 }
 
 /// JSON metnini güvenli biçimde ayrıştırır; geçersiz/bilinmeyen paketlerde None döner.
-pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
+pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Option<ClientMsg> {
     let value: Value = serde_json::from_str(raw).ok()?;
     let obj = value.as_object()?;
     let msg_type = obj.get("t")?.as_str()?;
@@ -175,17 +189,39 @@ pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
             Some(ClientMsg::Tea { target })
         }
         "sit" => {
-            let seat = parse_seat_index(obj.get("seat")?, seat_count)?;
-            Some(ClientMsg::Sit { seat })
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => 0,
+                Some(v) => parse_index(v, table_count)?,
+            };
+            let seat_val = obj.get("koltuk").or_else(|| obj.get("seat"))?;
+            let seat = parse_index(seat_val, seat_count)?;
+            Some(ClientMsg::Sit { masa, seat })
         }
         "stand" => Some(ClientMsg::Stand),
-        "okey_start" => Some(ClientMsg::OkeyStart),
-        "okey_sync" => Some(ClientMsg::OkeySync),
+        "okey_start" => {
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => 0,
+                Some(v) => parse_index(v, table_count)?,
+            };
+            let takimli = match obj.get("takimli") {
+                None | Some(Value::Null) => false,
+                Some(v) => v.as_bool()?,
+            };
+            Some(ClientMsg::OkeyStart { masa, takimli })
+        }
+        "okey_sync" => {
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_index(v, table_count)?),
+            };
+            Some(ClientMsg::OkeySync { masa })
+        }
         "okey" => {
             let hamle_val = obj.get("hamle")?;
             match serde_json::from_value::<Hamle>(hamle_val.clone()) {
+                // ZamanAsimi yalnız sunucunun iç zamanlayıcı API'sidir; istemciden kabul edilmez.
+                Ok(Hamle::ZamanAsimi) | Err(_) => Some(ClientMsg::OkeyInvalid),
                 Ok(hamle) => Some(ClientMsg::Okey { hamle }),
-                Err(_) => Some(ClientMsg::OkeyInvalid),
             }
         }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
@@ -193,16 +229,78 @@ pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
     }
 }
 
-/// JS Number.isInteger ile uyumlu sandalye dizini doğrulaması
-fn parse_seat_index(val: &Value, seat_count: usize) -> Option<usize> {
+/// JS Number.isInteger ile uyumlu masa/sandalye dizini doğrulaması
+fn parse_index(val: &Value, limit: usize) -> Option<usize> {
     if let Some(i) = val.as_u64() {
         let idx = usize::try_from(i).ok()?;
-        return (idx < seat_count).then_some(idx);
+        return (idx < limit).then_some(idx);
     }
     if let Some(f) = val.as_f64() {
-        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < seat_count as f64 {
+        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < limit as f64 {
             return Some(f as usize);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okey_kural::TasId;
+
+    #[test]
+    fn istemci_zaman_asimi_gonderemez() {
+        let msg = parse_client_msg(r#"{"t":"okey","hamle":"ZamanAsimi"}"#, 4, 4);
+        assert!(matches!(msg, Some(ClientMsg::OkeyInvalid)));
+    }
+
+    #[test]
+    fn diger_okey_hamleleri_ayristirilir() {
+        let soldan_alma = parse_client_msg(r#"{"t":"okey","hamle":"SoldanAlma"}"#, 4, 4);
+        assert!(matches!(
+            soldan_alma,
+            Some(ClientMsg::Okey {
+                hamle: Hamle::SoldanAlma
+            })
+        ));
+
+        let otomatik_ac = parse_client_msg(
+            r#"{"t":"okey","hamle":{"OtomatikAc":{"bloklar":[[1,2,3],[10,11]]}}}"#,
+            4,
+            4,
+        );
+        match otomatik_ac {
+            Some(ClientMsg::Okey {
+                hamle: Hamle::OtomatikAc { bloklar },
+            }) => {
+                assert_eq!(
+                    bloklar,
+                    vec![
+                        vec![TasId(1), TasId(2), TasId(3)],
+                        vec![TasId(10), TasId(11)],
+                    ]
+                );
+            }
+            _ => panic!("OtomatikAc ayrıştırılmalıydı"),
+        }
+
+        let cift_isle = parse_client_msg(
+            r#"{"t":"okey","hamle":{"CiftIsle":{"hedef_oyuncu":2,"taslar":[7,8]}}}"#,
+            4,
+            4,
+        );
+        match cift_isle {
+            Some(ClientMsg::Okey {
+                hamle:
+                    Hamle::CiftIsle {
+                        hedef_oyuncu,
+                        taslar,
+                    },
+            }) => {
+                assert_eq!(hedef_oyuncu, 2);
+                assert_eq!(taslar, [TasId(7), TasId(8)]);
+            }
+            _ => panic!("CiftIsle ayrıştırılmalıydı"),
+        }
+    }
 }

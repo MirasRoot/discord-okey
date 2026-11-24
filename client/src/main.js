@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
-import { INTERACT, OKEY_TABLE, SEATS } from './constants.js';
+import { INTERACT, OKEY_TABLE, OKEY_TABLES } from './constants.js';
 import { bootDiscord, isInDiscord } from './discord.js';
 import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
@@ -45,7 +45,7 @@ const teaFlights = createTeaFlightManager(scene);
 
 // --- Oyun Durumu ---
 const players = new Map(); // id -> oyuncu kaydı
-const seatOccupied = [null, null, null, null];
+const tableSeatsOccupied = OKEY_TABLES.map(() => [null, null, null, null]);
 const seenIds = new Set();
 
 let myId = null;
@@ -61,6 +61,7 @@ let nearestPlayer = null;
 let nearestPlayerDist = Infinity;
 let nearestEmptySeat = null;
 let nearestSeatDist = Infinity;
+let nearestWatchTableId = null;
 let ePrefersSit = false;
 let ePrefersWatch = false;
 
@@ -88,14 +89,14 @@ const camUp = new THREE.Vector3(0, 1, 0);
 let parallaxX = 0;
 let parallaxY = 0;
 
-let table3d = null;
+let tables3d = [];
 
 renderer.domElement.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
   const me = myId ? players.get(myId) : null;
   // Oturmuşken kamera fareyle dönmez; okey nesnesi üstünde de kamera sürüklemesi başlamaz
   if (me && me.seat !== null) return;
-  if (table3d && table3d.pick(e.clientX, e.clientY) !== null) return;
+  if (tables3d.some((t) => t.pick(e.clientX, e.clientY) !== null)) return;
   isDragging = true;
   lastMouseX = e.clientX;
   lastMouseY = e.clientY;
@@ -144,12 +145,28 @@ window.addEventListener('resize', () => {
 window.addEventListener('blur', () => {
   keys.clear();
   isDragging = false;
-  table3d?.cancelDrag();
+  for (let i = 0; i < tables3d.length; i++) tables3d[i].cancelDrag();
 });
+
+function extractSeatInfo(sp) {
+  if (sp && sp.koltuk && Number.isInteger(sp.koltuk.masa) && Number.isInteger(sp.koltuk.koltuk)) {
+    const m = sp.koltuk.masa;
+    const s = sp.koltuk.koltuk;
+    if (m >= 0 && m < OKEY_TABLES.length && s >= 0 && s < 4) {
+      return { tableId: m, seat: s };
+    }
+  }
+  if (sp && Number.isInteger(sp.seat) && sp.seat >= 0 && sp.seat < 4) {
+    const m = Number.isInteger(sp.masa) && sp.masa >= 0 && sp.masa < OKEY_TABLES.length ? sp.masa : 0;
+    return { tableId: m, seat: sp.seat };
+  }
+  return { tableId: null, seat: null };
+}
 
 // --- Oyuncu Yönetimi ---
 function addPlayer(data) {
   const isAway = Boolean(data.away);
+  const seatInfo = extractSeatInfo(data);
   const avatar = createAvatar({
     name: data.name,
     color: data.color,
@@ -165,7 +182,8 @@ function addPlayer(data) {
     name: data.name,
     color: data.color,
     teaGiven: data.teaGiven || 0,
-    seat: data.seat ?? null,
+    tableId: seatInfo.tableId,
+    seat: seatInfo.seat,
     away: isAway,
     anim: data.anim || 'idle',
     x: data.x,
@@ -193,7 +211,9 @@ function clearAllPlayers() {
   for (const id of Array.from(players.keys())) {
     removePlayer(id);
   }
-  seatOccupied.fill(null);
+  for (let t = 0; t < tableSeatsOccupied.length; t++) {
+    tableSeatsOccupied[t].fill(null);
+  }
   seatedCount = 0;
 }
 
@@ -276,12 +296,15 @@ const okeyUI = createOkeyUI({
   onStand: () => net.send({ t: 'stand' }),
 });
 
-table3d = createOkeyTable3D({
-  scene,
-  camera,
-  domElement: renderer.domElement,
-  onIntent: (intent) => okeyUI.handleIntent(intent),
-});
+tables3d = OKEY_TABLES.map((table) =>
+  createOkeyTable3D({
+    scene,
+    camera,
+    domElement: renderer.domElement,
+    table,
+    onIntent: (intent) => okeyUI.handleIntent(intent, table.id),
+  })
+);
 
 window.addEventListener('focus', () => {
   if (joined) okeyUI.requestSync();
@@ -295,15 +318,18 @@ document.addEventListener('visibilitychange', () => {
 
 function syncOkeySeats() {
   const me = myId ? players.get(myId) : null;
-  const seats = seatOccupied.map((pid) => {
-    if (!pid) return null;
-    const p = players.get(pid);
-    return p ? { id: p.id, name: p.name, color: p.color, away: Boolean(p.away) } : null;
-  });
-  okeyUI.syncTable({
+  const tableSeats = tableSeatsOccupied.map((occ) =>
+    occ.map((pid) => {
+      if (!pid) return null;
+      const p = players.get(pid);
+      return p ? { id: p.id, name: p.name, color: p.color, away: Boolean(p.away) } : null;
+    })
+  );
+  okeyUI.syncTables({
     myId,
+    myTableId: me ? me.tableId : null,
     mySeat: me ? me.seat : null,
-    seats,
+    tableSeats,
   });
 }
 
@@ -366,15 +392,18 @@ function handleServerMessage(msg) {
 
   if (msg.t === 'state' && Array.isArray(msg.players)) {
     seenIds.clear();
-    seatOccupied.fill(null);
+    for (let t = 0; t < tableSeatsOccupied.length; t++) {
+      tableSeatsOccupied[t].fill(null);
+    }
     seatedCount = 0;
 
     for (let i = 0; i < msg.players.length; i++) {
       const sp = msg.players[i];
       seenIds.add(sp.id);
 
-      if (Number.isInteger(sp.seat) && sp.seat >= 0 && sp.seat < SEATS.length) {
-        seatOccupied[sp.seat] = sp.id;
+      const seatInfo = extractSeatInfo(sp);
+      if (seatInfo.tableId !== null && seatInfo.seat !== null) {
+        tableSeatsOccupied[seatInfo.tableId][seatInfo.seat] = sp.id;
         seatedCount += 1;
       }
 
@@ -388,8 +417,9 @@ function handleServerMessage(msg) {
         me.away = Boolean(sp.away);
 
         // Oturma/kalkma durumu sunucudan senkronlanır
-        if (sp.seat !== me.seat) {
-          me.seat = sp.seat ?? null;
+        if (seatInfo.tableId !== me.tableId || seatInfo.seat !== me.seat) {
+          me.tableId = seatInfo.tableId;
+          me.seat = seatInfo.seat;
           me.x = sp.x;
           me.z = sp.z;
           if (me.seat !== null) {
@@ -409,7 +439,8 @@ function handleServerMessage(msg) {
       } else {
         remote.name = sp.name;
         remote.teaGiven = sp.teaGiven || 0;
-        remote.seat = sp.seat ?? null;
+        remote.tableId = seatInfo.tableId;
+        remote.seat = seatInfo.seat;
         remote.away = Boolean(sp.away);
         remote.anim = sp.anim || 'idle';
 
@@ -439,8 +470,10 @@ function handleServerMessage(msg) {
 
   if (msg.t === 'left') {
     removePlayer(msg.id);
-    for (let i = 0; i < seatOccupied.length; i++) {
-      if (seatOccupied[i] === msg.id) seatOccupied[i] = null;
+    for (let t = 0; t < tableSeatsOccupied.length; t++) {
+      for (let i = 0; i < tableSeatsOccupied[t].length; i++) {
+        if (tableSeatsOccupied[t][i] === msg.id) tableSeatsOccupied[t][i] = null;
+      }
     }
     ui.setPlayerCount(players.size);
     syncOkeySeats();
@@ -519,7 +552,7 @@ window.addEventListener('keydown', (e) => {
     if (e.code === 'Escape' && okeyUI.closeModal()) {
       return;
     }
-    if (e.code === 'Escape' && table3d && table3d.cancelDrag()) {
+    if (e.code === 'Escape' && tables3d.some((t) => t.cancelDrag())) {
       return;
     }
     if (e.code === 'Escape' && okeyUI.hasSelection()) {
@@ -531,7 +564,7 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (me.seat !== null) {
-      if (e.code === 'KeyQ' && okeyUI.hasActiveGame()) return;
+      if (e.code === 'KeyQ' && okeyUI.hasActiveGame(me.tableId)) return;
       if (e.code === 'Escape') {
         okeyUI.requestStand();
       } else {
@@ -542,12 +575,12 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyE') {
-    if (me.seat === null && ePrefersWatch) {
-      okeyUI.setSpectating(true);
+    if (me.seat === null && ePrefersWatch && nearestWatchTableId !== null) {
+      okeyUI.setSpectating(true, nearestWatchTableId);
       return;
     }
     if (me.seat === null && ePrefersSit && nearestEmptySeat) {
-      net.send({ t: 'sit', seat: nearestEmptySeat.index });
+      net.send({ t: 'sit', masa: nearestEmptySeat.tableId, seat: nearestEmptySeat.index });
       return;
     }
     if (nearestPlayer && nearestPlayerDist <= INTERACT.TEA_RANGE) {
@@ -653,6 +686,7 @@ function updateInteractions(me) {
   nearestPlayerDist = Infinity;
   nearestEmptySeat = null;
   nearestSeatDist = Infinity;
+  nearestWatchTableId = null;
   ePrefersSit = false;
   ePrefersWatch = false;
 
@@ -691,11 +725,12 @@ function updateInteractions(me) {
     return;
   }
 
-  const tableDist = Math.hypot(OKEY_TABLE.x - me.x, OKEY_TABLE.z - me.z);
-
-  // İzleyici uzaklaşırsa izleme ekranı otomatik kapanır
+  // İzleyici izlediği masadan uzaklaşırsa izleme ekranı otomatik kapanır
   if (okeyUI.isSpectating()) {
-    if (!okeyUI.hasActiveGame() || tableDist > INTERACT.WATCH_RANGE + 1.5) {
+    const specTableId = okeyUI.getSpectatingTableId();
+    const specTable = OKEY_TABLES[specTableId];
+    const specDist = specTable ? Math.hypot(specTable.x - me.x, specTable.z - me.z) : Infinity;
+    if (!specTable || !okeyUI.hasActiveGame(specTableId) || specDist > INTERACT.WATCH_RANGE + 1.5) {
       okeyUI.setSpectating(false);
     } else {
       ui.setHint('');
@@ -703,18 +738,34 @@ function updateInteractions(me) {
     }
   }
 
-  // En yakın boş sandalyeyi bul (<= 2.5 birim)
-  for (let i = 0; i < SEATS.length; i++) {
-    if (seatOccupied[i] !== null) continue;
-    const s = SEATS[i];
-    const d = Math.hypot(s.x - me.x, s.z - me.z);
-    if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
-      nearestSeatDist = d;
-      nearestEmptySeat = s;
+  // Tüm masalardaki en yakın boş sandalyeyi bul (<= 2.5 birim)
+  for (let ti = 0; ti < OKEY_TABLES.length; ti++) {
+    const tbl = OKEY_TABLES[ti];
+    const occ = tableSeatsOccupied[ti];
+    for (let si = 0; si < tbl.seats.length; si++) {
+      if (occ[si] !== null) continue;
+      const s = tbl.seats[si];
+      const d = Math.hypot(s.x - me.x, s.z - me.z);
+      if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
+        nearestSeatDist = d;
+        nearestEmptySeat = s;
+      }
     }
   }
 
-  const canWatch = okeyUI.hasActiveGame() && tableDist <= INTERACT.WATCH_RANGE;
+  // İzlenebilir en yakın aktif masayı bul
+  let nearestWatchDist = Infinity;
+  for (let ti = 0; ti < OKEY_TABLES.length; ti++) {
+    if (!okeyUI.hasActiveGame(ti)) continue;
+    const tbl = OKEY_TABLES[ti];
+    const d = Math.hypot(tbl.x - me.x, tbl.z - me.z);
+    if (d <= INTERACT.WATCH_RANGE && d < nearestWatchDist) {
+      nearestWatchDist = d;
+      nearestWatchTableId = ti;
+    }
+  }
+
+  const canWatch = nearestWatchTableId !== null;
   ePrefersWatch = canWatch && nearestEmptySeat === null;
   ePrefersSit =
     !ePrefersWatch &&
@@ -759,7 +810,7 @@ function updateCamera(me, dt) {
     // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)
     targetFov = 62;
     // En-boy oranına göre kadraj: ıstaka altta, deste+gösterge ortada, iki atık yığını görünür
-    getSeatedCameraPose(me.seat, seatedCamPos, seatedLookAt, camera.aspect);
+    getSeatedCameraPose(me.seat, seatedCamPos, seatedLookAt, camera.aspect, me.tableId ?? 0);
     camForward.subVectors(seatedLookAt, seatedCamPos).normalize();
     camRight.crossVectors(camForward, camUp).normalize();
     desiredCamPos.copy(seatedCamPos).addScaledVector(camRight, parallaxX * 0.025);
@@ -768,10 +819,12 @@ function updateCamera(me, dt) {
     camera.position.lerp(desiredCamPos, damp);
     camTarget.lerp(seatedLookAt, damp);
   } else if (okeyUI.isSpectating()) {
-    // İzleyici kamerası: masaya ~45° yukarıdan bakar
+    // İzleyici kamerası: izlenen masaya ~45° yukarıdan bakar
+    const specTableId = okeyUI.getSpectatingTableId();
+    const specTable = OKEY_TABLES[specTableId] || OKEY_TABLE;
     const specPitch = Math.PI / 4;
-    const specDist = OKEY_TABLE.width * 1.5; // masa boyutuyla ölçeklenir (2.2 m -> 3.3)
-    desiredLookAt.set(OKEY_TABLE.x, TABLE_Y, OKEY_TABLE.z);
+    const specDist = specTable.width * 1.5; // masa boyutuyla ölçeklenir (2.2 m -> 3.3)
+    desiredLookAt.set(specTable.x, TABLE_Y, specTable.z);
     camTarget.lerp(desiredLookAt, damp);
     const specHoriz = Math.cos(specPitch) * specDist;
     desiredCamPos.set(
@@ -834,11 +887,14 @@ function animate(now) {
 
   updateInteractions(me);
 
-  const okeyVm = okeyUI.buildViewModel();
-  world.setOkeyDecorVisible(!okeyVm.hasActiveGame);
-  if (table3d) {
-    table3d.setSeatedView(Boolean(me && me.seat !== null));
-    table3d.update(okeyVm, dt);
+  for (let i = 0; i < OKEY_TABLES.length; i++) {
+    const okeyVm = okeyUI.buildViewModel(i);
+    world.setOkeyDecorVisible(i, !okeyVm.hasActiveGame);
+    const t3d = tables3d[i];
+    if (t3d) {
+      t3d.setSeatedView(Boolean(me && me.seat !== null && me.tableId === i));
+      t3d.update(okeyVm, dt);
+    }
   }
 
   teaFlights.update(dt, getAvatarById);

@@ -8,7 +8,7 @@ function soundLabel() {
 
 export function createOkeyHUD({ onIntent }) {
   const hudEl = document.getElementById('okey-hud');
-  let lastVersion = -1;
+  let lastHudKey = '';
 
   function emit(intent) {
     onIntent?.(intent);
@@ -28,16 +28,17 @@ export function createOkeyHUD({ onIntent }) {
   function update(vm) {
     if (!hudEl) return;
     if (!vm) {
-      if (lastVersion !== -2) {
-        lastVersion = -2;
+      if (lastHudKey !== 'empty') {
+        lastHudKey = 'empty';
         hudEl.className = 'hidden';
         hudEl.replaceChildren();
       }
       return;
     }
 
-    if (vm.version === lastVersion) return;
-    lastVersion = vm.version;
+    const hudKey = `${vm.tableId ?? 0}:${vm.version}`;
+    if (hudKey === lastHudKey) return;
+    lastHudKey = hudKey;
 
     const visible = vm.phase === 'game' || vm.phase === 'spectate';
     if (!visible) {
@@ -66,7 +67,9 @@ export function createOkeyHUD({ onIntent }) {
 
     const infoSpan = document.createElement('span');
     infoSpan.className = 'okey-hud-info';
-    infoSpan.textContent = `${vm.roundText} · Okey: ${vm.okeyText}`;
+    const tableTag = `Masa ${(vm.tableId ?? 0) + 1}`;
+    const teamTag = vm.takimli ? ' · Takımlı' : '';
+    infoSpan.textContent = `${tableTag}${teamTag} · ${vm.roundText} · Okey: ${vm.okeyText}`;
     meta.appendChild(infoSpan);
 
     if (vm.hasScorebook) {
@@ -110,7 +113,8 @@ export function createOkeyHUD({ onIntent }) {
 
       const gTitle = document.createElement('div');
       gTitle.className = 'okey-gameover-title';
-      gTitle.textContent = `🏆 5 El Tamamlandı — Kazanan: ${vm.gameOver.winnerName}`;
+      const elCount = vm.gameOver.elSayisi || 5;
+      gTitle.textContent = `🏆 ${elCount} El Tamamlandı — Kazanan: ${vm.gameOver.winnerName}`;
       card.appendChild(gTitle);
 
       const ranks = document.createElement('div');
@@ -125,11 +129,31 @@ export function createOkeyHUD({ onIntent }) {
       card.appendChild(ranks);
 
       if (vm.gameOver.canRestart) {
-        card.appendChild(
+        const restartControls = document.createElement('div');
+        restartControls.className = 'okey-btn-group';
+
+        const soloBtn = makeBtn(
+          'Takımsız',
+          vm.selectedTakimli ? 'okey-btn' : 'okey-btn okey-btn-gold',
+          () => emit({ type: 'setTakimli', takimli: false })
+        );
+        soloBtn.setAttribute('aria-pressed', vm.selectedTakimli ? 'false' : 'true');
+        restartControls.appendChild(soloBtn);
+
+        const teamBtn = makeBtn(
+          'Takımlı',
+          vm.selectedTakimli ? 'okey-btn okey-btn-gold' : 'okey-btn',
+          () => emit({ type: 'setTakimli', takimli: true })
+        );
+        teamBtn.setAttribute('aria-pressed', vm.selectedTakimli ? 'true' : 'false');
+        restartControls.appendChild(teamBtn);
+
+        restartControls.appendChild(
           makeBtn('Yeni Oyun Başlat', 'okey-btn okey-btn-primary', () =>
             emit({ type: 'restartGame' })
           )
         );
+        card.appendChild(restartControls);
       }
 
       hudEl.appendChild(card);

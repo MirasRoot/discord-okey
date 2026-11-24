@@ -98,7 +98,8 @@ function drawSeatNameplate(canvas, ctx, seat) {
   ctx.clearRect(0, 0, w, h);
   if (!seat || !seat.occupied) return;
 
-  const baseName = seat.isMine ? `${seat.name} (Sen)` : seat.name;
+  const teamTag = seat.team ? ` (${seat.team})` : '';
+  const baseName = seat.isMine ? `${seat.name}${teamTag} (Sen)` : `${seat.name}${teamTag}`;
   const awayTag = seat.away ? ' (uzakta)' : '';
   const openTag =
     seat.openType === 'Cift' ? ' · Çift' : seat.openType === 'SeriVeyaPer' ? ' · Açık' : '';
@@ -258,9 +259,10 @@ function createLabelSprite(text, { bg = 'rgba(20, 42, 28, 0.85)', fg = '#fff6d2'
   return { sprite, tex, mat };
 }
 
-export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
+export function createOkeyTable3D({ scene, camera, domElement, onIntent, table = OKEY_TABLE }) {
+  const tablePos = table || OKEY_TABLE;
   const group = new THREE.Group();
-  group.position.set(OKEY_TABLE.x, TABLE_Y, OKEY_TABLE.z);
+  group.position.set(tablePos.x, TABLE_Y, tablePos.z);
   group.visible = false;
   scene.add(group);
 
@@ -280,7 +282,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   // Menzil 2.5 m: ışık masa ve ıstakalarda kalır, zemine/sandalyelere ulaşmaz (dünyanın geri kalanı aynı)
   // Kalıcı olarak scene'de kalır; oyun yokken intensity = 0, castShadow sabit (shader derleme takılması yok)
   const lamp = new THREE.SpotLight(0xffd6a0, 0, 2.5, 0.7, 0.75, 2);
-  lamp.position.set(OKEY_TABLE.x, TABLE_Y + 1.75, OKEY_TABLE.z + 0.05);
+  lamp.position.set(tablePos.x, TABLE_Y + 1.75, tablePos.z + 0.05);
   lamp.castShadow = true;
   lamp.shadow.mapSize.set(1024, 1024);
   lamp.shadow.camera.near = 0.6;
@@ -288,7 +290,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
   lamp.shadow.bias = -0.0004;
   lamp.shadow.normalBias = 0.006;
   const lampTarget = new THREE.Object3D();
-  lampTarget.position.set(OKEY_TABLE.x, TABLE_Y, OKEY_TABLE.z);
+  lampTarget.position.set(tablePos.x, TABLE_Y, tablePos.z);
   scene.add(lamp);
   scene.add(lampTarget);
   lamp.target = lampTarget;
@@ -1883,7 +1885,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent }) {
 
       // Otururken kendi isim etiketim kameranın tam önünü kapatmasın diye gizlenir
       node.nameSprite.visible = !isMinePlaying && seat.occupied;
-      const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}`;
+      const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.team || ''}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}`;
       if (nameSig !== node.lastNameSig) {
         node.lastNameSig = nameSig;
         drawSeatNameplate(node.nameCanvas, node.nameCtx, seat);

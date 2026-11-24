@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import { OKEY_TABLE, SEATS } from './constants.js';
+import { OKEY_TABLE, OKEY_TABLES, SEATS } from './constants.js';
 
 // Masa ve taş boyut sabitleri (SPEC-M3-masa.md bölüm b)
 export const TABLE_Y = 0.88;
@@ -80,13 +80,21 @@ export function slotPos(index, outVec = new THREE.Vector3()) {
   return outVec.set(x, y, z);
 }
 
-export function seatLocalToWorld(seatIndex, lx, ly, lz, outVec = new THREE.Vector3()) {
+export function seatLocalToWorld(
+  seatIndex,
+  lx,
+  ly,
+  lz,
+  outVec = new THREE.Vector3(),
+  tableId = 0
+) {
+  const table = OKEY_TABLES[tableId] || OKEY_TABLE;
   const theta = seatGroupRotationY(seatIndex);
   const cos = Math.cos(theta);
   const sin = Math.sin(theta);
-  const wx = OKEY_TABLE.x + lx * cos + lz * sin;
+  const wx = table.x + lx * cos + lz * sin;
   const wy = TABLE_Y + ly;
-  const wz = OKEY_TABLE.z - lx * sin + lz * cos;
+  const wz = table.z - lx * sin + lz * cos;
   return outVec.set(wx, wy, wz);
 }
 
@@ -97,18 +105,20 @@ export function getSeatedCameraPose(
   seatIndex,
   outPos = new THREE.Vector3(),
   outLook = new THREE.Vector3(),
-  aspect = 16 / 9
+  aspect = 16 / 9,
+  tableId = 0
 ) {
-  const seat = SEATS[seatIndex];
-  const seatDist = seat ? Math.hypot(seat.x - OKEY_TABLE.x, seat.z - OKEY_TABLE.z) : TABLE_HALF + 0.6;
+  const table = OKEY_TABLES[tableId] || OKEY_TABLE;
+  const seat = table.seats[seatIndex];
+  const seatDist = seat ? Math.hypot(seat.x - table.x, seat.z - table.z) : TABLE_HALF + 0.6;
   const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
   // t=0 -> 16:9, t=1 -> 4:3, daha dar pencerede 2.2'ye kadar uzar
   const t = Math.max(0, Math.min(2.2, (16 / 9 - a) / (16 / 9 - 4 / 3)));
   const camZ = Math.min(seatDist - 0.05, seatDist - 0.22 + t * 0.10) + Math.max(0, t - 1) * 0.12;
   const camY = 0.85 + t * 0.07 + Math.max(0, t - 1) * 0.10;
   const lookZ = 0.28 - Math.min(1, t) * 0.04;
-  seatLocalToWorld(seatIndex, 0, camY, camZ, outPos);
-  seatLocalToWorld(seatIndex, 0, 0, lookZ, outLook);
+  seatLocalToWorld(seatIndex, 0, camY, camZ, outPos, tableId);
+  seatLocalToWorld(seatIndex, 0, 0, lookZ, outLook, tableId);
   return { pos: outPos, look: outLook };
 }
 

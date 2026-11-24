@@ -68,6 +68,7 @@ ok('izleyiciye el sızmıyor', !('el' in (izci.okey?.gorunum || {})) && !izci.ra
 const sizma = P.some((c, i) => P.some((d, j) => j !== i && [...ids[j]].some((x) => c.okey.gorunum.el.some((t) => t.id === x))));
 ok('oyuncuya başkasının eli sızmıyor', !sizma);
 ok('defter geldi', !!P[0].okey?.defter && P[0].okey.defter.el_sayisi === 5, JSON.stringify(P[0].okey?.defter?.el_sayisi));
+ok('masa 0 varsayılan alanları', P[0].okey?.masa === 0 && P[0].okey?.takimli === false, JSON.stringify({ masa: P[0].okey?.masa, takimli: P[0].okey?.takimli }));
 
 const masa = () => P[0].okey.gorunum.masa;
 let sira = masa().sira;
@@ -109,7 +110,7 @@ ok('geri bıraktıktan sonra tekrar soldan alamaz', P[sira].okey.gorunum.soldan_
 let guard = 0;
 while (masa().durum === 'DevamEdiyor' && guard++ < 200) {
   const s = masa().sira; const g = P[s].okey.gorunum;
-  if (g.masa.tur_asamasi === 'Cekme') P[s].hamle('DestedenCek');
+  if (g.masa.tur_asamasi === 'Cekme') P[s].hamle(g.masa.deste_sayisi === 0 ? 'SoldanAlma' : 'DestedenCek');
   else {
     // Okey olmayan bir taş at (okey = gösterge+1; Normal{renk,sayi} ile masa.okey aynı şekilde serileşir).
     const okeyMu = (x) => x.tas?.Normal && x.tas.Normal.renk === g.masa.okey.renk && x.tas.Normal.sayi === g.masa.okey.sayi;
@@ -122,13 +123,14 @@ while (masa().durum === 'DevamEdiyor' && guard++ < 200) {
 }
 await sleep(300);
 ok('el bitti', masa().durum !== 'DevamEdiyor', JSON.stringify(masa().durum));
-// GDD 6.7: deste biterse el sayılmaz, aynı dağıtıcı yeniden dağıtır.
+// V1 (11-24): deste biterse puan yazılır (açmayan 202, açan kalan taş), dağıtıcı döner; el sayısına sayılmaz (teyitsiz).
 const bitisDagitici = masa().dagitici;
 ok('deste bitişi el sayılmaz', P[0].okey.defter.tamamlanan_el === 0 && P[0].okey.defter.el_gecmisi.length === 1, `tamamlanan=${P[0].okey.defter.tamamlanan_el} gecmis=${P[0].okey.defter.el_gecmisi.length}`);
 ok('ceza deftere işlendi', JSON.stringify(P[0].okey.defter.el_gecmisi).includes('SoldanAlamadi'), JSON.stringify(P[0].okey.defter.toplamlar));
+ok('deste bitişi puanı yazıldı', P[0].okey.defter.toplamlar.every((t) => t >= 202), JSON.stringify(P[0].okey.defter.toplamlar));
 for (let i = 0; i < 80 && masa().durum !== 'DevamEdiyor'; i++) await sleep(100);
 ok('yeni el otomatik başladı', masa().durum === 'DevamEdiyor' && P[0].okey.defter.aktif_el_no === 1, `aktif=${P[0].okey.defter.aktif_el_no}`);
-ok('aynı dağıtıcı yeniden dağıttı', masa().dagitici === bitisDagitici, `${bitisDagitici} -> ${masa().dagitici}`);
+ok('dağıtıcı döndü', masa().dagitici !== bitisDagitici, `${bitisDagitici} -> ${masa().dagitici}`);
 ok('yeni elde dağıtım yeni', P.map((c) => c.okey.gorunum.el.length).sort().join(',') === '21,21,21,22');
 
 // Yeni bağlanan izleyici anında durum alır
@@ -164,9 +166,126 @@ P[2] = ikinci;
 
 // Oyun sürerken kalkma → iptal
 P[3].send({ t: 'stand' }); await sleep(300);
-ok('kalkınca herkese okey_iptal', [...P, izci, geç].every((c) => c.events.some((e) => e.t === 'okey_iptal')));
+ok('kalkınca herkese okey_iptal', [...P, izci, geç].every((c) => c.events.some((e) => e.t === 'okey_iptal' && e.masa === 0)));
 
+// Masa 0 koltuklarını boşalt ve ilk faz istemcilerini kapat
+for (const c of [P[0], P[1], P[2]]) c.send({ t: 'stand' });
+await sleep(250);
 for (const c of [...P, izci, geç]) c.ws.close();
+await sleep(250);
+
+// --- Faz 2: İki masa eşzamanlı oyun (8 istemci) + takımlı başlatma ---
+const M0 = [client('M0_A'), client('M0_B'), client('M0_C'), client('M0_D')];
+const M1 = [client('M1_A'), client('M1_B'), client('M1_C'), client('M1_D')];
+const izci2 = client('Izci2');
+await Promise.all([...M0, ...M1, izci2].map((c) => c.ready));
+await sleep(400);
+
+// Masa 0 (0, -2) ve Masa 1 (-8, -2) sandalyelerine yürüyüş yolları (çarpışma kutularından kaçınır)
+const YOL_M0 = [
+  [[-3.8, 1.5], [-3.8, -4.9], [0, -4.9]],
+  [[-2.9, 1.5], [-2.9, -2.0]],
+  [[0, 0.9]],
+  [[2.9, 1.5], [2.9, -2.0]],
+];
+const YOL_M1 = [
+  [[-5.0, 2.0], [-5.0, -4.9], [-8.0, -4.9]],
+  [[-8.0, 2.0], [-10.9, 2.0], [-10.9, -2.0]],
+  [[-8.0, 2.0], [-8.0, 0.9]],
+  [[-5.1, 2.0], [-5.1, -2.0]],
+];
+await Promise.all([
+  ...M0.map(async (c, i) => { for (const [x, z] of YOL_M0[i]) await c.walk(x, z); }),
+  ...M1.map(async (c, i) => { for (const [x, z] of YOL_M1[i]) await c.walk(x, z); }),
+  izci2.walk(-4.0, 2.0),
+]);
+await sleep(200);
+
+for (let i = 0; i < 4; i++) {
+  M0[i].send({ t: 'sit', masa: 0, seat: i });
+  M1[i].send({ t: 'sit', masa: 1, seat: i });
+  await sleep(150);
+}
+await sleep(250);
+ok(
+  'iki masa 8 koltuk dolu',
+  M0.every((c, i) => c.me()?.koltuk?.masa === 0 && c.me()?.koltuk?.koltuk === i && c.me()?.seat === i) &&
+    M1.every((c, i) => c.me()?.koltuk?.masa === 1 && c.me()?.koltuk?.koltuk === i && c.me()?.seat === i),
+  JSON.stringify({ m0: M0.map((c) => c.me()?.koltuk), m1: M1.map((c) => c.me()?.koltuk) })
+);
+
+// Başka masanın 1. sandalyesi diğer masayı başlatamaz
+M0[0].send({ t: 'okey_start', masa: 1, takimli: true }); await sleep(250);
+ok('farklı masayı başlatma reddi', M0[0].errs().some((e) => e.masa === 1) && !M1[0].okey);
+
+// Masa 0 takımsız, Masa 1 takımlı eşzamanlı başlatılır
+M0[0].send({ t: 'okey_start', masa: 0, takimli: false });
+M1[0].send({ t: 'okey_start', masa: 1, takimli: true });
+await sleep(450);
+
+ok(
+  'masa 0 takımsız başladı',
+  M0.every((c) => c.okey?.rol === 'oyuncu' && c.okey?.masa === 0 && c.okey?.takimli === false && c.okey?.defter?.takimli === false)
+);
+ok(
+  'masa 1 takımlı başladı',
+  M1.every((c) => c.okey?.rol === 'oyuncu' && c.okey?.masa === 1 && c.okey?.takimli === true && c.okey?.defter?.takimli === true)
+);
+ok(
+  'izleyici iki masayı da görür',
+  izci2.events.some((e) => e.t === 'okey_durum' && e.rol === 'izleyici' && e.masa === 0 && e.takimli === false) &&
+    izci2.events.some((e) => e.t === 'okey_durum' && e.rol === 'izleyici' && e.masa === 1 && e.takimli === true)
+);
+ok(
+  'masalar arası okey_durum sızmıyor',
+  M0.every((c) => c.events.filter((e) => e.t === 'okey_durum').every((e) => e.masa === 0)) &&
+    M1.every((c) => c.events.filter((e) => e.t === 'okey_durum').every((e) => e.masa === 1))
+);
+
+// Masa 0 hamlesi Masa 1'i etkilemez
+const m1RawBefore = M1.map((c) => c.raw.length);
+const m1SiraBefore = M1[0].okey.gorunum.masa.sira;
+const m0Sira = M0[0].okey.gorunum.masa.sira;
+const m0At = M0[m0Sira].okey.gorunum.el.find((t) => t.tas !== 'SahteOkey') || M0[m0Sira].okey.gorunum.el[0];
+M0[m0Sira].hamle({ At: { tas: m0At.id } });
+await sleep(300);
+ok(
+  'masa 0 hamlesi yalnız masa 0ı ilerletir',
+  M0[0].okey.gorunum.masa.sira === (m0Sira + 1) % 4 &&
+    M1[0].okey.gorunum.masa.sira === m1SiraBefore &&
+    M1.every((c, i) => c.raw.length === m1RawBefore[i])
+);
+
+// Masa 1 hamlesi Masa 0'ı etkilemez
+const m0RawBefore = M0.map((c) => c.raw.length);
+const m0SiraAfter = M0[0].okey.gorunum.masa.sira;
+const m1Sira = M1[0].okey.gorunum.masa.sira;
+const m1At = M1[m1Sira].okey.gorunum.el.find((t) => t.tas !== 'SahteOkey') || M1[m1Sira].okey.gorunum.el[0];
+M1[m1Sira].hamle({ At: { tas: m1At.id } });
+await sleep(300);
+ok(
+  'masa 1 hamlesi yalnız masa 1i ilerletir',
+  M1[0].okey.gorunum.masa.sira === (m1Sira + 1) % 4 &&
+    M0[0].okey.gorunum.masa.sira === m0SiraAfter &&
+    M0.every((c, i) => c.raw.length === m0RawBefore[i])
+);
+
+// Masa 0 iptal edilirse Masa 1 oynamaya devam eder
+M0[0].send({ t: 'stand' });
+await sleep(300);
+const m1Next = M1[0].okey.gorunum.masa.sira;
+M1[m1Next].hamle('DestedenCek');
+await sleep(300);
+ok(
+  'masa 0 iptali masa 1i bozmaz',
+  M0.every((c) => c.events.some((e) => e.t === 'okey_iptal' && e.masa === 0)) &&
+    M1.every((c) => !c.events.some((e) => e.t === 'okey_iptal')) &&
+    M1[m1Next].okey.gorunum.masa.tur_asamasi === 'Oynama'
+);
+
+for (const c of [...M0, ...M1]) c.send({ t: 'stand' });
+await sleep(200);
+for (const c of [...M0, ...M1, izci2]) c.ws.close();
 await sleep(200);
 console.log(results.join('\n'));
 const fails = results.filter((r) => r.startsWith('KALDI')).length;

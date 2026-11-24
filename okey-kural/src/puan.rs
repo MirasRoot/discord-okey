@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hata::KuralHatasi;
 use crate::oyun::{
-    sagdaki, AcilisTuru, Bitis, BitisTuru, Ceza, El, ElDurumu, Hamle, Olay, OYUNCU_SAYISI,
+    sagdaki, takim_arkadasi, AcilisTuru, Bitis, BitisTuru, Ceza, El, ElDurumu, Hamle, Olay,
+    OYUNCU_SAYISI,
 };
 use crate::tas::{FizikselTas, TasDegeri};
 
@@ -32,13 +33,22 @@ pub fn el_ham_puanlari(el: &El) -> [i32; OYUNCU_SAYISI] {
     match el.durum() {
         ElDurumu::DevamEdiyor | ElDurumu::Bitti(Bitis::DortCiftIptal) => puanlar,
         ElDurumu::Bitti(Bitis::DesteBitti) => {
-            for (o, el_taslari) in el.eller().iter().enumerate() {
-                let okey_sayisi = el_taslari.iter().filter(|ft| ft.tas.okey_mi(okey)).count();
-                puanlar[o] = (okey_sayisi as i32) * 101;
+            for o in 0..OYUNCU_SAYISI {
+                puanlar[o] = match el.acilislar()[o] {
+                    AcilisTuru::Acilmadi => 202,
+                    AcilisTuru::SeriVeyaPer | AcilisTuru::Cift => {
+                        el_kalan_puani(&el.eller()[o], okey)
+                    }
+                };
             }
             puanlar
         }
         ElDurumu::Bitti(Bitis::OyuncuBitti { kazanan, tur }) => {
+            let es = if el.takimli() {
+                Some(takim_arkadasi(kazanan))
+            } else {
+                None
+            };
             for o in 0..OYUNCU_SAYISI {
                 if o == kazanan {
                     puanlar[o] = match tur {
@@ -46,6 +56,8 @@ pub fn el_ham_puanlari(el: &El) -> [i32; OYUNCU_SAYISI] {
                         BitisTuru::Okeyle | BitisTuru::Ciftle | BitisTuru::Elden => -202,
                         BitisTuru::CiftleOkeyle | BitisTuru::EldenOkeyle => -404,
                     };
+                } else if es == Some(o) {
+                    puanlar[o] = 0;
                 } else {
                     let kalan = el_kalan_puani(&el.eller()[o], okey);
                     let acilis = el.acilislar()[o];
@@ -110,10 +122,28 @@ pub struct ElKaydi {
     pub toplam_puanlar: [i32; OYUNCU_SAYISI],
 }
 
+/// Oyun kurulum ayarları.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OyunAyarlari {
+    pub el_sayisi: usize,
+    pub takimli: bool,
+}
+
+impl Default for OyunAyarlari {
+    fn default() -> Self {
+        Self {
+            el_sayisi: VARSAYILAN_EL_SAYISI,
+            takimli: false,
+        }
+    }
+}
+
 /// Birden fazla elden oluşan tam 101 Okey oyunu ve puan defteri.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Oyun {
     el_sayisi: usize,
+    #[serde(default)]
+    takimli: bool,
     tamamlanan_el_sayisi: usize,
     toplamlar: [i32; OYUNCU_SAYISI],
     el_gecmisi: Vec<ElKaydi>,
@@ -123,15 +153,19 @@ pub struct Oyun {
 }
 
 impl Oyun {
-    /// Belirtilen el sayısıyla (yalnız 3, 5, 7, 9 veya 11) yeni bir oyun başlatır; ilk dağıtıcı rastgele seçilir.
-    pub fn yeni<R: Rng + ?Sized>(rng: &mut R, el_sayisi: usize) -> Result<Self, KuralHatasi> {
-        if !GECERLI_EL_SAYILARI.contains(&el_sayisi) {
-            return Err(KuralHatasi::GecersizElSayisi(el_sayisi));
+    /// Belirtilen ayarlarla (el sayısı 3, 5, 7, 9 veya 11; takımlı/takımsız) yeni bir oyun başlatır.
+    pub fn ayarlarla<R: Rng + ?Sized>(
+        rng: &mut R,
+        ayarlar: OyunAyarlari,
+    ) -> Result<Self, KuralHatasi> {
+        if !GECERLI_EL_SAYILARI.contains(&ayarlar.el_sayisi) {
+            return Err(KuralHatasi::GecersizElSayisi(ayarlar.el_sayisi));
         }
         let ilk_dagitici = rng.gen_range(0..OYUNCU_SAYISI);
-        let ilk_el = El::yeni(rng, ilk_dagitici);
+        let ilk_el = El::yeni_ayarli(rng, ilk_dagitici, ayarlar.takimli);
         Ok(Self {
-            el_sayisi,
+            el_sayisi: ayarlar.el_sayisi,
+            takimli: ayarlar.takimli,
             tamamlanan_el_sayisi: 0,
             toplamlar: [0; OYUNCU_SAYISI],
             el_gecmisi: Vec::new(),
@@ -141,12 +175,24 @@ impl Oyun {
         })
     }
 
+    /// Belirtilen el sayısıyla (yalnız 3, 5, 7, 9 veya 11) yeni bir oyun başlatır; ilk dağıtıcı rastgele seçilir.
+    pub fn yeni<R: Rng + ?Sized>(rng: &mut R, el_sayisi: usize) -> Result<Self, KuralHatasi> {
+        Self::ayarlarla(
+            rng,
+            OyunAyarlari {
+                el_sayisi,
+                takimli: false,
+            },
+        )
+    }
+
     /// Varsayılan el sayısıyla (5) yeni bir oyun başlatır.
     pub fn varsayilan<R: Rng + ?Sized>(rng: &mut R) -> Self {
         let ilk_dagitici = rng.gen_range(0..OYUNCU_SAYISI);
         let ilk_el = El::yeni(rng, ilk_dagitici);
         Self {
             el_sayisi: VARSAYILAN_EL_SAYISI,
+            takimli: false,
             tamamlanan_el_sayisi: 0,
             toplamlar: [0; OYUNCU_SAYISI],
             el_gecmisi: Vec::new(),
@@ -166,6 +212,7 @@ impl Oyun {
         }
         Ok(Self {
             el_sayisi,
+            takimli: false,
             tamamlanan_el_sayisi: 0,
             toplamlar: [0; OYUNCU_SAYISI],
             el_gecmisi: Vec::new(),
@@ -177,6 +224,10 @@ impl Oyun {
 
     pub fn el_sayisi(&self) -> usize {
         self.el_sayisi
+    }
+
+    pub fn takimli(&self) -> bool {
+        self.takimli
     }
 
     pub fn tamamlanan_el_sayisi(&self) -> usize {
@@ -232,7 +283,7 @@ impl Oyun {
         if self.aktif_el.is_some() {
             return Err(KuralHatasi::ElDevamEdiyor);
         }
-        let yeni_el = El::yeni(rng, self.sonraki_dagitici);
+        let yeni_el = El::yeni_ayarli(rng, self.sonraki_dagitici, self.takimli);
         self.aktif_el = Some(yeni_el);
         self.aktif_el.as_ref().ok_or(KuralHatasi::AktifElYok)
     }
@@ -276,16 +327,14 @@ impl Oyun {
             self.toplamlar[i] += p;
         }
 
+        // Her el sonunda (DesteBitti ve DortCiftIptal dahil) dağıtıcı bir sonraki oyuncuya geçer.
+        self.sonraki_dagitici = sagdaki(biten_el.dagitici());
         match bitis {
             Bitis::OyuncuBitti { kazanan, .. } => {
                 self.tamamlanan_el_sayisi += 1;
                 self.son_bitiren = Some(kazanan);
-                self.sonraki_dagitici = sagdaki(biten_el.dagitici());
             }
-            Bitis::DesteBitti | Bitis::DortCiftIptal => {
-                // GDD 6.7: deste biterse (veya iptal olursa) aynı dağıtıcı yeniden dağıtır.
-                self.sonraki_dagitici = biten_el.dagitici();
-            }
+            Bitis::DesteBitti | Bitis::DortCiftIptal => {}
         }
 
         let kayit = ElKaydi {

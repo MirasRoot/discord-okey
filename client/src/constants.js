@@ -1,25 +1,43 @@
-// Harita ve etkileşim sabitleri (server/index.js ile eşleşir)
+// Harita ve etkileşim sabitleri (server-rs/src/world.rs ile eşleşir)
 
 export const MAP_SIZE = 30;
 export const MAP_LIMIT = 14;
 export const PLAYER_RADIUS = 0.42;
 
-export const OKEY_TABLE = {
-  x: 0,
-  z: -2.0,
+const OKEY_TABLE_DIM = {
   width: 2.8,
   depth: 2.8,
   height: 0.85,
 };
 
-// 4 sandalye: sunucuyla aynı konum, yön ve kalkış noktası
-export const SEATS = [
+function buildTableSeats(tableId, tx, tz) {
   // Sıra (kural motoru 0→1→2→3) saat yönünün tersine: sıradaki oyuncu oturanın SAĞINDA.
-  { index: 0, x: 0, z: -4.0, ry: 0, standX: 0, standZ: -4.9 },
-  { index: 1, x: -2.0, z: -2.0, ry: Math.PI / 2, standX: -2.9, standZ: -2.0 },
-  { index: 2, x: 0, z: 0.0, ry: Math.PI, standX: 0, standZ: 0.9 },
-  { index: 3, x: 2.0, z: -2.0, ry: -Math.PI / 2, standX: 2.9, standZ: -2.0 },
+  // server-rs/src/world.rs TABLE_DEFS ile eşleşir.
+  return [
+    { tableId, index: 0, x: tx, z: tz - 2.0, ry: 0, standX: tx, standZ: tz - 2.9 },
+    { tableId, index: 1, x: tx - 2.0, z: tz, ry: Math.PI / 2, standX: tx - 2.9, standZ: tz },
+    { tableId, index: 2, x: tx, z: tz + 2.0, ry: Math.PI, standX: tx, standZ: tz + 2.9 },
+    { tableId, index: 3, x: tx + 2.0, z: tz, ry: -Math.PI / 2, standX: tx + 2.9, standZ: tz },
+  ];
+}
+
+// Okey masaları — server-rs/src/world.rs TABLE_DEFS ile eşleşir (3. masa eklemek tek satır)
+const OKEY_TABLE_COORDS = [
+  { id: 0, x: 0, z: -2.0 },
+  { id: 1, x: -8.0, z: -2.0 },
 ];
+
+export const OKEY_TABLES = OKEY_TABLE_COORDS.map(({ id, x, z }) => ({
+  id,
+  x,
+  z,
+  ...OKEY_TABLE_DIM,
+  seats: buildTableSeats(id, x, z),
+}));
+
+// Geriye uyum takma adları (masa 0)
+export const OKEY_TABLE = OKEY_TABLES[0];
+export const SEATS = OKEY_TABLES[0].seats;
 
 // Köşedeki semaver tezgâhı
 export const SEMAVER_COUNTER = {
@@ -53,9 +71,9 @@ export const TREES = [
   { x: 4.4, z: 12.0, scale: 1.05 },
 ];
 
-// AABB çarpışma kutuları
+// AABB çarpışma kutuları — server-rs/src/world.rs ile eşleşir
 export const BOX_COLLIDERS = [
-  { x: OKEY_TABLE.x, z: OKEY_TABLE.z, halfW: 1.5, halfD: 1.5 },
+  ...OKEY_TABLES.map((t) => ({ x: t.x, z: t.z, halfW: 1.5, halfD: 1.5 })),
   { x: SEMAVER_COUNTER.x, z: SEMAVER_COUNTER.z, halfW: 1.9, halfD: 0.75 },
 ];
 

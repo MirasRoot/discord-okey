@@ -1291,7 +1291,14 @@ fn kur_ve_oyna_normal_veya_okeyle(okeyle_bitir: bool) -> El {
     )
     .unwrap();
     el.uygula(1, Hamle::At { tas: o1_bitis.id }).unwrap();
-    assert!(el.cezalar().is_empty());
+    assert_eq!(
+        el.cezalar(),
+        &[Ceza {
+            oyuncu: 2,
+            tur: CezaTuru::Islenen,
+            puan: 100,
+        }]
+    );
     el
 }
 
@@ -1430,7 +1437,14 @@ fn kur_ve_oyna_ciftle(okeyle_bitir: bool) -> El {
     )
     .unwrap();
     el.uygula(1, Hamle::At { tas: o1_bitis.id }).unwrap();
-    assert!(el.cezalar().is_empty());
+    assert_eq!(
+        el.cezalar(),
+        &[Ceza {
+            oyuncu: 2,
+            tur: CezaTuru::Islenen,
+            puan: 100,
+        }]
+    );
     el
 }
 
@@ -1578,7 +1592,9 @@ fn kur_ve_oyna_elden(okeyle_bitir: bool) -> El {
 
 #[test]
 fn test_10_puanlama_tablosu_tum_satirlar() {
-    // 1) Normal bitiş: biten -101, seri/per x1 (108), çift x2 (18), açmamış 202
+    use okey_kural::puan::el_ham_puanlari;
+
+    // 1) Normal bitiş: ham [202, -101, 108, 18] + oyuncu 2'ye +100 Islenen (Mavi 10)
     let el_norm = kur_ve_oyna_normal_veya_okeyle(false);
     assert_eq!(
         el_norm.durum(),
@@ -1587,9 +1603,10 @@ fn test_10_puanlama_tablosu_tum_satirlar() {
             tur: BitisTuru::Normal
         })
     );
-    assert_eq!(el_puanla(&el_norm), [202, -101, 108, 18]);
+    assert_eq!(el_ham_puanlari(&el_norm), [202, -101, 108, 18]);
+    assert_eq!(el_puanla(&el_norm), [202, -101, 208, 18]);
 
-    // 2) Okeyle bitiş: biten -202, seri/per x2 (216), çift x4 (36), açmamış 404
+    // 2) Okeyle bitiş: ham [404, -202, 216, 36] + oyuncu 2'ye +100 Islenen
     let el_ok = kur_ve_oyna_normal_veya_okeyle(true);
     assert_eq!(
         el_ok.durum(),
@@ -1598,9 +1615,10 @@ fn test_10_puanlama_tablosu_tum_satirlar() {
             tur: BitisTuru::Okeyle
         })
     );
-    assert_eq!(el_puanla(&el_ok), [404, -202, 216, 36]);
+    assert_eq!(el_ham_puanlari(&el_ok), [404, -202, 216, 36]);
+    assert_eq!(el_puanla(&el_ok), [404, -202, 316, 36]);
 
-    // 3) Çiftle bitiş (normal taş): biten -202, seri/per x2 (20), çift x4 (32), açmamış 404
+    // 3) Çiftle bitiş (normal taş): ham [404, -202, 20, 32] + oyuncu 2'ye +100 Islenen
     let el_cift = kur_ve_oyna_ciftle(false);
     assert_eq!(
         el_cift.durum(),
@@ -1609,9 +1627,10 @@ fn test_10_puanlama_tablosu_tum_satirlar() {
             tur: BitisTuru::Ciftle
         })
     );
-    assert_eq!(el_puanla(&el_cift), [404, -202, 20, 32]);
+    assert_eq!(el_ham_puanlari(&el_cift), [404, -202, 20, 32]);
+    assert_eq!(el_puanla(&el_cift), [404, -202, 120, 32]);
 
-    // 4) Çiftle + okeyle: biten -404, seri/per x4 (40), çift x8 (64), açmamış 404
+    // 4) Çiftle + okeyle: ham [404, -404, 40, 64] + oyuncu 2'ye +100 Islenen
     let el_cift_ok = kur_ve_oyna_ciftle(true);
     assert_eq!(
         el_cift_ok.durum(),
@@ -1620,7 +1639,8 @@ fn test_10_puanlama_tablosu_tum_satirlar() {
             tur: BitisTuru::CiftleOkeyle
         })
     );
-    assert_eq!(el_puanla(&el_cift_ok), [404, -404, 40, 64]);
+    assert_eq!(el_ham_puanlari(&el_cift_ok), [404, -404, 40, 64]);
+    assert_eq!(el_puanla(&el_cift_ok), [404, -404, 140, 64]);
 
     // 5) Elden (normal taş): biten -202, herkes 404
     let el_elden = kur_ve_oyna_elden(false);
@@ -1793,8 +1813,14 @@ fn test_11_deste_bitisi() {
     .unwrap();
     assert!(!el.bitti_mi());
 
-    // Sıra oyuncu 1'de, deste boş; soldan almıyor ve DestedenCek diyor -> el puansız biter!
-    let olaylar = el.uygula(1, Hamle::DestedenCek).unwrap();
+    // Sıra oyuncu 1'de, deste boş; DestedenCek hata verir, SoldanAlma eli DesteBitti ile bitirir!
+    assert_eq!(
+        el.uygula(1, Hamle::DestedenCek),
+        Err(KuralHatasi::DesteBos)
+    );
+    assert!(!el.bitti_mi());
+
+    let olaylar = el.uygula(1, Hamle::SoldanAlma).unwrap();
     assert_eq!(el.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
     assert_eq!(
         olaylar,
@@ -1803,14 +1829,14 @@ fn test_11_deste_bitisi() {
         }]
     );
 
-    // Okey tutanlar (0 ve 2) +101, sahte okey tutan (1) ve diğerleri (3) 0!
-    assert_eq!(el_puanla(&el), [101, 0, 101, 0]);
+    // Hiçbir oyuncu açmadığı için DesteBitti puanı herkese 202.
+    assert_eq!(el_puanla(&el), [202, 202, 202, 202]);
 
-    // Oyun içinde kaydedilince aynı dağıtıcı (2) yeniden dağıtır ve el sayacı artmaz.
+    // Oyun içinde kaydedilince dağıtıcı bir sonraki oyuncuya (sagdaki(2) == 3) geçer; el sayacı artmaz.
     let mut oyun = Oyun::bos(5, 2).unwrap();
     oyun.biten_el_kaydet(&el).unwrap();
-    assert_eq!(oyun.toplamlar(), &[101, 0, 101, 0]);
-    assert_eq!(oyun.sonraki_dagitici(), 2);
+    assert_eq!(oyun.toplamlar(), &[202, 202, 202, 202]);
+    assert_eq!(oyun.sonraki_dagitici(), 3);
     assert_eq!(oyun.tamamlanan_el_sayisi(), 0);
 }
 
@@ -2006,22 +2032,19 @@ fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
                 tur: CezaTuru::SoldanAlamadi,
                 puan: 101,
             }),
+            Olay::ElBitti {
+                bitis: Bitis::DesteBitti,
+            },
         ]
     );
-    assert!(!el_bos.bitti_mi());
-    assert_eq!(
-        el_bos.uygula(2, Hamle::SoldanAl),
-        Err(KuralHatasi::SoldanTekrarAlinamaz)
-    );
-    let bitis_ol = el_bos.uygula(2, Hamle::DestedenCek).unwrap();
-    assert_eq!(
-        bitis_ol,
-        vec![Olay::ElBitti {
-            bitis: Bitis::DesteBitti
-        }]
-    );
     assert_eq!(el_bos.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
-    assert_eq!(el_puanla(&el_bos), [0, 0, 101, 0]);
+    assert_eq!(el_bos.uygula(2, Hamle::SoldanAl), Err(KuralHatasi::ElBitti));
+    assert_eq!(
+        el_bos.uygula(2, Hamle::DestedenCek),
+        Err(KuralHatasi::ElBitti)
+    );
+    // Açmayan 202 + oyuncu 2'ye +101 SoldanAlamadi = 303.
+    assert_eq!(el_puanla(&el_bos), [202, 202, 303, 202]);
 
     // 2) Bu turda başka bir işleme yapıldıysa SoldanGeriBirak reddedilir.
     let mut h = Havuz::yeni();

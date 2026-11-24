@@ -50,6 +50,11 @@ pub const fn soldaki(oyuncu: usize) -> usize {
     (oyuncu % OYUNCU_SAYISI + OYUNCU_SAYISI - 1) % OYUNCU_SAYISI
 }
 
+/// Takımlı modda karşıda oturan takım arkadaşının indeksini döndürür: `(oyuncu + 2) mod 4`.
+pub const fn takim_arkadasi(oyuncu: usize) -> usize {
+    (oyuncu % OYUNCU_SAYISI + 2) % OYUNCU_SAYISI
+}
+
 /// Sıradaki oyuncunun tur aşaması.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TurAsamasi {
@@ -93,17 +98,25 @@ pub enum ElDurumu {
     Bitti(Bitis),
 }
 
-/// El içi ceza türleri (+101 puan, kötü).
+/// El içi ceza türleri (+ puan, kötü).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CezaTuru {
-    /// Masadaki bir diziye eklenebilecek taşı atmak.
+    /// Masadaki bir diziye eklenebilecek taşı atmak (+101).
     IslekTasAtma,
-    /// Okey taşını bitiş taşı dışında atmak.
+    /// Okey taşını bitiş taşı dışında atmak (+101).
     OkeyAtma,
-    /// Yetersiz açılış cezası (GDD 6.4 tanımı; v1'de yetersiz açılış reddedilir).
+    /// Yetersiz açılış cezası (GDD 6.4 tanımı; `Hamle::Ac` yetersiz açılışı reddeder).
     YetersizAcilis,
     /// Soldan alınan taşı kullanamayıp geri bırakma cezası (+101).
     SoldanAlamadi,
+    /// Soldan atılan taşın sağdaki oyuncu tarafından kullanılması cezası (değer × 10; gerçek okey hariç).
+    SoldanKullanilan,
+    /// Masadaki dizisine başka bir oyuncu tarafından tek taş işlenmesi cezası (değer × 10; çift işlemede yazılmaz).
+    Islenen,
+    /// `Hamle::OtomatikAc` ile açılış eşiğine ulaşamama cezası (+101).
+    HataliAcma,
+    /// Hamle süresi dolduğunda sıra sahibine yazılan ceza (+202).
+    SureAsimi,
 }
 
 /// Kaydedilmiş bir ceza olayı.
@@ -157,23 +170,34 @@ impl MasaDizisi {
 /// Oyuncunun gönderebileceği hamleler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Hamle {
-    /// Ortadaki kapalı desteden bir taş çek. Deste boşsa el puansız biter.
+    /// Ortadaki kapalı desteden bir taş çek. Deste boşsa `KuralHatasi::DesteBos` döner.
     DestedenCek,
     /// Soldaki oyuncunun son attığı taşı al (aynı turda bir dizide kullanılmak zorunda).
     SoldanAl,
+    /// Deste boşken soldaki taşı almadan pas geç (el `Bitis::DesteBitti` ile biter).
+    SoldanAlma,
     /// Bu turda soldan alınan ve henüz kullanılmamış taşı soldaki atığa geri bırak (+101 ceza).
     ///
     /// Yalnız bu tur başka açma, yeni dizi veya işleme yapılmamışsa geçerlidir;
-    /// ardından oyuncu yalnızca `DestedenCek` yapabilir.
+    /// deste boşsa el `Bitis::DesteBitti` ile biter, değilse oyuncu yalnızca `DestedenCek` yapabilir.
     SoldanGeriBirak,
     /// İlk kez el aç (seri/per ile ≥101 veya ≥5 çift).
     Ac { diziler: Vec<Vec<TasId>> },
+    /// Istakadaki bloklardan geçerli seri/per veya çiftleri otomatik seçerek aç (yetersizse +101 `HataliAcma`).
+    OtomatikAc { bloklar: Vec<Vec<TasId>> },
     /// Seri/per ile açmış oyuncunun yeni bir per veya seri indirmesi.
     YeniDizi { taslar: Vec<TasId> },
     /// Açmış oyuncunun masadaki herhangi bir per veya seriye tek taş işlemesi.
     Isle { masa_dizi: usize, tas: TasId },
+    /// Açmış oyuncunun çiftle açmış bir oyuncunun önüne geçerli bir çift işlemesi.
+    CiftIsle {
+        hedef_oyuncu: usize,
+        taslar: [TasId; 2],
+    },
     /// Bir taş atarak turu bitir (son taşsa el biter).
     At { tas: TasId },
+    /// Süre aşımı: +202 ceza, gerekirse soldan geri bırakma, desteden çekme ve en yüksek taşı atma.
+    ZamanAsimi,
 }
 
 /// Bir hamlenin ürettiği durum değişiklikleri.
@@ -208,6 +232,12 @@ pub enum Olay {
         tas: TasId,
         dizi: Dizi,
     },
+    CiftIslendi {
+        oyuncu: usize,
+        hedef_oyuncu: usize,
+        masa_dizi: usize,
+        dizi: Dizi,
+    },
     Atildi {
         oyuncu: usize,
         tas: TasId,
@@ -231,6 +261,8 @@ pub struct ElKurulum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct El {
     kimlik: u64,
+    #[serde(default)]
+    takimli: bool,
     dagitici: usize,
     sira: usize,
     tur_asama: TurAsamasi,
@@ -251,10 +283,56 @@ pub struct El {
     bu_turda_masaya_oynadi: bool,
 }
 
+/// Bir taşın yer aldığı doğrulanmış dizide temsil ettiği yüz değerini (1..=13) döndürür.
+///
+/// Normal taş kendi sayısını, sahte okey okeyin sayısını, gerçek okey (joker) ise dizide
+/// doldurduğu taşın sayısını temsil eder (aynı seride iki joker varsa en yüksek joker konumu).
+fn tasin_dizideki_degeri(tas: Tas, taslar: &[FizikselTas], dizi: &Dizi, okey: TasDegeri) -> i32 {
+    if let Ok(Some(deger)) = tas.etkin_deger(okey) {
+        return deger.sayi as i32;
+    }
+    match dizi.tur {
+        DiziTuru::Per | DiziTuru::Cift => dizi
+            .temsil_edilen
+            .first()
+            .map(|t| t.sayi as i32)
+            .unwrap_or(okey.sayi as i32),
+        DiziTuru::Seri => {
+            let mut gercek_sayilar = [false; 14];
+            for ft in taslar {
+                if let Ok(Some(d)) = ft.tas.etkin_deger(okey) {
+                    if (d.sayi as usize) < gercek_sayilar.len() {
+                        gercek_sayilar[d.sayi as usize] = true;
+                    }
+                }
+            }
+            dizi.temsil_edilen
+                .iter()
+                .filter(|t| !gercek_sayilar[t.sayi as usize])
+                .map(|t| t.sayi as i32)
+                .max()
+                .unwrap_or(okey.sayi as i32)
+        }
+    }
+}
+
+/// Mevcut bir masa dizisine tek taş işlendiğinde o taşın dizide temsil ettiği yüz değerini (1..=13) döndürür.
+fn islenen_tasin_degeri(tas: Tas, eski_dizi: &Dizi, yeni_dizi: &Dizi, okey: TasDegeri) -> i32 {
+    if let Ok(Some(deger)) = tas.etkin_deger(okey) {
+        return deger.sayi as i32;
+    }
+    yeni_dizi.deger.saturating_sub(eski_dizi.deger) as i32
+}
+
 impl El {
-    /// Yeni bir el oluşturur: 106 taşı karıştırır, sahte okey olmayan gösterge seçer,
+    /// Yeni bir takımsız el oluşturur: 106 taşı karıştırır, sahte okey olmayan gösterge seçer,
     /// dağıtıcının sağına 22, diğer üç oyuncuya 21 taş dağıtır; kalan 20 taş destedir.
     pub fn yeni<R: Rng + ?Sized>(rng: &mut R, dagitici: usize) -> El {
+        Self::yeni_ayarli(rng, dagitici, false)
+    }
+
+    /// Belirtilen takım ayarıyla yeni bir el oluşturur.
+    pub fn yeni_ayarli<R: Rng + ?Sized>(rng: &mut R, dagitici: usize, takimli: bool) -> El {
         let dagitici = dagitici % OYUNCU_SAYISI;
         let mut ham_deste = tam_set();
         ham_deste.shuffle(rng);
@@ -300,6 +378,7 @@ impl El {
 
         El {
             kimlik: yeni_el_kimligi(),
+            takimli,
             dagitici,
             sira: ilk_oyuncu,
             tur_asama: TurAsamasi::Oynama,
@@ -320,8 +399,13 @@ impl El {
         }
     }
 
-    /// Önceden hazırlanmış başlangıç durumuyla el oluşturur ve tutarlılığını doğrular.
+    /// Önceden hazırlanmış başlangıç durumuyla takımsız el oluşturur ve tutarlılığını doğrular.
     pub fn kurulumdan(kurulum: ElKurulum) -> Result<El, KuralHatasi> {
+        Self::kurulumdan_ayarli(kurulum, false)
+    }
+
+    /// Önceden hazırlanmış başlangıç durumu ve takım ayarıyla el oluşturur ve tutarlılığını doğrular.
+    pub fn kurulumdan_ayarli(kurulum: ElKurulum, takimli: bool) -> Result<El, KuralHatasi> {
         if kurulum.dagitici >= OYUNCU_SAYISI {
             return Err(KuralHatasi::GecersizOyuncu(kurulum.dagitici));
         }
@@ -362,6 +446,7 @@ impl El {
         let ilk_oyuncu = sagdaki(kurulum.dagitici);
         Ok(El {
             kimlik: yeni_el_kimligi(),
+            takimli,
             dagitici: kurulum.dagitici,
             sira: ilk_oyuncu,
             tur_asama: TurAsamasi::Oynama,
@@ -385,6 +470,15 @@ impl El {
     /// Bu elin benzersiz kimliği.
     pub fn kimlik(&self) -> u64 {
         self.kimlik
+    }
+
+    /// Bu el takımlı (eşli) modda mı oynanıyor?
+    pub fn takimli(&self) -> bool {
+        self.takimli
+    }
+
+    fn takim_arkadasi_mi(&self, a: usize, b: usize) -> bool {
+        self.takimli && takim_arkadasi(a) == b
     }
 
     pub fn dagitici(&self) -> usize {
@@ -510,11 +604,18 @@ impl El {
         match hamle {
             Hamle::DestedenCek => self.desteden_cek(oyuncu),
             Hamle::SoldanAl => self.soldan_al(oyuncu),
+            Hamle::SoldanAlma => self.soldan_alma(),
             Hamle::SoldanGeriBirak => self.soldan_geri_birak(oyuncu),
             Hamle::Ac { diziler } => self.ac(oyuncu, diziler),
+            Hamle::OtomatikAc { bloklar } => self.otomatik_ac(oyuncu, bloklar),
             Hamle::YeniDizi { taslar } => self.yeni_dizi(oyuncu, taslar),
             Hamle::Isle { masa_dizi, tas } => self.isle(oyuncu, masa_dizi, tas),
+            Hamle::CiftIsle {
+                hedef_oyuncu,
+                taslar,
+            } => self.cift_isle(oyuncu, hedef_oyuncu, taslar),
             Hamle::At { tas } => self.at(oyuncu, tas),
+            Hamle::ZamanAsimi => self.zaman_asimi(oyuncu),
         }
     }
 
@@ -522,26 +623,18 @@ impl El {
         if self.tur_asama != TurAsamasi::Cekme {
             return Err(KuralHatasi::ZatenCektin);
         }
-        match self.deste.pop() {
-            None => {
-                // Deste boş ve sıradaki oyuncu soldan almadı: el puansız biter.
-                self.durum = ElDurumu::Bitti(Bitis::DesteBitti);
-                Ok(vec![Olay::ElBitti {
-                    bitis: Bitis::DesteBitti,
-                }])
-            }
-            Some(ft) => {
-                let id = ft.id;
-                self.eller[oyuncu].push(ft);
-                self.tur_asama = TurAsamasi::Oynama;
-                self.soldan_alinan = None;
-                self.soldan_alinan_kullanildi = false;
-                self.soldan_geri_birakti = false;
-                self.bu_turda_acti = false;
-                self.bu_turda_masaya_oynadi = false;
-                Ok(vec![Olay::DestedenCekildi { oyuncu, tas: id }])
-            }
-        }
+        let Some(ft) = self.deste.pop() else {
+            return Err(KuralHatasi::DesteBos);
+        };
+        let id = ft.id;
+        self.eller[oyuncu].push(ft);
+        self.tur_asama = TurAsamasi::Oynama;
+        self.soldan_alinan = None;
+        self.soldan_alinan_kullanildi = false;
+        self.soldan_geri_birakti = false;
+        self.bu_turda_acti = false;
+        self.bu_turda_masaya_oynadi = false;
+        Ok(vec![Olay::DestedenCekildi { oyuncu, tas: id }])
     }
 
     fn soldan_al(&mut self, oyuncu: usize) -> Result<Vec<Olay>, KuralHatasi> {
@@ -563,10 +656,27 @@ impl El {
         Ok(vec![Olay::SoldanAlindi { oyuncu, tas: id }])
     }
 
+    fn soldan_alma(&mut self) -> Result<Vec<Olay>, KuralHatasi> {
+        if self.tur_asama != TurAsamasi::Cekme {
+            return Err(KuralHatasi::ZatenCektin);
+        }
+        if !self.deste.is_empty() {
+            return Err(KuralHatasi::DesteBosDegil);
+        }
+        self.durum = ElDurumu::Bitti(Bitis::DesteBitti);
+        Ok(vec![Olay::ElBitti {
+            bitis: Bitis::DesteBitti,
+        }])
+    }
+
     fn soldan_geri_birak(&mut self, oyuncu: usize) -> Result<Vec<Olay>, KuralHatasi> {
         if !self.soldan_geri_birakabilir_mi(oyuncu) {
             return Err(KuralHatasi::SoldanGeriBirakilamaz);
         }
+        self.soldan_geri_birak_ic(oyuncu)
+    }
+
+    fn soldan_geri_birak_ic(&mut self, oyuncu: usize) -> Result<Vec<Olay>, KuralHatasi> {
         let tas_id = self
             .soldan_alinan
             .ok_or(KuralHatasi::SoldanGeriBirakilamaz)?;
@@ -590,13 +700,23 @@ impl El {
         };
         self.cezalar.push(ceza);
 
-        Ok(vec![
+        let mut olaylar = vec![
             Olay::SoldanGeriBirakildi {
                 oyuncu,
                 tas: tas_id,
             },
             Olay::CezaKesildi(ceza),
-        ])
+        ];
+
+        // Deste boşsa oyuncu artık desteden çekemez ve tekrar soldan alamaz: el DesteBitti ile biter.
+        if self.deste.is_empty() {
+            self.durum = ElDurumu::Bitti(Bitis::DesteBitti);
+            olaylar.push(Olay::ElBitti {
+                bitis: Bitis::DesteBitti,
+            });
+        }
+
+        Ok(olaylar)
     }
 
     fn ac(&mut self, oyuncu: usize, diziler: Vec<Vec<TasId>>) -> Result<Vec<Olay>, KuralHatasi> {
@@ -683,7 +803,28 @@ impl El {
             return Err(KuralHatasi::KarisikAcilis);
         };
 
-        // Doğrulama tamam; durumu atomik olarak güncelle.
+        // Doğrulama tamam; soldan alınan taşın kullanılma cezasını hesapla (gerçek okey hariç).
+        let mut soldan_ceza: Option<Ceza> = None;
+        if !self.soldan_alinan_kullanildi {
+            if let Some(alinan_id) = self.soldan_alinan {
+                for (taslar, dizi) in gruplar.iter().zip(degerlendirilenler.iter()) {
+                    if let Some(ft) = taslar.iter().find(|ft| ft.id == alinan_id) {
+                        let atan = soldaki(oyuncu);
+                        if !ft.tas.okey_mi(self.okey) && !self.takim_arkadasi_mi(oyuncu, atan) {
+                            let deger = tasin_dizideki_degeri(ft.tas, taslar, dizi, self.okey);
+                            soldan_ceza = Some(Ceza {
+                                oyuncu: atan,
+                                tur: CezaTuru::SoldanKullanilan,
+                                puan: deger * 10,
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Durumu atomik olarak güncelle.
         self.eller[oyuncu].retain(|ft| !kullanilan.contains(&ft.id));
 
         let mut dizi_indeksleri = Vec::with_capacity(gruplar.len());
@@ -711,6 +852,11 @@ impl El {
             toplam_deger,
         }];
 
+        if let Some(ceza) = soldan_ceza {
+            self.cezalar.push(ceza);
+            olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
         // Dört oyuncu da çiftle açtıysa el iptal olur.
         if self.acilislar.iter().all(|&a| a == AcilisTuru::Cift) {
             self.durum = ElDurumu::Bitti(Bitis::DortCiftIptal);
@@ -720,6 +866,67 @@ impl El {
         }
 
         Ok(olaylar)
+    }
+
+    fn otomatik_ac(
+        &mut self,
+        oyuncu: usize,
+        bloklar: Vec<Vec<TasId>>,
+    ) -> Result<Vec<Olay>, KuralHatasi> {
+        if self.tur_asama != TurAsamasi::Oynama {
+            return Err(KuralHatasi::OnceCekmelisin);
+        }
+        if self.acilislar[oyuncu] != AcilisTuru::Acilmadi {
+            return Err(KuralHatasi::ZatenAcildi);
+        }
+
+        let mut gorulen = HashSet::new();
+        let mut seri_per_bloklari: Vec<(Vec<TasId>, u32)> = Vec::new();
+        let mut cift_bloklari: Vec<Vec<TasId>> = Vec::new();
+
+        for blok in bloklar {
+            let mut fiziksel = Vec::with_capacity(blok.len());
+            for &tas_id in &blok {
+                if !gorulen.insert(tas_id) {
+                    return Err(KuralHatasi::TekrarliTas(tas_id));
+                }
+                let ft = self
+                    .elde_bul(oyuncu, tas_id)
+                    .ok_or(KuralHatasi::TasEldeYok(tas_id))?;
+                fiziksel.push(ft);
+            }
+
+            if fiziksel.len() == 2 {
+                let taslar = [fiziksel[0].tas, fiziksel[1].tas];
+                if cift_olarak_degerlendir(&taslar, self.okey).is_ok() {
+                    cift_bloklari.push(blok);
+                }
+            } else if fiziksel.len() >= 3 {
+                let taslar: Vec<Tas> = fiziksel.iter().map(|ft| ft.tas).collect();
+                if let Ok(dizi) = dizi_degerlendir(&taslar, self.okey) {
+                    seri_per_bloklari.push((blok, dizi.deger));
+                }
+            }
+        }
+
+        let seri_per_toplam: u32 = seri_per_bloklari.iter().map(|(_, d)| *d).sum();
+        if seri_per_toplam >= ACILIS_BARAJI {
+            let diziler = seri_per_bloklari.into_iter().map(|(ids, _)| ids).collect();
+            return self.ac(oyuncu, diziler);
+        }
+
+        if cift_bloklari.len() >= CIFT_ACILIS_BARAJI {
+            return self.ac(oyuncu, cift_bloklari);
+        }
+
+        // Ne seri/per eşiğine ne de çift eşiğine ulaşıldı: hatalı açma (+101), taşlar elde kalır.
+        let ceza = Ceza {
+            oyuncu,
+            tur: CezaTuru::HataliAcma,
+            puan: 101,
+        };
+        self.cezalar.push(ceza);
+        Ok(vec![Olay::CezaKesildi(ceza)])
     }
 
     fn yeni_dizi(&mut self, oyuncu: usize, taslar: Vec<TasId>) -> Result<Vec<Olay>, KuralHatasi> {
@@ -756,6 +963,24 @@ impl El {
 
         let dizi = dizi_degerlendir(&ham_taslar, self.okey)?;
 
+        let mut soldan_ceza: Option<Ceza> = None;
+        if !self.soldan_alinan_kullanildi {
+            if let Some(alinan_id) = self.soldan_alinan {
+                if let Some(ft) = fiziksel.iter().find(|ft| ft.id == alinan_id) {
+                    self.soldan_alinan_kullanildi = true;
+                    let atan = soldaki(oyuncu);
+                    if !ft.tas.okey_mi(self.okey) && !self.takim_arkadasi_mi(oyuncu, atan) {
+                        let deger = tasin_dizideki_degeri(ft.tas, &fiziksel, &dizi, self.okey);
+                        soldan_ceza = Some(Ceza {
+                            oyuncu: atan,
+                            tur: CezaTuru::SoldanKullanilan,
+                            puan: deger * 10,
+                        });
+                    }
+                }
+            }
+        }
+
         self.eller[oyuncu].retain(|ft| !kullanilan.contains(&ft.id));
         let idx = self.masa_dizileri.len();
         self.masa_dizileri.push(MasaDizisi {
@@ -765,17 +990,18 @@ impl El {
         });
 
         self.bu_turda_masaya_oynadi = true;
-        if let Some(alinan) = self.soldan_alinan {
-            if kullanilan.contains(&alinan) {
-                self.soldan_alinan_kullanildi = true;
-            }
-        }
 
-        Ok(vec![Olay::YeniDiziAcildi {
+        let mut olaylar = vec![Olay::YeniDiziAcildi {
             oyuncu,
             masa_dizi: idx,
             dizi,
-        }])
+        }];
+        if let Some(ceza) = soldan_ceza {
+            self.cezalar.push(ceza);
+            olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
+        Ok(olaylar)
     }
 
     fn isle(
@@ -802,7 +1028,10 @@ impl El {
             return Err(KuralHatasi::AtilacakTasKalmadi);
         }
 
+        let eski_dizi = self.masa_dizileri[masa_dizi].dizi.clone();
         let yeni_dizi = self.masa_dizileri[masa_dizi].islemeyi_degerlendir(ft.tas, self.okey)?;
+        let sahip = self.masa_dizileri[masa_dizi].sahip;
+        let tas_degeri = islenen_tasin_degeri(ft.tas, &eski_dizi, &yeni_dizi, self.okey);
 
         // Doğrulama geçti, uygula.
         self.elden_cikar(oyuncu, tas_id);
@@ -810,16 +1039,185 @@ impl El {
         self.masa_dizileri[masa_dizi].dizi = yeni_dizi.clone();
 
         self.bu_turda_masaya_oynadi = true;
-        if self.soldan_alinan == Some(tas_id) {
-            self.soldan_alinan_kullanildi = true;
-        }
 
-        Ok(vec![Olay::Islendi {
+        let mut olaylar = vec![Olay::Islendi {
             oyuncu,
             masa_dizi,
             tas: tas_id,
             dizi: yeni_dizi,
-        }])
+        }];
+
+        if !self.soldan_alinan_kullanildi && self.soldan_alinan == Some(tas_id) {
+            self.soldan_alinan_kullanildi = true;
+            let atan = soldaki(oyuncu);
+            if !ft.tas.okey_mi(self.okey) && !self.takim_arkadasi_mi(oyuncu, atan) {
+                let ceza = Ceza {
+                    oyuncu: atan,
+                    tur: CezaTuru::SoldanKullanilan,
+                    puan: tas_degeri * 10,
+                };
+                self.cezalar.push(ceza);
+                olaylar.push(Olay::CezaKesildi(ceza));
+            }
+        }
+
+        if sahip != oyuncu && !self.takim_arkadasi_mi(oyuncu, sahip) {
+            let ceza = Ceza {
+                oyuncu: sahip,
+                tur: CezaTuru::Islenen,
+                puan: tas_degeri * 10,
+            };
+            self.cezalar.push(ceza);
+            olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
+        Ok(olaylar)
+    }
+
+    fn cift_isle(
+        &mut self,
+        oyuncu: usize,
+        hedef_oyuncu: usize,
+        taslar: [TasId; 2],
+    ) -> Result<Vec<Olay>, KuralHatasi> {
+        if self.tur_asama != TurAsamasi::Oynama {
+            return Err(KuralHatasi::OnceCekmelisin);
+        }
+        if self.acilislar[oyuncu] == AcilisTuru::Acilmadi {
+            return Err(KuralHatasi::AcilmamisOyuncu);
+        }
+        if hedef_oyuncu >= OYUNCU_SAYISI {
+            return Err(KuralHatasi::GecersizOyuncu(hedef_oyuncu));
+        }
+        if self.acilislar[hedef_oyuncu] != AcilisTuru::Cift {
+            return Err(KuralHatasi::HedefCiftAcmamis(hedef_oyuncu));
+        }
+        if taslar[0] == taslar[1] {
+            return Err(KuralHatasi::TekrarliTas(taslar[0]));
+        }
+
+        let ft0 = self
+            .elde_bul(oyuncu, taslar[0])
+            .ok_or(KuralHatasi::TasEldeYok(taslar[0]))?;
+        let ft1 = self
+            .elde_bul(oyuncu, taslar[1])
+            .ok_or(KuralHatasi::TasEldeYok(taslar[1]))?;
+
+        if self.eller[oyuncu].len() <= 2 {
+            return Err(KuralHatasi::AtilacakTasKalmadi);
+        }
+
+        let dizi = cift_olarak_degerlendir(&[ft0.tas, ft1.tas], self.okey)?;
+        let fiziksel = vec![ft0, ft1];
+
+        let mut soldan_ceza: Option<Ceza> = None;
+        if !self.soldan_alinan_kullanildi {
+            if let Some(alinan_id) = self.soldan_alinan {
+                if let Some(ft) = fiziksel.iter().find(|ft| ft.id == alinan_id) {
+                    self.soldan_alinan_kullanildi = true;
+                    let atan = soldaki(oyuncu);
+                    if !ft.tas.okey_mi(self.okey) && !self.takim_arkadasi_mi(oyuncu, atan) {
+                        let deger = tasin_dizideki_degeri(ft.tas, &fiziksel, &dizi, self.okey);
+                        soldan_ceza = Some(Ceza {
+                            oyuncu: atan,
+                            tur: CezaTuru::SoldanKullanilan,
+                            puan: deger * 10,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.elden_cikar(oyuncu, taslar[0]);
+        self.elden_cikar(oyuncu, taslar[1]);
+        let idx = self.masa_dizileri.len();
+        self.masa_dizileri.push(MasaDizisi {
+            sahip: hedef_oyuncu,
+            taslar: fiziksel,
+            dizi: dizi.clone(),
+        });
+
+        self.bu_turda_masaya_oynadi = true;
+
+        let mut olaylar = vec![Olay::CiftIslendi {
+            oyuncu,
+            hedef_oyuncu,
+            masa_dizi: idx,
+            dizi,
+        }];
+
+        if let Some(ceza) = soldan_ceza {
+            self.cezalar.push(ceza);
+            olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
+        Ok(olaylar)
+    }
+
+    fn zaman_asimi_atilacak_tas(&self, oyuncu: usize) -> Option<TasId> {
+        let el = &self.eller[oyuncu];
+        if el.is_empty() {
+            return None;
+        }
+        let okey_olmayan = el
+            .iter()
+            .filter(|ft| !ft.tas.okey_mi(self.okey))
+            .max_by_key(|ft| match ft.tas {
+                Tas::Normal { sayi, .. } => sayi,
+                Tas::SahteOkey => self.okey.sayi,
+            });
+        if let Some(ft) = okey_olmayan {
+            Some(ft.id)
+        } else {
+            el.first().map(|ft| ft.id)
+        }
+    }
+
+    fn zaman_asimi(&mut self, oyuncu: usize) -> Result<Vec<Olay>, KuralHatasi> {
+        let mut klon = self.clone();
+        let mut olaylar = Vec::new();
+
+        // 1) Süre aşımı cezası (+202) sıra sahibine yazılır.
+        let sure_cezasi = Ceza {
+            oyuncu,
+            tur: CezaTuru::SureAsimi,
+            puan: 202,
+        };
+        klon.cezalar.push(sure_cezasi);
+        olaylar.push(Olay::CezaKesildi(sure_cezasi));
+
+        // 2) Soldan alınmış ve kullanılmamış taş varsa önce geri bırakılır (+101 SoldanAlamadi).
+        if klon.soldan_alinan.is_some() && !klon.soldan_alinan_kullanildi {
+            let geri_olaylar = klon.soldan_geri_birak_ic(oyuncu)?;
+            olaylar.extend(geri_olaylar);
+            if klon.bitti_mi() {
+                *self = klon;
+                return Ok(olaylar);
+            }
+        }
+
+        // 3) Cekme aşamasındaysa desteden çekilir (deste boşsa el DesteBitti ile biter, atış yok).
+        if klon.tur_asama == TurAsamasi::Cekme {
+            if klon.deste.is_empty() {
+                klon.durum = ElDurumu::Bitti(Bitis::DesteBitti);
+                olaylar.push(Olay::ElBitti {
+                    bitis: Bitis::DesteBitti,
+                });
+                *self = klon;
+                return Ok(olaylar);
+            }
+            let cek_olaylar = klon.desteden_cek(oyuncu)?;
+            olaylar.extend(cek_olaylar);
+        }
+
+        // 4) Eldeki en büyük değerli taş (gerçek okey hariç; yalnız okey kaldıysa okey) atılır.
+        if let Some(tas_id) = klon.zaman_asimi_atilacak_tas(oyuncu) {
+            let at_olaylar = klon.at(oyuncu, tas_id)?;
+            olaylar.extend(at_olaylar);
+        }
+
+        *self = klon;
+        Ok(olaylar)
     }
 
     fn at(&mut self, oyuncu: usize, tas_id: TasId) -> Result<Vec<Olay>, KuralHatasi> {
@@ -902,5 +1300,76 @@ impl El {
         self.bu_turda_masaya_oynadi = false;
 
         Ok(olaylar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ornek_el() -> El {
+        let ft = |id: u8, renk: Renk, sayi: u8| FizikselTas {
+            id: TasId(id),
+            tas: Tas::Normal { renk, sayi },
+        };
+        El::kurulumdan(ElKurulum {
+            dagitici: 0,
+            gosterge: (
+                TasId(0),
+                TasDegeri {
+                    renk: Renk::Sari,
+                    sayi: 1,
+                },
+            ),
+            eller: [
+                vec![ft(1, Renk::Sari, 3)],
+                vec![ft(2, Renk::Sari, 5), ft(3, Renk::Mavi, 12)],
+                vec![ft(4, Renk::Siyah, 6)],
+                vec![ft(5, Renk::Kirmizi, 7)],
+            ],
+            deste: vec![ft(6, Renk::Sari, 8)],
+        })
+        .expect("geçerli el kurulumu")
+    }
+
+    #[test]
+    fn zaman_asimi_hata_durumunda_el_degismez() {
+        let mut el = ornek_el();
+        el.soldan_alinan = Some(TasId(99));
+        el.soldan_alinan_kullanildi = false;
+        let onceki = el.clone();
+
+        let sonuc = el.uygula(1, Hamle::ZamanAsimi);
+        assert_eq!(sonuc, Err(KuralHatasi::TasEldeYok(TasId(99))));
+        assert_eq!(el, onceki);
+        assert!(el.cezalar().is_empty());
+    }
+
+    #[test]
+    fn zaman_asimi_basarida_olay_sirasi_ve_durum_guncellenir() {
+        let mut el = ornek_el();
+
+        let olaylar = el
+            .uygula(1, Hamle::ZamanAsimi)
+            .expect("zaman aşımı başarılı olmalı");
+
+        assert_eq!(
+            olaylar,
+            vec![
+                Olay::CezaKesildi(Ceza {
+                    oyuncu: 1,
+                    tur: CezaTuru::SureAsimi,
+                    puan: 202,
+                }),
+                Olay::Atildi {
+                    oyuncu: 1,
+                    tas: TasId(3),
+                },
+            ]
+        );
+        assert_eq!(el.cezalar().len(), 1);
+        assert_eq!(el.cezalar()[0].tur, CezaTuru::SureAsimi);
+        assert_eq!(el.sira(), 2);
+        assert_eq!(el.tur_asamasi(), TurAsamasi::Cekme);
     }
 }

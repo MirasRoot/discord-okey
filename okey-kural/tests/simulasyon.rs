@@ -256,6 +256,8 @@ fn test_12_iki_bin_el_rastgele_bot_simulasyonu() {
 
                 let hamle = if soldan_islenebilir && rng.gen_bool(0.5) {
                     Hamle::SoldanAl
+                } else if el.deste().is_empty() {
+                    Hamle::SoldanAlma
                 } else {
                     Hamle::DestedenCek
                 };

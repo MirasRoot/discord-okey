@@ -15,6 +15,10 @@ pub struct OkeySession {
 }
 
 impl OkeySession {
+    pub fn takimli(&self) -> bool {
+        self.el.takimli()
+    }
+
     pub fn build_defter(&self) -> DefterSnapshot {
         let el_gecmisi = self.oyun.el_gecmisi().to_vec();
         let aktif_cezalar = if self.el.bitti_mi() {
@@ -34,6 +38,7 @@ impl OkeySession {
             el_sayisi,
             tamamlanan_el,
             aktif_el_no,
+            takimli: self.takimli(),
             oyuncu_adlari: self.oyuncu_adlari.clone(),
             el_gecmisi,
             toplamlar: *self.oyun.toplamlar(),
@@ -54,6 +59,7 @@ pub struct DefterSnapshot {
     pub el_sayisi: usize,
     pub tamamlanan_el: usize,
     pub aktif_el_no: usize,
+    pub takimli: bool,
     pub oyuncu_adlari: [String; OYUNCU_SAYISI],
     pub el_gecmisi: Vec<ElKaydi>,
     pub toplamlar: [i32; OYUNCU_SAYISI],
@@ -66,6 +72,8 @@ pub struct DefterSnapshot {
 #[derive(Serialize)]
 pub struct OkeyDurumOyuncuMsg<'a> {
     pub t: &'static str,
+    pub masa: usize,
+    pub takimli: bool,
     pub rol: &'static str,
     pub gorunum: OyuncuGorunumu,
     pub defter: &'a DefterSnapshot,
@@ -74,6 +82,8 @@ pub struct OkeyDurumOyuncuMsg<'a> {
 #[derive(Serialize)]
 pub struct OkeyDurumIzleyiciMsg<'a> {
     pub t: &'static str,
+    pub masa: usize,
+    pub takimli: bool,
     pub rol: &'static str,
     pub gorunum: IzleyiciGorunumu,
     pub defter: &'a DefterSnapshot,
@@ -82,12 +92,15 @@ pub struct OkeyDurumIzleyiciMsg<'a> {
 #[derive(Serialize)]
 pub struct OkeyHataMsg<'a> {
     pub t: &'static str,
+    pub masa: usize,
     pub mesaj: &'a str,
 }
 
 #[derive(Serialize)]
 pub struct OkeyBittiMsg<'a> {
     pub t: &'static str,
+    pub masa: usize,
+    pub takimli: bool,
     pub kazanan: usize,
     pub kazanan_adi: &'a str,
     pub siralama: [usize; OYUNCU_SAYISI],
@@ -99,5 +112,6 @@ pub struct OkeyBittiMsg<'a> {
 #[derive(Serialize)]
 pub struct OkeyIptalMsg<'a> {
     pub t: &'static str,
+    pub masa: usize,
     pub neden: &'a str,
 }

@@ -24,7 +24,9 @@ use tokio::time::MissedTickBehavior;
 
 use crate::discord::{DiscordClient, DiscordConfig, DiscordError};
 use crate::protocol::{parse_client_msg, ClientMsg, JoinHataMsg};
-use crate::world::{Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, SEAT_COUNT, TICK_MS};
+use crate::world::{
+    Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, SEAT_COUNT, TABLE_COUNT, TICK_MS,
+};
 
 const LISTEN_ADDR: &str = "127.0.0.1:3001";
 const MAX_PAYLOAD_BYTES: usize = 16 * 1024;
@@ -654,7 +656,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                 }
                 last_activity = tokio::time::Instant::now();
 
-                let Some(parsed) = parse_client_msg(&text, SEAT_COUNT) else {
+                let Some(parsed) = parse_client_msg(&text, SEAT_COUNT, TABLE_COUNT) else {
                     continue;
                 };
 
@@ -821,32 +823,39 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         world.handle_tea(pid, &target, now).into_iter().collect(),
                                         None,
                                     ),
-                                    ClientMsg::Sit { seat } => (
+                                    ClientMsg::Sit { masa, seat } => (
                                         true,
-                                        world.handle_sit(pid, seat).into_iter().collect(),
+                                        world.handle_sit(pid, masa, seat).into_iter().collect(),
                                         None,
                                     ),
                                     ClientMsg::Stand => (true, world.handle_stand(pid, now), None),
-                                    ClientMsg::OkeyStart => {
-                                        (true, world.handle_okey_start(pid), None)
-                                    }
-                                    ClientMsg::OkeySync => (
+                                    ClientMsg::OkeyStart { masa, takimli } => (
                                         true,
-                                        world.handle_okey_sync(pid).into_iter().collect(),
+                                        world.handle_okey_start(pid, masa, takimli),
                                         None,
                                     ),
+                                    ClientMsg::OkeySync { masa } => {
+                                        (true, world.handle_okey_sync(pid, masa), None)
+                                    }
                                     ClientMsg::Okey { hamle } => {
                                         let (d, timer) = world.handle_okey_hamle(pid, hamle);
                                         (true, d, timer)
                                     }
-                                    ClientMsg::OkeyInvalid => (
-                                        true,
-                                        world
-                                            .make_okey_error(pid, "Geçersiz hamle biçimi.")
-                                            .into_iter()
-                                            .collect(),
-                                        None,
-                                    ),
+                                    ClientMsg::OkeyInvalid => {
+                                        let masa = world.player_table(pid).unwrap_or(0);
+                                        (
+                                            true,
+                                            world
+                                                .make_okey_error(
+                                                    pid,
+                                                    masa,
+                                                    "Geçersiz hamle biçimi.",
+                                                )
+                                                .into_iter()
+                                                .collect(),
+                                            None,
+                                        )
+                                    }
                                 }
                             }
                         };
@@ -857,13 +866,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         for d in deliveries {
                             deliver(d);
                         }
-                        if let Some((session_id, el_no)) = next_hand_timer {
+                        if let Some((masa, session_id, el_no)) = next_hand_timer {
                             let timer_world = Arc::clone(world_arc);
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_secs(3)).await;
                                 let next_deliveries = {
                                     let mut world = timer_world.lock().await;
-                                    world.start_next_okey_hand(session_id, el_no)
+                                    world.start_next_okey_hand(masa, session_id, el_no)
                                 };
                                 for d in next_deliveries {
                                     deliver(d);

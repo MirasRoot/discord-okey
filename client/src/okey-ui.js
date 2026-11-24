@@ -2,6 +2,7 @@
 // lobi, el yazısı puan defteri ve 3D masa / ince HUD için viewModel + niyet işleyici.
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
 
+import { OKEY_TABLES } from './constants.js';
 import { createOkeyHUD } from './okey-hud.js';
 
 // Istaka boyutu tek kaynaktan (2x15 = 30 yuva; en fazla 22 taş + düzenleme boşlukları)
@@ -11,6 +12,14 @@ const MELD_SEND_INTERVAL_MS = 80;
 
 const RENK_ORDER = { Sari: 0, Mavi: 1, Siyah: 2, Kirmizi: 3 };
 const RENK_LABELS = { Sari: 'Sarı', Mavi: 'Mavi', Siyah: 'Siyah', Kirmizi: 'Kırmızı' };
+
+function teamOfSeat(seatIdx) {
+  return seatIdx % 2 === 0 ? 'A' : 'B';
+}
+
+function formatPlayerName(name, seatIdx, takimli) {
+  return takimli ? `${name} (${teamOfSeat(seatIdx)})` : name;
+}
 
 function isOkeyTile(tas, okey) {
   if (!okey || !tas || tas === 'SahteOkey') return false;
@@ -170,12 +179,14 @@ function bitisTag(bitis) {
   return '';
 }
 
-function bitisSummaryText(bitis, names) {
+function bitisSummaryText(bitis, names, takimli = false) {
   if (!bitis) return 'El bitti';
   if (bitis === 'DesteBitti') return 'Deste bitti — aynı dağıtıcı tekrar dağıtacak';
   if (bitis === 'DortCiftIptal') return '4 oyuncu çift açtı — el iptal';
   if (bitis.OyuncuBitti) {
-    const winnerName = (names && names[bitis.OyuncuBitti.kazanan]) || `Oyuncu ${bitis.OyuncuBitti.kazanan + 1}`;
+    const k = bitis.OyuncuBitti.kazanan;
+    const rawName = (names && names[k]) || `Oyuncu ${k + 1}`;
+    const winnerName = formatPlayerName(rawName, k, takimli);
     const turMap = {
       Normal: 'normal',
       Okeyle: 'okeyle',
@@ -391,47 +402,49 @@ function sortRackAsCift(handTiles, okey) {
   return placeGroupsIntoRack(groups);
 }
 
+function createTableState(tableId) {
+  return {
+    id: tableId,
+    lobbySeats: [null, null, null, null],
+    role: null, // 'oyuncu' | 'izleyici' | null
+    gorunum: null, // OyuncuGorunumu | IzleyiciGorunumu | null
+    defter: null, // DefterSnapshot | null
+    takimli: false,
+    gameOverInfo: null, // okey_bitti mesajı | null
+    selectedTakimli: false, // Başlatma arayüzünde Takımlı/Takımsız (varsayılan: Takımsız)
+    rackSlots: new Array(RACK_SIZE).fill(null), // TasId | null
+    lastHandKey: '',
+    activeHandKey: '',
+    pendingDrawTarget: null,
+    selectedIds: new Set(),
+    draftGroups: [], // TasId[][]
+    lastClickedTileId: null,
+    lastClickTime: 0,
+    animatedRowCount: 0,
+    vmVersion: 0,
+    cachedVm: null,
+    cachedVmVersion: -1,
+  };
+}
+
 export function createOkeyUI({ send, showToast, onStand }) {
   const rootEl = document.getElementById('okey-root');
   const scorebookEl = document.getElementById('okey-scorebook');
   const modalEl = document.getElementById('okey-modal');
 
-  // --- Durum ---
+  const DRAW_TARGET_TTL_MS = 8000;
+
+  // --- Durum (masa başına bağımsız durumlar) ---
+  const tables = OKEY_TABLES.map((t) => createTableState(t.id));
   let myId = null;
+  let myTableId = null;
   let mySeat = null;
-  let lobbySeats = [null, null, null, null];
+  let spectatingTableId = null;
   let lastTableSyncSig = '';
 
-  let role = null; // 'oyuncu' | 'izleyici' | null
-  let gorunum = null; // OyuncuGorunumu | IzleyiciGorunumu | null
-  let defter = null; // DefterSnapshot | null
-  let gameOverInfo = null; // okey_bitti mesajı | null
-  let spectating = false;
-
-  // İstemci tarafı ıstaka ve açma taslağı durumu
-  let rackSlots = new Array(RACK_SIZE).fill(null); // TasId | null
-  let lastHandKey = '';
-  let activeHandKey = '';
-  // Desteden/soldan sürükle-bırak ile çekilen taşın hedef yuvası.
-  // { slot, tasId (soldan alınırken bilinir, desteden null), handIds (çekme anındaki el), at }
-  let pendingDrawTarget = null;
-  const DRAW_TARGET_TTL_MS = 8000;
-  const selectedIds = new Set();
-  let draftGroups = []; // TasId[][]
-
-  // Çift tıkla atma durumu
-  let lastClickedTileId = null;
-  let lastClickTime = 0;
-
-  // Puan defteri animasyon & katlama durumu (3D masada varsayılan katlı)
+  // Puan defteri katlama durumu (3D masada varsayılan katlı)
   let scorebookCollapsed = true;
-  let animatedRowCount = 0;
   let lastScorebookSig = '';
-
-  // ViewModel sürüm önbelleği (table3d her karede gereksiz diff yapmasın)
-  let vmVersion = 0;
-  let cachedVm = null;
-  let cachedVmVersion = -1;
 
   // İnce DOM HUD
   const hud = createOkeyHUD({
@@ -444,6 +457,23 @@ export function createOkeyUI({ send, showToast, onStand }) {
   // Çoklu işleme zamanlayıcıları
   let pendingMeldTimers = [];
 
+  function getTable(tableId) {
+    return Number.isInteger(tableId) && tableId >= 0 && tableId < tables.length
+      ? tables[tableId]
+      : null;
+  }
+
+  function resolveMessageTableId(msg, fallback = 0) {
+    const raw = msg && Number.isInteger(msg.masa) ? msg.masa : fallback;
+    return raw >= 0 && raw < tables.length ? raw : null;
+  }
+
+  function getFocusedTable() {
+    if (myTableId !== null) return tables[myTableId] || null;
+    if (spectatingTableId !== null) return tables[spectatingTableId] || null;
+    return null;
+  }
+
   function clearPendingMeldTimers() {
     for (let i = 0; i < pendingMeldTimers.length; i++) {
       clearTimeout(pendingMeldTimers[i]);
@@ -451,54 +481,58 @@ export function createOkeyUI({ send, showToast, onStand }) {
     pendingMeldTimers = [];
   }
 
-  function clearDraftAndSelection() {
-    selectedIds.clear();
-    draftGroups = [];
+  function clearDraftAndSelection(ts) {
+    if (!ts) return;
+    ts.selectedIds.clear();
+    ts.draftGroups = [];
   }
 
-  function clearGameState() {
-    clearPendingMeldTimers();
-    role = null;
-    gorunum = null;
-    defter = null;
-    gameOverInfo = null;
-    spectating = false;
-    rackSlots = new Array(RACK_SIZE).fill(null);
-    lastHandKey = '';
-    activeHandKey = '';
-    pendingDrawTarget = null;
-    lastClickedTileId = null;
-    lastClickTime = 0;
-    animatedRowCount = 0;
-    lastScorebookSig = '';
-    clearDraftAndSelection();
-    closeModal();
+  function clearTableGameState(ts) {
+    if (!ts) return;
+    if (myTableId === ts.id) {
+      clearPendingMeldTimers();
+      closeModal();
+    }
+    ts.role = null;
+    ts.gorunum = null;
+    ts.defter = null;
+    ts.takimli = false;
+    ts.gameOverInfo = null;
+    ts.rackSlots = new Array(RACK_SIZE).fill(null);
+    ts.lastHandKey = '';
+    ts.activeHandKey = '';
+    ts.pendingDrawTarget = null;
+    ts.lastClickedTileId = null;
+    ts.lastClickTime = 0;
+    ts.animatedRowCount = 0;
+    clearDraftAndSelection(ts);
+    ts.vmVersion += 1;
   }
 
-  function getHandMap() {
+  function getHandMap(ts) {
     const map = new Map();
-    if (gorunum && Array.isArray(gorunum.el)) {
-      for (let i = 0; i < gorunum.el.length; i++) {
-        map.set(gorunum.el[i].id, gorunum.el[i]);
+    if (ts && ts.gorunum && Array.isArray(ts.gorunum.el)) {
+      for (let i = 0; i < ts.gorunum.el.length; i++) {
+        map.set(ts.gorunum.el[i].id, ts.gorunum.el[i]);
       }
     }
     return map;
   }
 
-  function findDraftGroupOf(tasId) {
-    for (let gi = 0; gi < draftGroups.length; gi++) {
-      if (draftGroups[gi].includes(tasId)) return gi;
+  function findDraftGroupOf(ts, tasId) {
+    for (let gi = 0; gi < ts.draftGroups.length; gi++) {
+      if (ts.draftGroups[gi].includes(tasId)) return gi;
     }
     return -1;
   }
 
   // Bekleyen hedefi alır. Yalnız elde yeni bir taş göründüğünde tüketilir (aradaki ilgisiz
   // okey_durum güncellemeleri hedefi düşürmesin); süresi geçmişse yok sayılır.
-  function takeDrawTarget(idsInHand) {
-    const t = pendingDrawTarget;
+  function takeDrawTarget(ts, idsInHand) {
+    const t = ts.pendingDrawTarget;
     if (!t) return null;
     if (performance.now() - t.at > DRAW_TARGET_TTL_MS) {
-      pendingDrawTarget = null;
+      ts.pendingDrawTarget = null;
       return null;
     }
     let hasNew = false;
@@ -509,50 +543,50 @@ export function createOkeyUI({ send, showToast, onStand }) {
       }
     }
     if (!hasNew) return null;
-    pendingDrawTarget = null;
+    ts.pendingDrawTarget = null;
     return t;
   }
 
   // Taşı verilen yuvaya koyar. Yuva doluysa aynı sıradaki taşları en yakın boşluğa doğru
   // birer kaydırarak yer açar (gerçek ıstakada araya sokma gibi); sırada boşluk yoksa
   // en yakın boş yuvaya koyar. Başarıda true döner.
-  function insertIntoRackSlot(tasId, slot) {
+  function insertIntoRackSlot(ts, tasId, slot) {
     if (!Number.isInteger(slot) || slot < 0 || slot >= RACK_SIZE) return false;
-    if (rackSlots[slot] === null) {
-      rackSlots[slot] = tasId;
+    if (ts.rackSlots[slot] === null) {
+      ts.rackSlots[slot] = tasId;
       return true;
     }
     const rowStart = Math.floor(slot / RACK_COLS) * RACK_COLS;
     const rowEnd = rowStart + RACK_COLS - 1;
     let right = -1;
     for (let j = slot + 1; j <= rowEnd; j++) {
-      if (rackSlots[j] === null) {
+      if (ts.rackSlots[j] === null) {
         right = j;
         break;
       }
     }
     let left = -1;
     for (let j = slot - 1; j >= rowStart; j--) {
-      if (rackSlots[j] === null) {
+      if (ts.rackSlots[j] === null) {
         left = j;
         break;
       }
     }
     if (right !== -1 && (left === -1 || right - slot <= slot - left)) {
-      for (let j = right; j > slot; j--) rackSlots[j] = rackSlots[j - 1];
-      rackSlots[slot] = tasId;
+      for (let j = right; j > slot; j--) ts.rackSlots[j] = ts.rackSlots[j - 1];
+      ts.rackSlots[slot] = tasId;
       return true;
     }
     if (left !== -1) {
       // Sola kaydırınca bırakılan yuvadaki taş sola geçer; yeni taş bırakılan yuvaya girer
-      for (let j = left; j < slot; j++) rackSlots[j] = rackSlots[j + 1];
-      rackSlots[slot] = tasId;
+      for (let j = left; j < slot; j++) ts.rackSlots[j] = ts.rackSlots[j + 1];
+      ts.rackSlots[slot] = tasId;
       return true;
     }
     let best = -1;
     let bestD = Infinity;
     for (let j = 0; j < RACK_SIZE; j++) {
-      if (rackSlots[j] !== null) continue;
+      if (ts.rackSlots[j] !== null) continue;
       const d =
         Math.abs((j % RACK_COLS) - (slot % RACK_COLS)) +
         Math.abs(Math.floor(j / RACK_COLS) - Math.floor(slot / RACK_COLS)) * 2;
@@ -562,31 +596,31 @@ export function createOkeyUI({ send, showToast, onStand }) {
       }
     }
     if (best === -1) return false;
-    rackSlots[best] = tasId;
+    ts.rackSlots[best] = tasId;
     return true;
   }
 
-  function setDrawTarget(toSlot, tasId) {
+  function setDrawTarget(ts, toSlot, tasId) {
     if (!Number.isInteger(toSlot) || toSlot < 0 || toSlot >= RACK_SIZE) {
-      pendingDrawTarget = null;
+      ts.pendingDrawTarget = null;
       return;
     }
-    pendingDrawTarget = {
+    ts.pendingDrawTarget = {
       slot: toSlot,
       tasId: tasId === undefined ? null : tasId,
-      handIds: new Set(getHandMap().keys()),
+      handIds: new Set(getHandMap(ts).keys()),
       at: performance.now(),
     };
   }
 
-  function syncRackWithHand(handTiles, handKey) {
+  function syncRackWithHand(ts, handTiles, handKey) {
     const idsInHand = new Set(handTiles.map((ft) => ft.id));
 
-    if (handKey !== lastHandKey) {
-      lastHandKey = handKey;
-      pendingDrawTarget = null;
-      clearDraftAndSelection();
-      rackSlots = new Array(RACK_SIZE).fill(null);
+    if (handKey !== ts.lastHandKey) {
+      ts.lastHandKey = handKey;
+      ts.pendingDrawTarget = null;
+      clearDraftAndSelection(ts);
+      ts.rackSlots = new Array(RACK_SIZE).fill(null);
       // İlk dağıtımda 2 sıraya dengeli yerleştir (üst sıra en fazla 11, alt sıra kalan)
       const firstRowCount = Math.min(11, Math.ceil(handTiles.length / 2));
       const secondRowCount = handTiles.length - firstRowCount;
@@ -594,9 +628,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
       const row0Start = Math.max(0, Math.floor((RACK_COLS - firstRowCount) / 2));
       const row1Start = Math.max(0, Math.floor((RACK_COLS - secondRowCount) / 2));
       for (let i = 0; i < handTiles.length; i++) {
-        const slotIdx = i < firstRowCount ? row0Start + i : RACK_COLS + row1Start + (i - firstRowCount);
+        const slotIdx =
+          i < firstRowCount ? row0Start + i : RACK_COLS + row1Start + (i - firstRowCount);
         if (slotIdx < RACK_SIZE) {
-          rackSlots[slotIdx] = handTiles[i].id;
+          ts.rackSlots[slotIdx] = handTiles[i].id;
         }
       }
       return;
@@ -605,34 +640,38 @@ export function createOkeyUI({ send, showToast, onStand }) {
     // Artık elde olmayan taşları ıstakadan, seçimden ve taslaktan temizle
     const existing = new Set();
     for (let i = 0; i < RACK_SIZE; i++) {
-      const id = rackSlots[i];
+      const id = ts.rackSlots[i];
       if (id !== null) {
         if (!idsInHand.has(id)) {
-          rackSlots[i] = null;
+          ts.rackSlots[i] = null;
         } else {
           existing.add(id);
         }
       }
     }
 
-    for (const id of Array.from(selectedIds)) {
-      if (!idsInHand.has(id)) selectedIds.delete(id);
+    for (const id of Array.from(ts.selectedIds)) {
+      if (!idsInHand.has(id)) ts.selectedIds.delete(id);
     }
-    draftGroups = draftGroups
+    ts.draftGroups = ts.draftGroups
       .map((g) => g.filter((id) => idsInHand.has(id)))
       .filter((g) => g.length >= 2);
 
     // Sürükle-bırak ile çekilen taş: bırakıldığı yuvaya yerleştir (tek yeni taş beklenir)
-    const drawTarget = takeDrawTarget(idsInHand);
+    const drawTarget = takeDrawTarget(ts, idsInHand);
     if (drawTarget) {
       const newIds = handTiles.map((ft) => ft.id).filter((id) => !existing.has(id));
       let placeId = null;
       if (drawTarget.tasId !== null && newIds.includes(drawTarget.tasId)) {
         placeId = drawTarget.tasId;
-      } else if (drawTarget.tasId === null && newIds.length === 1 && !drawTarget.handIds.has(newIds[0])) {
+      } else if (
+        drawTarget.tasId === null &&
+        newIds.length === 1 &&
+        !drawTarget.handIds.has(newIds[0])
+      ) {
         placeId = newIds[0];
       }
-      if (placeId !== null && insertIntoRackSlot(placeId, drawTarget.slot)) {
+      if (placeId !== null && insertIntoRackSlot(ts, placeId, drawTarget.slot)) {
         existing.add(placeId);
       }
     }
@@ -641,53 +680,86 @@ export function createOkeyUI({ send, showToast, onStand }) {
     for (let i = 0; i < handTiles.length; i++) {
       const id = handTiles[i].id;
       if (existing.has(id)) continue;
-      let target = rackSlots.indexOf(null, RACK_COLS);
-      if (target === -1) target = rackSlots.indexOf(null);
+      let target = ts.rackSlots.indexOf(null, RACK_COLS);
+      if (target === -1) target = ts.rackSlots.indexOf(null);
       if (target !== -1) {
-        rackSlots[target] = id;
+        ts.rackSlots[target] = id;
         existing.add(id);
       }
     }
   }
 
-  function isPlayerMode() {
-    return mySeat !== null && role === 'oyuncu' && gorunum !== null && defter !== null;
+  function tableHasActiveGame(ts) {
+    return Boolean(ts && ts.gorunum !== null && ts.defter !== null);
   }
 
-  function isSpectatorMode() {
-    return mySeat === null && spectating && gorunum !== null && defter !== null;
+  function isTablePlayerMode(ts) {
+    return Boolean(
+      ts &&
+        myTableId === ts.id &&
+        mySeat !== null &&
+        ts.role === 'oyuncu' &&
+        ts.gorunum !== null &&
+        ts.defter !== null
+    );
   }
 
-  function isMyTurn() {
-    if (!isPlayerMode()) return false;
-    const masa = gorunum.masa;
-    return masa && masa.durum === 'DevamEdiyor' && masa.sira === gorunum.oyuncu;
+  function isTableSpectatorMode(ts) {
+    return Boolean(
+      ts &&
+        myTableId === null &&
+        spectatingTableId === ts.id &&
+        ts.gorunum !== null &&
+        ts.defter !== null
+    );
   }
 
-  function canDrawNow() {
-    return isMyTurn() && gorunum.masa.tur_asamasi === 'Cekme';
+  function isTableMyTurn(ts) {
+    if (!isTablePlayerMode(ts)) return false;
+    const masa = ts.gorunum.masa;
+    return masa && masa.durum === 'DevamEdiyor' && masa.sira === ts.gorunum.oyuncu;
   }
 
-  function canPlayNow() {
-    return isMyTurn() && gorunum.masa.tur_asamasi === 'Oynama';
+  function canTableDrawNow(ts) {
+    return isTableMyTurn(ts) && ts.gorunum.masa.tur_asamasi === 'Cekme';
   }
 
-  function hasActiveGame() {
-    return gorunum !== null && defter !== null;
+  function canTablePlayNow(ts) {
+    return isTableMyTurn(ts) && ts.gorunum.masa.tur_asamasi === 'Oynama';
   }
 
-  function isGameOngoing() {
-    return hasActiveGame() && !defter.oyun_bitti;
+  function hasActiveGame(tableId) {
+    if (Number.isInteger(tableId)) {
+      return tableHasActiveGame(getTable(tableId));
+    }
+    const focused = getFocusedTable();
+    if (focused) return tableHasActiveGame(focused);
+    return tables.some((t) => tableHasActiveGame(t));
   }
 
-  function requestSync() {
-    if (hasActiveGame()) {
+  function isGameOngoing(ts) {
+    return tableHasActiveGame(ts) && !ts.defter.oyun_bitti;
+  }
+
+  function requestSync(tableId) {
+    if (Number.isInteger(tableId)) {
+      send({ t: 'okey_sync', masa: tableId });
+      return;
+    }
+    if (myTableId !== null) {
+      if (tableHasActiveGame(tables[myTableId])) {
+        send({ t: 'okey_sync', masa: myTableId });
+      }
+      return;
+    }
+    if (tables.some((t) => tableHasActiveGame(t))) {
       send({ t: 'okey_sync' });
     }
   }
 
   function requestStand() {
-    if (isGameOngoing()) {
+    const ts = myTableId !== null ? tables[myTableId] : null;
+    if (isGameOngoing(ts)) {
       openConfirmModal(
         'Masadan Kalk',
         'Kalkarsan oyun herkes için iptal olur. Emin misin?',
@@ -700,7 +772,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
   }
 
   function isOpen() {
-    return mySeat !== null || isSpectatorMode();
+    return mySeat !== null || spectatingTableId !== null;
   }
 
   function openConfirmModal(title, message, confirmLabel, onConfirm) {
@@ -764,45 +836,48 @@ export function createOkeyUI({ send, showToast, onStand }) {
     send({ t: 'okey', hamle });
   }
 
-  function attemptDiscard(ft) {
-    if (!canPlayNow() || !ft) return;
-    if (gorunum.soldan_alinan_bekleyen !== null && gorunum.soldan_alinan_bekleyen !== undefined) {
+  function attemptDiscard(ts, ft) {
+    if (!canTablePlayNow(ts) || !ft) return;
+    if (
+      ts.gorunum.soldan_alinan_bekleyen !== null &&
+      ts.gorunum.soldan_alinan_bekleyen !== undefined
+    ) {
       showToast('Soldan aldığın taşı önce bir dizide kullanmalı veya Geri Bırakmalısın.', 'error');
       return;
     }
 
     // Okey / işlek taş atınca ceza onayı sorulmaz (Miraç kararı): hamle doğrudan gider,
     // cezayı sunucu uygular.
-    selectedIds.delete(ft.id);
+    ts.selectedIds.delete(ft.id);
     sendHamle({ At: { tas: ft.id } });
   }
 
-  function attemptMeldToTable(masaDiziIdx, primaryTileId) {
-    if (!canPlayNow()) return;
-    const myAcilis = gorunum.masa.acilislar[gorunum.oyuncu];
+  function attemptMeldToTable(ts, masaDiziIdx, primaryTileId) {
+    if (!canTablePlayNow(ts)) return;
+    const myAcilis = ts.gorunum.masa.acilislar[ts.gorunum.oyuncu];
     if (myAcilis === 'Acilmadi') {
       showToast('İşleme yapabilmek için önce elini açmalısın.', 'error');
       return;
     }
 
-    const md = gorunum.masa.masa_dizileri[masaDiziIdx];
+    const md = ts.gorunum.masa.masa_dizileri[masaDiziIdx];
     if (!md) return;
     if (md.dizi && md.dizi.tur === 'Cift') {
       showToast('Çift dizisine taş işlenemez.', 'error');
       return;
     }
 
-    const handMap = getHandMap();
-    const okey = gorunum.masa.okey;
+    const handMap = getHandMap(ts);
+    const okey = ts.gorunum.masa.okey;
 
     // Birden çok seçili taş sürükleniyorsa hepsini geçerli sırayla işle
     const candidateIds =
-      selectedIds.has(primaryTileId) && selectedIds.size > 1
-        ? Array.from(selectedIds)
+      ts.selectedIds.has(primaryTileId) && ts.selectedIds.size > 1
+        ? Array.from(ts.selectedIds)
         : [primaryTileId];
 
     const simulatedTaslar = md.taslar.map((t) => t.tas);
-    const maxPlayable = Math.max(0, gorunum.el.length - 1);
+    const maxPlayable = Math.max(0, ts.gorunum.el.length - 1);
     const maxToMeld = Math.min(maxPlayable, MAX_MULTI_MELD);
     const remaining = candidateIds.filter((id) => handMap.has(id));
     const orderedToSend = [];
@@ -835,16 +910,16 @@ export function createOkeyUI({ send, showToast, onStand }) {
     }
 
     clearPendingMeldTimers();
-    const startHandKey = lastHandKey;
+    const startHandKey = ts.lastHandKey;
     for (let i = 0; i < orderedToSend.length; i++) {
       const id = orderedToSend[i];
-      selectedIds.delete(id);
+      ts.selectedIds.delete(id);
       if (i === 0) {
         sendHamle({ Isle: { masa_dizi: masaDiziIdx, tas: id } });
       } else {
         const timerId = setTimeout(() => {
           pendingMeldTimers = pendingMeldTimers.filter((t) => t !== timerId);
-          if (!canPlayNow() || lastHandKey !== startHandKey || !getHandMap().has(id)) {
+          if (!canTablePlayNow(ts) || ts.lastHandKey !== startHandKey || !getHandMap(ts).has(id)) {
             return;
           }
           sendHamle({ Isle: { masa_dizi: masaDiziIdx, tas: id } });
@@ -854,19 +929,19 @@ export function createOkeyUI({ send, showToast, onStand }) {
     }
   }
 
-  function evaluateDraftOpening() {
-    const handMap = getHandMap();
-    const okey = gorunum ? gorunum.masa.okey : null;
-    if (draftGroups.length === 0) {
+  function evaluateDraftOpening(ts) {
+    const handMap = getHandMap(ts);
+    const okey = ts.gorunum ? ts.gorunum.masa.okey : null;
+    if (ts.draftGroups.length === 0) {
       return { mode: 'empty', count: 0, total: 0, valid: false, reason: '' };
     }
 
-    const allPairs = draftGroups.every((g) => g.length === 2);
-    const allSets = draftGroups.every((g) => g.length >= 3);
+    const allPairs = ts.draftGroups.every((g) => g.length === 2);
+    const allSets = ts.draftGroups.every((g) => g.length >= 3);
     if (!allPairs && !allSets) {
       return {
         mode: 'mixed',
-        count: draftGroups.length,
+        count: ts.draftGroups.length,
         total: 0,
         valid: false,
         reason: 'Çift ile seri/per karıştırılamaz',
@@ -877,8 +952,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     let totalTiles = 0;
     const usedIds = new Set();
 
-    for (let i = 0; i < draftGroups.length; i++) {
-      const g = draftGroups[i];
+    for (let i = 0; i < ts.draftGroups.length; i++) {
+      const g = ts.draftGroups[i];
       const taslar = [];
       for (let j = 0; j < g.length; j++) {
         const ft = handMap.get(g[j]);
@@ -893,7 +968,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       if (!res) {
         return {
           mode: 'invalid',
-          count: draftGroups.length,
+          count: ts.draftGroups.length,
           total,
           valid: false,
           reason: `Grup ${i + 1} geçersiz`,
@@ -902,18 +977,18 @@ export function createOkeyUI({ send, showToast, onStand }) {
       total += res.deger;
     }
 
-    const leavesOne = gorunum.el.length - totalTiles >= 1;
-    const leftPending = gorunum.soldan_alinan_bekleyen;
+    const leavesOne = ts.gorunum.el.length - totalTiles >= 1;
+    const leftPending = ts.gorunum.soldan_alinan_bekleyen;
     const leftIncluded = leftPending === null || leftPending === undefined || usedIds.has(leftPending);
 
     if (allPairs) {
-      const countOk = draftGroups.length >= 5;
+      const countOk = ts.draftGroups.length >= 5;
       let reason = '';
       if (!leavesOne) reason = 'Atmak için 1 taş kalmalı';
       else if (!leftIncluded) reason = 'Soldan alınan taş eklenmeli';
       return {
         mode: 'cift',
-        count: draftGroups.length,
+        count: ts.draftGroups.length,
         total,
         valid: countOk && leavesOne && leftIncluded,
         meetsThreshold: countOk,
@@ -927,7 +1002,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     else if (!leftIncluded) reason = 'Soldan alınan taş eklenmeli';
     return {
       mode: 'seri',
-      count: draftGroups.length,
+      count: ts.draftGroups.length,
       total,
       valid: sumOk && leavesOne && leftIncluded,
       meetsThreshold: sumOk,
@@ -935,12 +1010,14 @@ export function createOkeyUI({ send, showToast, onStand }) {
     };
   }
 
-  function handleCreateDraftGroup() {
-    if (!isPlayerMode()) return;
-    const handMap = getHandMap();
-    const okey = gorunum.masa.okey;
+  function handleCreateDraftGroup(ts) {
+    if (!isTablePlayerMode(ts)) return;
+    const handMap = getHandMap(ts);
+    const okey = ts.gorunum.masa.okey;
 
-    const picked = Array.from(selectedIds).filter((id) => handMap.has(id) && findDraftGroupOf(id) === -1);
+    const picked = Array.from(ts.selectedIds).filter(
+      (id) => handMap.has(id) && findDraftGroupOf(ts, id) === -1
+    );
     if (picked.length < 2) {
       showToast('Grup yapmak için en az 2 taş (çift) veya 3 taş (seri/per) seç.', 'error');
       return;
@@ -953,8 +1030,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
       return;
     }
 
-    if (draftGroups.length > 0) {
-      const existingIsPair = draftGroups[0].length === 2;
+    if (ts.draftGroups.length > 0) {
+      const existingIsPair = ts.draftGroups[0].length === 2;
       const newIsPair = picked.length === 2;
       if (existingIsPair !== newIsPair) {
         showToast('Açılışta çiftler ile seri/perler karıştırılamaz.', 'error');
@@ -962,56 +1039,58 @@ export function createOkeyUI({ send, showToast, onStand }) {
       }
     }
 
-    draftGroups.push(picked);
-    picked.forEach((id) => selectedIds.delete(id));
-    render();
+    ts.draftGroups.push(picked);
+    picked.forEach((id) => ts.selectedIds.delete(id));
+    markTableDirtyAndRender(ts);
   }
 
-  function handleOpenMelds() {
-    if (!canPlayNow()) return;
-    const ev = evaluateDraftOpening();
+  function handleOpenMelds(ts) {
+    if (!canTablePlayNow(ts)) return;
+    const ev = evaluateDraftOpening(ts);
     if (!ev.valid) {
       if (ev.reason) showToast(ev.reason, 'error');
       else if (ev.mode === 'cift') showToast('Çiftle açmak için en az 5 çift gerekli.', 'error');
       else showToast('Açmak için toplam en az 101 puan gerekli.', 'error');
       return;
     }
-    const payload = draftGroups.map((g) => g.slice());
-    clearDraftAndSelection();
+    const payload = ts.draftGroups.map((g) => g.slice());
+    clearDraftAndSelection(ts);
     sendHamle({ Ac: { diziler: payload } });
   }
 
-  function handleNewMeld() {
-    if (!canPlayNow()) return;
-    const handMap = getHandMap();
-    const picked = Array.from(selectedIds).filter((id) => handMap.has(id));
+  function handleNewMeld(ts) {
+    if (!canTablePlayNow(ts)) return;
+    const handMap = getHandMap(ts);
+    const picked = Array.from(ts.selectedIds).filter((id) => handMap.has(id));
     if (picked.length < 3) {
       showToast('Yeni dizi açmak için en az 3 taş seçmelisin.', 'error');
       return;
     }
-    if (gorunum.el.length - picked.length < 1) {
+    if (ts.gorunum.el.length - picked.length < 1) {
       showToast('Tur taş atarak bitmeli, elde en az 1 taş kalmalıdır.', 'error');
       return;
     }
     const evaluated = evalDizi(
       picked.map((id) => handMap.get(id).tas),
-      gorunum.masa.okey
+      ts.gorunum.masa.okey
     );
     if (!evaluated || evaluated.tur === 'Cift') {
       showToast('Seçili taşlar geçerli bir seri veya per oluşturmuyor.', 'error');
       return;
     }
-    selectedIds.clear();
+    ts.selectedIds.clear();
     sendHamle({ YeniDizi: { taslar: picked } });
   }
 
-  function isSeatAway(seatIdx) {
-    return Boolean(lobbySeats[seatIdx] && lobbySeats[seatIdx].away);
+  function isSeatAway(ts, seatIdx) {
+    return Boolean(ts && ts.lobbySeats[seatIdx] && ts.lobbySeats[seatIdx].away);
   }
 
   // --- Render: Puan Defteri ---
   function renderScorebook() {
-    const visible = Boolean(defter && (mySeat !== null || isSpectatorMode()));
+    const ts = getFocusedTable();
+    const defter = ts ? ts.defter : null;
+    const visible = Boolean(ts && defter && (myTableId === ts.id || isTableSpectatorMode(ts)));
     if (!visible) {
       if (lastScorebookSig !== 'hidden') {
         lastScorebookSig = 'hidden';
@@ -1021,8 +1100,12 @@ export function createOkeyUI({ send, showToast, onStand }) {
       return;
     }
 
-    const awayFlags = [0, 1, 2, 3].map((s) => isSeatAway(s));
+    const isTakimli = Boolean(ts.takimli || defter.takimli);
+    const colOrder = isTakimli ? [0, 2, 1, 3] : [0, 1, 2, 3];
+    const awayFlags = [0, 1, 2, 3].map((s) => isSeatAway(ts, s));
     const sig = JSON.stringify({
+      tableId: ts.id,
+      takimli: isTakimli,
       collapsed: scorebookCollapsed,
       el_sayisi: defter.el_sayisi,
       aktif_el_no: defter.aktif_el_no,
@@ -1037,8 +1120,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     if (sig === lastScorebookSig) return;
     lastScorebookSig = sig;
 
-    if (defter.el_gecmisi.length < animatedRowCount) {
-      animatedRowCount = 0;
+    if (defter.el_gecmisi.length < ts.animatedRowCount) {
+      ts.animatedRowCount = 0;
     }
 
     scorebookEl.classList.remove('hidden');
@@ -1050,9 +1133,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
     const title = document.createElement('span');
     title.className = 'scorebook-title';
+    const modeTag = isTakimli ? ' · Takımlı' : '';
     title.textContent = defter.oyun_bitti
-      ? `Puan Defteri (Bitti)`
-      : `Puan Defteri (El ${defter.aktif_el_no}/${defter.el_sayisi})`;
+      ? `Puan Defteri${modeTag} (Bitti)`
+      : `Puan Defteri${modeTag} (El ${defter.aktif_el_no}/${defter.el_sayisi})`;
     head.appendChild(title);
 
     const toggleBtn = document.createElement('button');
@@ -1061,7 +1145,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     toggleBtn.textContent = scorebookCollapsed ? 'Aç' : 'Küçült';
     toggleBtn.addEventListener('click', () => {
       scorebookCollapsed = !scorebookCollapsed;
-      render();
+      markTableDirtyAndRender(ts);
     });
     head.appendChild(toggleBtn);
     scorebookEl.appendChild(head);
@@ -1071,7 +1155,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     const body = document.createElement('div');
     body.className = 'scorebook-body';
 
-    // Sütun başlıkları (oyuncu adları)
+    // Sütun başlıkları (takımlı oyunda takım sırası A: 0,2 ardından B: 1,3; ad yanında takım etiketi)
     const headerRow = document.createElement('div');
     headerRow.className = 'scorebook-grid-row scorebook-col-head';
     const elColHead = document.createElement('div');
@@ -1079,10 +1163,11 @@ export function createOkeyUI({ send, showToast, onStand }) {
     elColHead.textContent = 'El';
     headerRow.appendChild(elColHead);
 
-    for (let s = 0; s < 4; s++) {
+    for (let ci = 0; ci < colOrder.length; ci++) {
+      const s = colOrder[ci];
       const col = document.createElement('div');
       col.className = 'scorebook-cell';
-      const base = defter.oyuncu_adlari[s] || `O${s + 1}`;
+      const base = formatPlayerName(defter.oyuncu_adlari[s] || `O${s + 1}`, s, isTakimli);
       col.textContent = awayFlags[s] ? `${base} (uzakta)` : base;
       headerRow.appendChild(col);
     }
@@ -1093,7 +1178,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       const rec = defter.el_gecmisi[idx];
       const row = document.createElement('div');
       row.className = 'scorebook-grid-row';
-      if (idx >= animatedRowCount) {
+      if (idx >= ts.animatedRowCount) {
         row.classList.add('score-row-new');
       }
 
@@ -1103,7 +1188,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
       elCell.textContent = tag ? `${rec.kayit_no}. ${tag}` : `${rec.kayit_no}.`;
       row.appendChild(elCell);
 
-      for (let s = 0; s < 4; s++) {
+      for (let ci = 0; ci < colOrder.length; ci++) {
+        const s = colOrder[ci];
         const cell = document.createElement('div');
         cell.className = 'scorebook-cell';
 
@@ -1128,7 +1214,11 @@ export function createOkeyUI({ send, showToast, onStand }) {
     }
 
     // Devam eden elde kesilen anlık cezalar
-    if (!defter.oyun_bitti && Array.isArray(defter.aktif_cezalar) && defter.aktif_cezalar.length > 0) {
+    if (
+      !defter.oyun_bitti &&
+      Array.isArray(defter.aktif_cezalar) &&
+      defter.aktif_cezalar.length > 0
+    ) {
       const liveRow = document.createElement('div');
       liveRow.className = 'scorebook-grid-row';
 
@@ -1137,7 +1227,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
       elCell.textContent = 'Şimdi';
       liveRow.appendChild(elCell);
 
-      for (let s = 0; s < 4; s++) {
+      for (let ci = 0; ci < colOrder.length; ci++) {
+        const s = colOrder[ci];
         const cell = document.createElement('div');
         cell.className = 'scorebook-cell';
         const seatPens = defter.aktif_cezalar.filter((c) => c.oyuncu === s);
@@ -1156,7 +1247,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       body.appendChild(liveRow);
     }
 
-    // Alt toplam satırı
+    // Alt toplam satırı (puan bireysel; ortak takım toplamı yok)
     const totalRow = document.createElement('div');
     totalRow.className = 'scorebook-grid-row scorebook-total-row';
     const totLabel = document.createElement('div');
@@ -1166,7 +1257,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
     const leaderSeat = Array.isArray(defter.siralama) ? defter.siralama[0] : -1;
     const hasScores = defter.el_gecmisi.length > 0;
-    for (let s = 0; s < 4; s++) {
+    for (let ci = 0; ci < colOrder.length; ci++) {
+      const s = colOrder[ci];
       const cell = document.createElement('div');
       cell.className = 'scorebook-cell';
       if (hasScores && s === leaderSeat) cell.classList.add('scorebook-leader');
@@ -1176,22 +1268,22 @@ export function createOkeyUI({ send, showToast, onStand }) {
     body.appendChild(totalRow);
 
     scorebookEl.appendChild(body);
-    animatedRowCount = defter.el_gecmisi.length;
+    ts.animatedRowCount = defter.el_gecmisi.length;
   }
 
   // --- Render: Lobi (4 sandalye dolmayı bekliyor) ---
-  function renderLobby() {
+  function renderLobby(ts) {
     rootEl.className = 'okey-lobby';
     rootEl.replaceChildren();
 
-    const occupiedCount = lobbySeats.filter(Boolean).length;
+    const occupiedCount = ts.lobbySeats.filter(Boolean).length;
 
     const header = document.createElement('div');
     header.className = 'okey-lobby-header';
 
     const title = document.createElement('div');
     title.className = 'okey-lobby-title';
-    title.textContent = `101 Okey Masası (${occupiedCount}/4)`;
+    title.textContent = `Masa ${ts.id + 1} · 101 Okey (${occupiedCount}/4)`;
     header.appendChild(title);
 
     const standBtn = document.createElement('button');
@@ -1206,15 +1298,16 @@ export function createOkeyUI({ send, showToast, onStand }) {
     const seatsGrid = document.createElement('div');
     seatsGrid.className = 'okey-lobby-seats';
     for (let s = 0; s < 4; s++) {
-      const p = lobbySeats[s];
+      const p = ts.lobbySeats[s];
       const seatCard = document.createElement('div');
       seatCard.className = 'okey-lobby-seat';
       if (!p) seatCard.classList.add('empty');
       if (s === mySeat) seatCard.classList.add('me');
       if (p && p.away) seatCard.classList.add('away');
+      const teamPrefix = ts.selectedTakimli ? `(${teamOfSeat(s)}) ` : '';
       seatCard.textContent = p
-        ? `${s + 1}. ${p.name}${p.away ? ' (uzakta)' : ''}`
-        : `${s + 1}. Boş`;
+        ? `${s + 1}. ${teamPrefix}${p.name}${p.away ? ' (uzakta)' : ''}`
+        : `${s + 1}. ${teamPrefix}Boş`;
       seatsGrid.appendChild(seatCard);
     }
     rootEl.appendChild(seatsGrid);
@@ -1227,91 +1320,133 @@ export function createOkeyUI({ send, showToast, onStand }) {
     if (occupiedCount < 4) {
       note.textContent = `Oyunu başlatmak için ${4 - occupiedCount} kişi daha oturmalı · E: Çay ısmarla`;
     } else if (mySeat === 0) {
-      note.textContent = 'Masa doldu! 5 ellik 101 Okey oyununu başlatabilirsin.';
+      note.textContent = ts.selectedTakimli
+        ? 'Masa doldu! Takımlı (A: 1+3, B: 2+4) 5 ellik oyunu başlatabilirsin.'
+        : 'Masa doldu! 5 ellik 101 Okey oyununu başlatabilirsin.';
     } else {
-      const hostName = lobbySeats[0] ? lobbySeats[0].name : '1. sandalye';
+      const hostName = ts.lobbySeats[0] ? ts.lobbySeats[0].name : '1. sandalye';
       note.textContent = `Masa doldu! ${hostName} oyunu başlatabilir…`;
     }
     footer.appendChild(note);
 
     if (occupiedCount === 4 && mySeat === 0) {
+      const controls = document.createElement('div');
+      controls.className = 'okey-btn-group';
+
+      const soloBtn = document.createElement('button');
+      soloBtn.type = 'button';
+      soloBtn.className = ts.selectedTakimli ? 'okey-btn' : 'okey-btn okey-btn-gold';
+      soloBtn.textContent = 'Takımsız';
+      soloBtn.setAttribute('aria-pressed', ts.selectedTakimli ? 'false' : 'true');
+      soloBtn.addEventListener('click', () => {
+        if (!ts.selectedTakimli) return;
+        ts.selectedTakimli = false;
+        markTableDirtyAndRender(ts);
+      });
+      controls.appendChild(soloBtn);
+
+      const teamBtn = document.createElement('button');
+      teamBtn.type = 'button';
+      teamBtn.className = ts.selectedTakimli ? 'okey-btn okey-btn-gold' : 'okey-btn';
+      teamBtn.textContent = 'Takımlı';
+      teamBtn.setAttribute('aria-pressed', ts.selectedTakimli ? 'true' : 'false');
+      teamBtn.addEventListener('click', () => {
+        if (ts.selectedTakimli) return;
+        ts.selectedTakimli = true;
+        markTableDirtyAndRender(ts);
+      });
+      controls.appendChild(teamBtn);
+
       const startBtn = document.createElement('button');
       startBtn.type = 'button';
       startBtn.className = 'okey-btn okey-btn-primary';
       startBtn.textContent = 'Oyunu Başlat';
       startBtn.addEventListener('click', () => {
-        send({ t: 'okey_start' });
+        send({ t: 'okey_start', masa: ts.id, takimli: Boolean(ts.selectedTakimli) });
       });
-      footer.appendChild(startBtn);
+      controls.appendChild(startBtn);
+
+      footer.appendChild(controls);
     }
 
     rootEl.appendChild(footer);
   }
 
   // --- Saf ViewModel (3D masa + ince HUD ortak kaynağı) ---
-  function computeViewModel() {
-    const active = hasActiveGame();
-    const playerMode = isPlayerMode();
-    const spectatorMode = isSpectatorMode();
+  function computeViewModel(ts) {
+    const active = tableHasActiveGame(ts);
+    const playerMode = isTablePlayerMode(ts);
+    const spectatorMode = isTableSpectatorMode(ts);
+    const seatedHere = myTableId === ts.id && mySeat !== null;
     const phase = playerMode
       ? 'game'
       : spectatorMode
         ? 'spectate'
-        : mySeat !== null
+        : seatedHere
           ? 'lobby'
           : 'idle';
 
-    const masa = active ? gorunum.masa : null;
+    const masa = active ? ts.gorunum.masa : null;
+    const defter = ts.defter;
+    const isTakimli = Boolean(ts.takimli || (defter && defter.takimli));
     const names = active && defter ? defter.oyuncu_adlari : null;
-    const perspectiveSeat = playerMode ? gorunum.oyuncu : 0;
+    const perspectiveSeat = playerMode ? ts.gorunum.oyuncu : 0;
     const rightSeat = (perspectiveSeat + 1) % 4;
     const leftSeat = (perspectiveSeat + 3) % 4;
+    const seatHere = seatedHere ? mySeat : null;
 
     const seats = [0, 1, 2, 3].map((s) => {
-      const lobbyP = lobbySeats[s];
+      const lobbyP = ts.lobbySeats[s];
       const name = (names && names[s]) || (lobbyP && lobbyP.name) || `Oyuncu ${s + 1}`;
       const occupied = Boolean(active || lobbyP);
       return {
         index: s,
         occupied,
-        isMine: mySeat === s,
+        isMine: seatHere === s,
         name,
+        team: isTakimli ? teamOfSeat(s) : null,
         handCount: masa ? (masa.el_sayilari[s] ?? 0) : 0,
         openType: masa ? (masa.acilislar[s] || 'Acilmadi') : 'Acilmadi',
         lastDiscard: masa ? (masa.son_atiklar[s] || null) : null,
-        discardCount: masa && Array.isArray(masa.atik_sayilari) ? (masa.atik_sayilari[s] ?? 0) : 0,
+        discardCount:
+          masa && Array.isArray(masa.atik_sayilari) ? (masa.atik_sayilari[s] ?? 0) : 0,
         isTurn: Boolean(masa && masa.durum === 'DevamEdiyor' && masa.sira === s),
         isDealer: Boolean(masa && masa.dagitici === s),
-        away: isSeatAway(s),
+        away: isSeatAway(ts, s),
       };
     });
 
-    const tilesById = getHandMap();
-    const myTurn = isMyTurn();
-    const canDraw = canDrawNow();
-    const canPlay = canPlayNow();
-    const myOpened = Boolean(playerMode && masa && masa.acilislar[gorunum.oyuncu] !== 'Acilmadi');
-    const myOpenType = playerMode && masa ? masa.acilislar[gorunum.oyuncu] : 'Acilmadi';
+    const tilesById = getHandMap(ts);
+    const myTurn = isTableMyTurn(ts);
+    const canDraw = canTableDrawNow(ts);
+    const canPlay = canTablePlayNow(ts);
+    const myOpened = Boolean(
+      playerMode && masa && masa.acilislar[ts.gorunum.oyuncu] !== 'Acilmadi'
+    );
+    const myOpenType = playerMode && masa ? masa.acilislar[ts.gorunum.oyuncu] : 'Acilmadi';
     const canMeld = Boolean(canPlay && myOpened);
     const leftTopTile = masa ? masa.son_atiklar[leftSeat] : null;
     const canTakeLeft = Boolean(
-      playerMode && canDraw && leftTopTile && !gorunum.soldan_geri_birakti
+      playerMode && canDraw && leftTopTile && !ts.gorunum.soldan_geri_birakti
     );
-    const canReturnLeft = Boolean(playerMode && gorunum.soldan_geri_birakabilir);
+    const canReturnLeft = Boolean(playerMode && ts.gorunum.soldan_geri_birakabilir);
     const leftPendingId =
-      playerMode && gorunum.soldan_alinan_bekleyen !== null && gorunum.soldan_alinan_bekleyen !== undefined
-        ? gorunum.soldan_alinan_bekleyen
+      playerMode &&
+      ts.gorunum.soldan_alinan_bekleyen !== null &&
+      ts.gorunum.soldan_alinan_bekleyen !== undefined
+        ? ts.gorunum.soldan_alinan_bekleyen
         : null;
 
-    const meldler = masa && Array.isArray(masa.masa_dizileri)
-      ? masa.masa_dizileri.map((md) => ({
-          indeks: md.indeks,
-          sahip: md.sahip,
-          taslar: md.taslar,
-          dizi: md.dizi,
-          ordered: orderTableMeldTiles(md, masa.okey),
-        }))
-      : [];
+    const meldler =
+      masa && Array.isArray(masa.masa_dizileri)
+        ? masa.masa_dizileri.map((md) => ({
+            indeks: md.indeks,
+            sahip: md.sahip,
+            taslar: md.taslar,
+            dizi: md.dizi,
+            ordered: orderTableMeldTiles(md, masa.okey),
+          }))
+        : [];
 
     // Üst durum çubuğu metni ve rengi
     let statusText = '';
@@ -1326,20 +1461,22 @@ export function createOkeyUI({ send, showToast, onStand }) {
         ? `★ ${RENK_LABELS[masa.okey.renk] || masa.okey.renk} ${masa.okey.sayi}`
         : '';
 
-      const turnAway = masa.durum === 'DevamEdiyor' && isSeatAway(masa.sira);
-      const turnName = (names && names[masa.sira]) || `Oyuncu ${masa.sira + 1}`;
+      const turnAway = masa.durum === 'DevamEdiyor' && isSeatAway(ts, masa.sira);
+      const rawTurnName = (names && names[masa.sira]) || `Oyuncu ${masa.sira + 1}`;
+      const turnName = formatPlayerName(rawTurnName, masa.sira, isTakimli);
 
       if (defter.oyun_bitti) {
-        const wSeat = gameOverInfo ? gameOverInfo.kazanan : defter.siralama[0];
-        const wName =
-          (gameOverInfo && gameOverInfo.kazanan_adi) ||
+        const wSeat = ts.gameOverInfo ? ts.gameOverInfo.kazanan : defter.siralama[0];
+        const rawWName =
+          (ts.gameOverInfo && ts.gameOverInfo.kazanan_adi) ||
           (names && names[wSeat]) ||
           `Oyuncu ${wSeat + 1}`;
+        const wName = formatPlayerName(rawWName, wSeat, isTakimli);
         statusText = `Oyun Bitti · Kazanan: ${wName}`;
         statusVariant = 'my-turn';
       } else if (masa.durum !== 'DevamEdiyor') {
         const bitis = masa.durum && masa.durum.Bitti;
-        statusText = `${bitisSummaryText(bitis, names)} · Yeni el 3 sn içinde…`;
+        statusText = `${bitisSummaryText(bitis, names, isTakimli)} · Yeni el 3 sn içinde…`;
       } else if (turnAway) {
         statusVariant = 'away-wait';
         statusText = spectatorMode
@@ -1350,7 +1487,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       } else if (myTurn) {
         statusVariant = 'my-turn';
         if (canDraw) {
-          statusText = gorunum.soldan_geri_birakti
+          statusText = ts.gorunum.soldan_geri_birakti
             ? 'Sıra SENDE — Desteden taş çekmelisin'
             : 'Sıra SENDE — Desteden çek veya soldan al';
         } else if (leftPendingId !== null) {
@@ -1363,31 +1500,36 @@ export function createOkeyUI({ send, showToast, onStand }) {
       }
 
       if (defter.oyun_bitti) {
-        const winnerSeat = gameOverInfo ? gameOverInfo.kazanan : defter.siralama[0];
-        const winnerName =
-          (gameOverInfo && gameOverInfo.kazanan_adi) ||
+        const winnerSeat = ts.gameOverInfo ? ts.gameOverInfo.kazanan : defter.siralama[0];
+        const rawWinnerName =
+          (ts.gameOverInfo && ts.gameOverInfo.kazanan_adi) ||
           (names && names[winnerSeat]) ||
           `Oyuncu ${winnerSeat + 1}`;
+        const winnerName = formatPlayerName(rawWinnerName, winnerSeat, isTakimli);
         const order = defter.siralama || [0, 1, 2, 3];
         const ranks = order.map((s, idx) => ({
           place: idx + 1,
-          name: (names && names[s]) || `O${s + 1}`,
+          name: formatPlayerName((names && names[s]) || `O${s + 1}`, s, isTakimli),
+          team: isTakimli ? teamOfSeat(s) : null,
           total: defter.toplamlar[s] ?? 0,
           isWinner: idx === 0,
         }));
         gameOver = {
+          elSayisi: defter.el_sayisi,
           winnerName,
           ranks,
-          canRestart: Boolean(!spectatorMode && mySeat === 0 && lobbySeats.every(Boolean)),
+          canRestart: Boolean(
+            !spectatorMode && seatedHere && mySeat === 0 && ts.lobbySeats.every(Boolean)
+          ),
         };
       }
     }
 
     // Taslak açma özeti ve seçili taş önizlemesi
-    const draftEval = playerMode && !myOpened ? evaluateDraftOpening() : null;
+    const draftEval = playerMode && !myOpened ? evaluateDraftOpening(ts) : null;
     const draftSummaries =
       playerMode && !myOpened && masa
-        ? draftGroups.map((g, gi) => {
+        ? ts.draftGroups.map((g, gi) => {
             const taslar = g.map((id) => tilesById.get(id)?.tas).filter(Boolean);
             const ev = evalDizi(taslar, masa.okey);
             const label =
@@ -1399,8 +1541,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
         : [];
 
     let selectedPreview = null;
-    if (playerMode && !myOpened && draftGroups.length === 0 && selectedIds.size >= 2 && masa) {
-      const selTaslar = Array.from(selectedIds)
+    if (playerMode && !myOpened && ts.draftGroups.length === 0 && ts.selectedIds.size >= 2 && masa) {
+      const selTaslar = Array.from(ts.selectedIds)
         .map((id) => tilesById.get(id)?.tas)
         .filter(Boolean);
       const selEv = evalDizi(selTaslar, masa.okey);
@@ -1411,23 +1553,26 @@ export function createOkeyUI({ send, showToast, onStand }) {
     }
 
     return {
-      version: vmVersion,
-      handKey: active ? activeHandKey : '',
+      tableId: ts.id,
+      takimli: isTakimli,
+      selectedTakimli: Boolean(ts.selectedTakimli),
+      version: ts.vmVersion,
+      handKey: active ? ts.activeHandKey : '',
       phase,
       hasActiveGame: active,
-      mySeat,
+      mySeat: seatHere,
       perspectiveSeat,
       leftSeat,
       rightSeat,
       seats,
-      myRack: rackSlots.slice(),
+      myRack: ts.rackSlots.slice(),
       tilesById,
       okey: masa ? masa.okey : null,
       gosterge: masa ? masa.gosterge : null,
       desteSayisi: masa ? (masa.deste_sayisi ?? 0) : 0,
       meldler,
-      selectedIds: new Set(selectedIds),
-      draftGroups: draftGroups.map((g) => g.slice()),
+      selectedIds: new Set(ts.selectedIds),
+      draftGroups: ts.draftGroups.map((g) => g.slice()),
       draftEval,
       draftSummaries,
       selectedPreview,
@@ -1445,58 +1590,64 @@ export function createOkeyUI({ send, showToast, onStand }) {
       okeyText,
       gameOver,
       scorebookCollapsed,
-      hasScorebook: Boolean(defter && (mySeat !== null || spectatorMode)),
+      hasScorebook: Boolean(defter && (seatedHere || spectatorMode)),
     };
   }
 
-  function buildViewModel() {
-    if (cachedVmVersion !== vmVersion || !cachedVm) {
-      cachedVm = computeViewModel();
-      cachedVmVersion = vmVersion;
+  function buildViewModel(tableId) {
+    const ts = Number.isInteger(tableId)
+      ? getTable(tableId)
+      : getFocusedTable() || tables[0];
+    if (!ts) return null;
+    if (ts.cachedVmVersion !== ts.vmVersion || !ts.cachedVm) {
+      ts.cachedVm = computeViewModel(ts);
+      ts.cachedVmVersion = ts.vmVersion;
     }
-    return cachedVm;
+    return ts.cachedVm;
   }
 
   // --- Kullanıcı Niyeti İşleyici (3D Masa + İnce HUD) ---
-  function handleIntent(intent) {
+  function handleIntent(intent, explicitTableId) {
     if (!intent || !intent.type) return;
+    const ts =
+      explicitTableId !== undefined ? getTable(explicitTableId) : getFocusedTable();
 
     switch (intent.type) {
       case 'clickTile': {
-        if (!isPlayerMode()) return;
+        if (!ts || !isTablePlayerMode(ts)) return;
         const tasId = intent.tasId;
-        const handMap = getHandMap();
+        const handMap = getHandMap(ts);
         const ft = handMap.get(tasId);
         if (!ft) return;
 
-        const draftIdx = findDraftGroupOf(tasId);
+        const draftIdx = findDraftGroupOf(ts, tasId);
         if (draftIdx >= 0) {
           showToast(`Bu taş G${draftIdx + 1} taslağında; çıkarmak için × simgesine tıkla.`);
           return;
         }
 
         const now = performance.now();
-        if (lastClickedTileId === tasId && now - lastClickTime < 350) {
-          lastClickedTileId = null;
-          lastClickTime = 0;
-          selectedIds.delete(tasId);
-          if (canPlayNow()) {
-            attemptDiscard(ft);
+        if (ts.lastClickedTileId === tasId && now - ts.lastClickTime < 350) {
+          ts.lastClickedTileId = null;
+          ts.lastClickTime = 0;
+          ts.selectedIds.delete(tasId);
+          if (canTablePlayNow(ts)) {
+            attemptDiscard(ts, ft);
           } else {
-            render();
+            markTableDirtyAndRender(ts);
           }
           return;
         }
-        lastClickedTileId = tasId;
-        lastClickTime = now;
-        if (selectedIds.has(tasId)) selectedIds.delete(tasId);
-        else selectedIds.add(tasId);
-        render();
+        ts.lastClickedTileId = tasId;
+        ts.lastClickTime = now;
+        if (ts.selectedIds.has(tasId)) ts.selectedIds.delete(tasId);
+        else ts.selectedIds.add(tasId);
+        markTableDirtyAndRender(ts);
         return;
       }
 
       case 'moveRackTile': {
-        if (!isPlayerMode()) return;
+        if (!ts || !isTablePlayerMode(ts)) return;
         const { tasId, toSlot } = intent;
         if (
           tasId === null ||
@@ -1507,57 +1658,57 @@ export function createOkeyUI({ send, showToast, onStand }) {
         ) {
           return;
         }
-        const fromSlot = rackSlots.indexOf(tasId);
+        const fromSlot = ts.rackSlots.indexOf(tasId);
         if (fromSlot === -1 || fromSlot === toSlot) {
           return;
         }
-        const tmp = rackSlots[toSlot];
-        rackSlots[toSlot] = rackSlots[fromSlot];
-        rackSlots[fromSlot] = tmp;
-        render();
+        const tmp = ts.rackSlots[toSlot];
+        ts.rackSlots[toSlot] = ts.rackSlots[fromSlot];
+        ts.rackSlots[fromSlot] = tmp;
+        markTableDirtyAndRender(ts);
         return;
       }
 
       case 'discardTile': {
-        if (!isPlayerMode()) return;
-        const ft = getHandMap().get(intent.tasId);
-        if (ft) attemptDiscard(ft);
+        if (!ts || !isTablePlayerMode(ts)) return;
+        const ft = getHandMap(ts).get(intent.tasId);
+        if (ft) attemptDiscard(ts, ft);
         return;
       }
 
       case 'meldToTable': {
-        if (!isPlayerMode()) return;
+        if (!ts || !isTablePlayerMode(ts)) return;
         const masaDizi = intent.masaDizi;
         if (!Number.isInteger(masaDizi)) return;
         if (intent.tasId !== undefined && intent.tasId !== null) {
-          attemptMeldToTable(masaDizi, intent.tasId);
-        } else if (selectedIds.size > 0) {
-          const firstId = Array.from(selectedIds)[0];
-          attemptMeldToTable(masaDizi, firstId);
+          attemptMeldToTable(ts, masaDizi, intent.tasId);
+        } else if (ts.selectedIds.size > 0) {
+          const firstId = Array.from(ts.selectedIds)[0];
+          attemptMeldToTable(ts, masaDizi, firstId);
         }
         return;
       }
 
       case 'drawDeck': {
-        if (!canDrawNow()) return;
+        if (!ts || !canTableDrawNow(ts)) return;
         // Sürükle-bırakta hedef yuva hatırlanır; tıklamada (toSlot yok) eski davranış
-        setDrawTarget(intent.toSlot, null);
+        setDrawTarget(ts, intent.toSlot, null);
         sendHamle('DestedenCek');
         return;
       }
 
       case 'takeLeft': {
-        if (!canDrawNow() || gorunum.soldan_geri_birakti) return;
-        const leftSeat = (gorunum.oyuncu + 3) % 4;
-        const leftTop = gorunum.masa.son_atiklar[leftSeat];
+        if (!ts || !canTableDrawNow(ts) || ts.gorunum.soldan_geri_birakti) return;
+        const leftSeat = (ts.gorunum.oyuncu + 3) % 4;
+        const leftTop = ts.gorunum.masa.son_atiklar[leftSeat];
         if (!leftTop) return;
-        setDrawTarget(intent.toSlot, leftTop.id);
+        setDrawTarget(ts, intent.toSlot, leftTop.id);
         sendHamle('SoldanAl');
         return;
       }
 
       case 'returnLeft': {
-        if (!isPlayerMode() || !gorunum.soldan_geri_birakabilir) return;
+        if (!ts || !isTablePlayerMode(ts) || !ts.gorunum.soldan_geri_birakabilir) return;
         openConfirmModal(
           'Taşı Geri Bırak (+101 Ceza)',
           'Soldan aldığın taşı kullanamadığın için geri bırakırsan +101 ceza alırsın ve desteden çekmen gerekir. Emin misin?',
@@ -1568,16 +1719,16 @@ export function createOkeyUI({ send, showToast, onStand }) {
       }
 
       case 'sortSeri': {
-        if (!isPlayerMode()) return;
-        rackSlots = sortRackAsSeri(gorunum.el, gorunum.masa.okey);
-        render();
+        if (!ts || !isTablePlayerMode(ts)) return;
+        ts.rackSlots = sortRackAsSeri(ts.gorunum.el, ts.gorunum.masa.okey);
+        markTableDirtyAndRender(ts);
         return;
       }
 
       case 'sortCift': {
-        if (!isPlayerMode()) return;
-        rackSlots = sortRackAsCift(gorunum.el, gorunum.masa.okey);
-        render();
+        if (!ts || !isTablePlayerMode(ts)) return;
+        ts.rackSlots = sortRackAsCift(ts.gorunum.el, ts.gorunum.masa.okey);
+        markTableDirtyAndRender(ts);
         return;
       }
 
@@ -1587,31 +1738,37 @@ export function createOkeyUI({ send, showToast, onStand }) {
       }
 
       case 'createDraftGroup': {
-        handleCreateDraftGroup();
+        if (ts) handleCreateDraftGroup(ts);
         return;
       }
 
       case 'removeDraftGroup': {
-        if (Number.isInteger(intent.index) && intent.index >= 0 && intent.index < draftGroups.length) {
-          draftGroups.splice(intent.index, 1);
-          render();
+        if (
+          ts &&
+          Number.isInteger(intent.index) &&
+          intent.index >= 0 &&
+          intent.index < ts.draftGroups.length
+        ) {
+          ts.draftGroups.splice(intent.index, 1);
+          markTableDirtyAndRender(ts);
         }
         return;
       }
 
       case 'openMelds': {
-        handleOpenMelds();
+        if (ts) handleOpenMelds(ts);
         return;
       }
 
       case 'newMeld': {
-        handleNewMeld();
+        if (ts) handleNewMeld(ts);
         return;
       }
 
       case 'toggleScorebook': {
         scorebookCollapsed = !scorebookCollapsed;
-        render();
+        if (ts) markTableDirtyAndRender(ts);
+        else render();
         return;
       }
 
@@ -1625,9 +1782,16 @@ export function createOkeyUI({ send, showToast, onStand }) {
         return;
       }
 
+      case 'setTakimli': {
+        if (!ts) return;
+        ts.selectedTakimli = Boolean(intent.takimli);
+        markTableDirtyAndRender(ts);
+        return;
+      }
+
       case 'restartGame': {
-        if (mySeat === 0 && lobbySeats.every(Boolean)) {
-          send({ t: 'okey_start' });
+        if (ts && myTableId === ts.id && mySeat === 0 && ts.lobbySeats.every(Boolean)) {
+          send({ t: 'okey_start', masa: ts.id, takimli: Boolean(ts.selectedTakimli) });
         }
         return;
       }
@@ -1638,24 +1802,38 @@ export function createOkeyUI({ send, showToast, onStand }) {
   }
 
   function hasSelection() {
-    return selectedIds.size > 0;
+    const ts = myTableId !== null ? tables[myTableId] : null;
+    return Boolean(ts && ts.selectedIds.size > 0);
   }
 
   function clearSelection() {
-    if (selectedIds.size === 0) return false;
-    selectedIds.clear();
-    render();
+    const ts = myTableId !== null ? tables[myTableId] : null;
+    if (!ts || ts.selectedIds.size === 0) return false;
+    ts.selectedIds.clear();
+    markTableDirtyAndRender(ts);
     return true;
   }
 
+  function markTableDirtyAndRender(ts) {
+    if (ts) ts.vmVersion += 1;
+    render();
+  }
+
   function render() {
-    vmVersion += 1;
     renderScorebook();
-    const vm = buildViewModel();
+    const focused = getFocusedTable();
+    if (!focused) {
+      hud.update(null);
+      rootEl.className = 'hidden';
+      rootEl.replaceChildren();
+      return;
+    }
+
+    const vm = buildViewModel(focused.id);
     hud.update(vm);
 
     if (vm.phase === 'lobby') {
-      renderLobby();
+      renderLobby(focused);
       return;
     }
 
@@ -1664,94 +1842,153 @@ export function createOkeyUI({ send, showToast, onStand }) {
   }
 
   // --- Dış API ---
-  function syncTable({ myId: nextId, mySeat: nextSeat, seats }) {
-    const normalizedSeat = Number.isInteger(nextSeat) ? nextSeat : null;
-    const seatSig = seats
-      .map((s) => (s ? `${s.id}:${s.name}:${s.away ? 1 : 0}` : '-'))
+  function syncTables({ myId: nextId, myTableId: nextTableId, mySeat: nextSeat, tableSeats }) {
+    const normalizedTableId =
+      Number.isInteger(nextTableId) && nextTableId >= 0 && nextTableId < tables.length
+        ? nextTableId
+        : null;
+    const normalizedSeat =
+      normalizedTableId !== null && Number.isInteger(nextSeat) ? nextSeat : null;
+
+    const allSeatsSig = tables
+      .map((_, ti) => {
+        const seats = (tableSeats && tableSeats[ti]) || [null, null, null, null];
+        return seats
+          .map((s) => (s ? `${s.id}:${s.name}:${s.away ? 1 : 0}` : '-'))
+          .join(',');
+      })
       .join('|');
-    const sig = `${nextId ?? ''}|${normalizedSeat ?? 'none'}|${seatSig}`;
+    const sig = `${nextId ?? ''}|${normalizedTableId ?? 'none'}:${normalizedSeat ?? 'none'}|${allSeatsSig}`;
     if (sig === lastTableSyncSig) return;
     lastTableSyncSig = sig;
 
+    const prevTableId = myTableId;
     const prevSeat = mySeat;
     myId = nextId;
+    myTableId = normalizedTableId;
     mySeat = normalizedSeat;
-    lobbySeats = seats.slice(0, 4);
+
+    for (let ti = 0; ti < tables.length; ti++) {
+      const ts = tables[ti];
+      const nextSeats = (tableSeats && tableSeats[ti]) || [null, null, null, null];
+      ts.lobbySeats = nextSeats.slice(0, 4);
+      ts.vmVersion += 1;
+    }
 
     if (mySeat !== null) {
-      spectating = false;
-    } else if (prevSeat !== null && mySeat === null) {
+      spectatingTableId = null;
+    } else if (prevSeat !== null && prevTableId !== null && mySeat === null) {
       // Masadan kalkıldı: yerel taslak ve seçimi temizle
+      const prevTs = tables[prevTableId];
       clearPendingMeldTimers();
-      clearDraftAndSelection();
+      clearDraftAndSelection(prevTs);
       closeModal();
-      if (role === 'oyuncu') {
-        role = null;
-        gorunum = null;
-        defter = null;
-        gameOverInfo = null;
-        activeHandKey = '';
+      if (prevTs && prevTs.role === 'oyuncu') {
+        prevTs.role = null;
+        prevTs.gorunum = null;
+        prevTs.defter = null;
+        prevTs.takimli = false;
+        prevTs.gameOverInfo = null;
+        prevTs.activeHandKey = '';
+        prevTs.vmVersion += 1;
       }
     }
 
     render();
+  }
+
+  // Geriye uyum (tek masa imzası)
+  function syncTable({ myId: nextId, mySeat: nextSeat, seats }) {
+    const tableSeats = tables.map((_, ti) => (ti === 0 ? seats : [null, null, null, null]));
+    syncTables({
+      myId: nextId,
+      myTableId: Number.isInteger(nextSeat) ? 0 : null,
+      mySeat: nextSeat,
+      tableSeats,
+    });
   }
 
   function handleOkeyDurum(msg) {
     if (!msg || !msg.gorunum || !msg.defter) return;
-    role = msg.rol || (Array.isArray(msg.gorunum.el) ? 'oyuncu' : 'izleyici');
-    gorunum = msg.gorunum;
-    defter = msg.defter;
-    if (!defter.oyun_bitti) {
-      gameOverInfo = null;
+    const tableId = resolveMessageTableId(msg, 0);
+    if (tableId === null) return;
+    const ts = tables[tableId];
+
+    ts.role = msg.rol || (Array.isArray(msg.gorunum.el) ? 'oyuncu' : 'izleyici');
+    ts.gorunum = msg.gorunum;
+    ts.defter = msg.defter;
+    ts.takimli = Boolean(
+      typeof msg.takimli === 'boolean' ? msg.takimli : msg.defter.takimli
+    );
+    if (!ts.defter.oyun_bitti) {
+      ts.gameOverInfo = null;
     }
 
-    const masa = gorunum.masa;
+    const masa = ts.gorunum.masa;
     if (masa) {
       const gId = Array.isArray(masa.gosterge) ? masa.gosterge[0] : -1;
       const statusFlag = masa.durum === 'DevamEdiyor' ? 'A' : 'B';
-      const gecmisLen = Array.isArray(defter.el_gecmisi) ? defter.el_gecmisi.length : 0;
-      const aktifEl = defter.aktif_el_no ?? 0;
-      const tamamlananEl = defter.tamamlanan_el ?? 0;
+      const gecmisLen = Array.isArray(ts.defter.el_gecmisi) ? ts.defter.el_gecmisi.length : 0;
+      const aktifEl = ts.defter.aktif_el_no ?? 0;
+      const tamamlananEl = ts.defter.tamamlanan_el ?? 0;
 
       if (masa.durum === 'DevamEdiyor') {
-        activeHandKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${gId}`;
-      } else if (!activeHandKey) {
-        activeHandKey = `B:${aktifEl}:${tamamlananEl}:${gecmisLen}:${gId}`;
+        ts.activeHandKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${gId}`;
+      } else if (!ts.activeHandKey) {
+        ts.activeHandKey = `B:${aktifEl}:${tamamlananEl}:${gecmisLen}:${gId}`;
       }
 
-      if (role === 'oyuncu' && Array.isArray(gorunum.el)) {
+      if (ts.role === 'oyuncu' && Array.isArray(ts.gorunum.el)) {
         const handKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${statusFlag}:${gId}`;
-        syncRackWithHand(gorunum.el, handKey);
+        syncRackWithHand(ts, ts.gorunum.el, handKey);
       }
     }
 
+    ts.vmVersion += 1;
     render();
   }
 
   function handleOkeyHata(msg) {
+    const tableId = resolveMessageTableId(msg, myTableId ?? 0);
+    const ts = tableId !== null ? tables[tableId] : null;
     clearPendingMeldTimers();
-    pendingDrawTarget = null;
+    if (ts) ts.pendingDrawTarget = null;
     const text = (msg && msg.mesaj) || 'Geçersiz hamle.';
     showToast(text, 'error');
-    requestSync();
+    if (tableId !== null && tableHasActiveGame(ts)) {
+      requestSync(tableId);
+    }
   }
 
   function handleOkeyBitti(msg) {
     if (!msg) return;
-    gameOverInfo = msg;
-    if (msg.defter) defter = msg.defter;
-    if (mySeat !== null || spectating) {
-      showToast(`Oyun bitti! Kazanan: ${msg.kazanan_adi || 'Oyuncu'}`);
+    const tableId = resolveMessageTableId(msg, myTableId ?? 0);
+    if (tableId === null) return;
+    const ts = tables[tableId];
+    ts.gameOverInfo = msg;
+    if (msg.defter) ts.defter = msg.defter;
+    if (typeof msg.takimli === 'boolean') ts.takimli = msg.takimli;
+    ts.vmVersion += 1;
+    if (myTableId === tableId || spectatingTableId === tableId) {
+      const isTakimli = Boolean(ts.takimli || (ts.defter && ts.defter.takimli));
+      const wSeat = Number.isInteger(msg.kazanan) ? msg.kazanan : 0;
+      const wName = formatPlayerName(msg.kazanan_adi || 'Oyuncu', wSeat, isTakimli);
+      showToast(`Oyun bitti! Kazanan: ${wName}`);
     }
     render();
   }
 
   function handleOkeyIptal(msg) {
+    const tableId = resolveMessageTableId(msg, myTableId ?? 0);
+    if (tableId === null) return;
+    const ts = tables[tableId];
     const reason = (msg && msg.neden) || 'Bir oyuncu masadan ayrıldığı için oyun iptal edildi.';
-    const hadGame = hasActiveGame();
-    const wasWatchingOrSeated = mySeat !== null || spectating;
-    clearGameState();
+    const hadGame = tableHasActiveGame(ts);
+    const wasWatchingOrSeated = myTableId === tableId || spectatingTableId === tableId;
+    clearTableGameState(ts);
+    if (spectatingTableId === tableId) {
+      spectatingTableId = null;
+    }
     if (hadGame && wasWatchingOrSeated) {
       showToast(reason, 'error');
     }
@@ -1760,21 +1997,43 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
   function resetOnDisconnect() {
     myId = null;
+    myTableId = null;
     mySeat = null;
-    lobbySeats = [null, null, null, null];
+    spectatingTableId = null;
     lastTableSyncSig = '';
-    clearGameState();
+    lastScorebookSig = '';
+    clearPendingMeldTimers();
+    closeModal();
+    for (let ti = 0; ti < tables.length; ti++) {
+      tables[ti].lobbySeats = [null, null, null, null];
+      tables[ti].selectedTakimli = false;
+      clearTableGameState(tables[ti]);
+    }
     render();
   }
 
-  function setSpectating(next) {
-    const desired = Boolean(next) && mySeat === null && hasActiveGame();
-    if (desired === spectating) return;
-    spectating = desired;
+  function setSpectating(next, tableId) {
+    if (!next || mySeat !== null) {
+      if (spectatingTableId === null) return;
+      const prev = tables[spectatingTableId];
+      spectatingTableId = null;
+      if (prev) prev.vmVersion += 1;
+      render();
+      return;
+    }
+    const targetId = Number.isInteger(tableId) ? tableId : 0;
+    const ts = getTable(targetId);
+    if (!ts || !tableHasActiveGame(ts)) return;
+    if (spectatingTableId === targetId) return;
+    const prev = spectatingTableId !== null ? tables[spectatingTableId] : null;
+    spectatingTableId = targetId;
+    if (prev) prev.vmVersion += 1;
+    ts.vmVersion += 1;
     render();
   }
 
   return {
+    syncTables,
     syncTable,
     handleOkeyDurum,
     handleOkeyHata,
@@ -1786,7 +2045,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     hasSelection,
     clearSelection,
     hasActiveGame,
-    isSpectating: () => spectating,
+    isSpectating: () => spectatingTableId !== null,
+    getSpectatingTableId: () => spectatingTableId,
     setSpectating,
     isOpen,
     hasOpenModal,

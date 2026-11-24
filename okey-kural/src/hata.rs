@@ -70,6 +70,12 @@ pub enum KuralHatasi {
     ElDevamEdiyor,
     /// Bu el puan defterine zaten kaydedilmiş.
     ElZatenKaydedildi,
+    /// Kapalı deste boş olduğu için desteden taş çekilemez.
+    DesteBos,
+    /// Deste boş değilken soldan almama (pas) yapılamaz.
+    DesteBosDegil,
+    /// Çifte işleme hedefi olan oyuncu bu elde çiftle açmamış.
+    HedefCiftAcmamis(usize),
 }
 
 impl fmt::Display for KuralHatasi {
@@ -129,6 +135,13 @@ impl fmt::Display for KuralHatasi {
             KuralHatasi::AktifElYok => write!(f, "şu an aktif bir el yok"),
             KuralHatasi::ElDevamEdiyor => write!(f, "mevcut el bitmeden yeni el başlatılamaz"),
             KuralHatasi::ElZatenKaydedildi => write!(f, "bu el puan defterine zaten kaydedildi"),
+            KuralHatasi::DesteBos => write!(f, "deste boş, desteden taş çekilemez"),
+            KuralHatasi::DesteBosDegil => {
+                write!(f, "deste boş değilken soldan almama (pas) yapılamaz")
+            }
+            KuralHatasi::HedefCiftAcmamis(o) => {
+                write!(f, "hedef oyuncu ({}) bu elde çiftle açmamış", o)
+            }
         }
     }
 }
