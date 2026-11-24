@@ -1,7 +1,10 @@
 // Harita ve etkileşim sabitleri (server-rs/src/world.rs ile eşleşir)
+// Yerleşim krokisi: .calisma/MEKAN-PLAN.md
 
-export const MAP_SIZE = 30;
-export const MAP_LIMIT = 14;
+export const MAP_SIZE = 36; // iç duvar yüzleri ±17.5 (+ duvar kalınlığı)
+export const MAP_LIMIT = 17.0; // oyuncu merkezinin sınırı (17.0 + 0.42 yarıçap < 17.5)
+export const WALL_INNER = 17.5;
+export const WALL_HEIGHT = 4.4;
 export const PLAYER_RADIUS = 0.42;
 
 const OKEY_TABLE_DIM = {
@@ -21,10 +24,19 @@ function buildTableSeats(tableId, tx, tz) {
   ];
 }
 
-// Okey masaları — server-rs/src/world.rs TABLE_DEFS ile eşleşir (3. masa eklemek tek satır)
+// Okey salonundaki masa yuvaları (kilim + sarkıt lamba her yuvada hazır; 4 masaya yer var)
+export const OKEY_TABLE_SLOTS = [
+  { x: -3.6, z: -2.5 },
+  { x: 3.6, z: -2.5 },
+  { x: -3.6, z: -9.5 },
+  { x: 3.6, z: -9.5 },
+];
+
+// Aktif okey masaları — server-rs/src/world.rs TABLE_DEFS ile eşleşir.
+// 3. masa: buraya { id: 2, x: -3.6, z: -9.5 } satırı (+ sunucuda TABLE_DEFS satırı).
 const OKEY_TABLE_COORDS = [
-  { id: 0, x: 0, z: -2.0 },
-  { id: 1, x: -8.0, z: -2.0 },
+  { id: 0, x: -3.6, z: -2.5 },
+  { id: 1, x: 3.6, z: -2.5 },
 ];
 
 export const OKEY_TABLES = OKEY_TABLE_COORDS.map(({ id, x, z }) => ({
@@ -39,48 +51,77 @@ export const OKEY_TABLES = OKEY_TABLE_COORDS.map(({ id, x, z }) => ({
 export const OKEY_TABLE = OKEY_TABLES[0];
 export const SEATS = OKEY_TABLES[0].seats;
 
-// Köşedeki semaver tezgâhı
+// Kuzey duvarına yaslı semaver tezgâhı (çay ocağı)
 export const SEMAVER_COUNTER = {
-  x: -8.5,
-  z: -9.5,
-  width: 3.6,
+  x: 0,
+  z: -16.8,
+  width: 4.6,
   depth: 1.3,
   height: 1.0,
 };
 
 // Çay bardağının fırlatıldığı semaver noktası
 export const SEMAVER_ORIGIN = {
-  x: -8.5,
+  x: 0,
   y: 1.95,
-  z: -9.5,
+  z: -16.8,
 };
 
-// Küçük yan masalar ve ağaçlar
+// İleride gelecek oyunların masa yuvaları (şimdilik sade yer tutucu modeller).
+// halfW/halfD: çarpışma kutusu — sunucudaki OTHER_STATIC_BOXES ile eşleşir.
+export const GAME_ZONES = {
+  bilardo: { x: -13.5, z: -10.5, halfW: 0.85, halfD: 1.45 },
+  poker: { x: 13.5, z: -12.0, halfW: 1.15, halfD: 1.15 },
+  blackjack: { x: 13.8, z: -3.0, halfW: 0.8, halfD: 1.3 },
+  rulet: { x: 13.5, z: 6.0, halfW: 0.8, halfD: 1.4 },
+};
+
+// Bölge sınırındaki alçak korkuluklar (kolonlar dahil); açıklıklar z∈[-14.25,-7.75] ve [2.75,9.25]
+export const ZONE_EDGE_X = 9.5;
+export const RAIL_SEGMENTS_Z = [
+  [-17.5, -14.25],
+  [-7.75, 2.75],
+  [9.25, 17.5],
+];
+export const RAILS = [];
+for (const sx of [-ZONE_EDGE_X, ZONE_EDGE_X]) {
+  for (const [z1, z2] of RAIL_SEGMENTS_Z) {
+    RAILS.push({ x: sx, z: (z1 + z2) / 2, halfW: 0.25, halfD: (z2 - z1) / 2 });
+  }
+}
+
+// TV yeri (kuzey duvarı, çay ocağının doğusu): ileride ortak YouTube TV'si
+export const TV_SPOT = { x: 6.6, y: 2.75, width: 3.2, height: 1.8 };
+
+// Lounge (batı-güney) yan masaları
 export const SIDE_TABLES = [
-  { x: 7.5, z: -7.5, r: 0.65 },
-  { x: -6.5, z: 6.5, r: 0.65 },
-  { x: 6.5, z: 7.5, r: 0.65 },
+  { x: -13.0, z: 5.0, r: 0.65 },
+  { x: -12.6, z: 12.6, r: 0.65 },
 ];
 
-export const TREES = [
-  { x: -11.5, z: 4.0, scale: 1.15 },
-  { x: -10.8, z: 11.2, scale: 1.0 },
-  { x: 11.4, z: 3.6, scale: 1.1 },
-  { x: 10.8, z: 10.8, scale: 1.25 },
-  { x: -2.8, z: 12.2, scale: 0.95 },
-  { x: 4.4, z: 12.0, scale: 1.05 },
+// Küçük dekor engelleri (saksılar, divanlar, atari dolabı) — yalnız istemci (eski ağaçlar gibi)
+export const DECOR_CIRCLES = [
+  { x: -16.7, z: -16.7, r: 0.45 },
+  { x: 16.7, z: -16.7, r: 0.45 },
+  { x: -3.2, z: 16.8, r: 0.45 },
+  { x: 3.2, z: 16.8, r: 0.45 },
+  { x: -16.6, z: -3.0, r: 0.55 }, // atari dolabı
+  { x: -16.85, z: 7.7, r: 0.6 }, // divan
+  { x: -16.85, z: 9.6, r: 0.6 }, // divan
 ];
 
-// AABB çarpışma kutuları — server-rs/src/world.rs ile eşleşir
+// AABB çarpışma kutuları — server-rs/src/world.rs ile eşleşir (masalar + OTHER_STATIC_BOXES)
 export const BOX_COLLIDERS = [
   ...OKEY_TABLES.map((t) => ({ x: t.x, z: t.z, halfW: 1.5, halfD: 1.5 })),
-  { x: SEMAVER_COUNTER.x, z: SEMAVER_COUNTER.z, halfW: 1.9, halfD: 0.75 },
+  { x: SEMAVER_COUNTER.x, z: SEMAVER_COUNTER.z, halfW: 2.4, halfD: 0.75 },
+  ...Object.values(GAME_ZONES).map(({ x, z, halfW, halfD }) => ({ x, z, halfW, halfD })),
+  ...RAILS,
 ];
 
-// Dairesel çarpışma engelleri (yan masalar + ağaç gövdeleri)
+// Dairesel çarpışma engelleri (yan masalar + dekor)
 export const CIRCLE_COLLIDERS = [
   ...SIDE_TABLES.map((t) => ({ x: t.x, z: t.z, r: t.r + 0.08 })),
-  ...TREES.map((t) => ({ x: t.x, z: t.z, r: 0.45 * t.scale })),
+  ...DECOR_CIRCLES,
 ];
 
 export const INTERACT = {

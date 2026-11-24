@@ -19,7 +19,7 @@ use crate::protocol::{
     LeftMsg, PlayerSnapshot, PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg,
 };
 
-pub const MAP_LIMIT: f64 = 14.0;
+pub const MAP_LIMIT: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_LIMIT)
 pub const TICK_MS: u64 = 67; // Math.round(1000 / 15) ≈ 15 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
@@ -64,9 +64,10 @@ struct TableDef {
 }
 
 // Okey masaları — constants.js ile eşleşir (3. masa eklemek tek satır)
+// Salonda 4 yuva hazır: (-3.6,-2.5) (3.6,-2.5) (-3.6,-9.5) (3.6,-9.5) — constants.js OKEY_TABLE_SLOTS
 const TABLE_DEFS: [TableDef; 2] = [
-    TableDef { x: 0.0, z: -2.0 },
-    TableDef { x: -8.0, z: -2.0 },
+    TableDef { x: -3.6, z: -2.5 },
+    TableDef { x: 3.6, z: -2.5 },
 ];
 
 struct OkeyTable {
@@ -131,13 +132,29 @@ struct StaticBox {
     half_d: f64,
 }
 
-// Okey masaları dışındaki statik çarpışma kutuları — constants.js ile eşleşir
-const OTHER_STATIC_BOXES: [StaticBox; 1] = [StaticBox {
-    x: -8.5,
-    z: -9.5,
-    half_w: 1.9,
-    half_d: 0.75,
-}];
+// Okey masaları dışındaki statik çarpışma kutuları — constants.js BOX_COLLIDERS ile eşleşir
+const fn sbox(x: f64, z: f64, half_w: f64, half_d: f64) -> StaticBox {
+    StaticBox {
+        x,
+        z,
+        half_w,
+        half_d,
+    }
+}
+
+const OTHER_STATIC_BOXES: [StaticBox; 11] = [
+    sbox(0.0, -16.8, 2.4, 0.75),      // semaver tezgâhı (kuzey duvarı)
+    sbox(-13.5, -10.5, 0.85, 1.45),   // bilardo yuvası
+    sbox(13.5, -12.0, 1.15, 1.15),    // poker yuvası
+    sbox(13.8, -3.0, 0.8, 1.3),       // blackjack yuvası
+    sbox(13.5, 6.0, 0.8, 1.4),        // rulet yuvası
+    sbox(-9.5, -15.875, 0.25, 1.625), // korkuluklar (x = ±9.5)
+    sbox(-9.5, -2.5, 0.25, 5.25),
+    sbox(-9.5, 13.375, 0.25, 4.125),
+    sbox(9.5, -15.875, 0.25, 1.625),
+    sbox(9.5, -2.5, 0.25, 5.25),
+    sbox(9.5, 13.375, 0.25, 4.125),
+];
 
 /// Kilit dışında gönderilecek hazır mesaj ve alıcı kanalları
 pub struct Delivery {
@@ -1918,10 +1935,10 @@ fn resolve_boxes_and_clamp(tables: &[OkeyTable], x: f64, z: f64) -> (f64, f64) {
 }
 
 fn pick_spawn_position() -> (f64, f64, f64) {
-    // Çay bahçesi girişinde masaya dönük açık alan
+    // Salonun güneyinde, giriş ile okey masaları arasındaki açık alan (kuzeye dönük)
     let mut rng = rand::thread_rng();
     let x = (rng.gen::<f64>() - 0.5) * 5.0;
-    let z = 3.2 + rng.gen::<f64>() * 2.5;
+    let z = 8.0 + rng.gen::<f64>() * 3.0;
     (round3(x), round3(z), PI)
 }
 
@@ -1930,6 +1947,29 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    #[test]
+    fn mekan_kalkis_ve_spawn_noktalari_engelsiz() {
+        let world = World::new();
+        // Her koltuğun kalkış noktası hiçbir statik kutu tarafından itilmemeli
+        for t in &world.tables {
+            for s in &t.seats {
+                let (rx, rz) = resolve_boxes_and_clamp(&world.tables, s.stand_x, s.stand_z);
+                assert!(
+                    (rx - s.stand_x).abs() < 1e-9 && (rz - s.stand_z).abs() < 1e-9,
+                    "masa {} kalkış noktası engelde: ({}, {})",
+                    t.id,
+                    s.stand_x,
+                    s.stand_z
+                );
+            }
+        }
+        // Spawn alanının köşeleri de açık olmalı
+        for (x, z) in [(-2.5, 8.0), (2.5, 8.0), (-2.5, 11.0), (2.5, 11.0)] {
+            let (rx, rz) = resolve_boxes_and_clamp(&world.tables, x, z);
+            assert!((rx - x).abs() < 1e-9 && (rz - z).abs() < 1e-9);
+        }
+    }
 
     #[test]
     fn ayni_discord_id_devralma_ve_koltuk_koruma() {

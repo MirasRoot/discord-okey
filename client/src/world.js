@@ -2,22 +2,30 @@ import * as THREE from 'three';
 import {
   BOX_COLLIDERS,
   CIRCLE_COLLIDERS,
+  DECOR_CIRCLES,
+  GAME_ZONES,
   MAP_LIMIT,
-  MAP_SIZE,
+  OKEY_TABLE_SLOTS,
   OKEY_TABLES,
   PLAYER_RADIUS,
+  RAIL_SEGMENTS_Z,
   SEMAVER_COUNTER,
   SIDE_TABLES,
-  TREES,
+  TV_SPOT,
+  WALL_HEIGHT,
+  WALL_INNER,
+  ZONE_EDGE_X,
 } from './constants.js';
 import { createTeaGlassMesh } from './tea.js';
 import { addCounterPortrait } from './portrait.js';
+import { StaticBatch, boxGeo, coneGeo, cylGeo, sphereGeo, torusGeo } from './world-batch.js';
+import { carpetTexture, ciniTexture, kilimTexture, plankTexture } from './world-textures.js';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
-// Duvar, okey masası, semaver tezgâhı, yan masalar ve ağaçlar için basit çarpışma çözümü
+// Duvar, masalar, tezgâh, korkuluklar ve dekor için basit çarpışma çözümü
 export function resolvePlayerCollisions(pos) {
   let x = clamp(pos.x, -MAP_LIMIT, MAP_LIMIT);
   let z = clamp(pos.z, -MAP_LIMIT, MAP_LIMIT);
@@ -69,373 +77,615 @@ export function resolvePlayerCollisions(pos) {
   pos.z = clamp(z, -MAP_LIMIT, MAP_LIMIT);
 }
 
-// Low-poly Kahvehane ve Çay Bahçesi sahnesini kurar
+// Düşük donanım (dokunmatik küçük ekran ya da az çekirdek): daha az ışık, küçük gölge haritası
+function isLowEnd() {
+  try {
+    const touchSmall =
+      (navigator.maxTouchPoints || 0) > 0 && Math.min(window.screen.width, window.screen.height) < 820;
+    const fewCores = (navigator.hardwareConcurrency || 8) <= 4;
+    return touchSmall || fewCores;
+  } catch {
+    return false;
+  }
+}
+
+// Renk paleti (low-poly+, sıcak "man cave" kahvehane)
+const C = {
+  woodDark: 0x4a2d1a,
+  woodMed: 0x7a4d2e,
+  woodLight: 0xb07a4b,
+  woodRed: 0x6e2f1f,
+  leather: 0x7a2b22,
+  felt: 0x1f6e3c,
+  feltTeal: 0x1d5a4f,
+  plaster: 0xd8bd97,
+  wallWest: 0x5b3b27,
+  wallEast: 0x22403a,
+  brass: 0xd8a94a,
+  copper: 0xc9833b,
+  iron: 0x2a2522,
+  black: 0x141110,
+  cream: 0xf1e4c8,
+  enamel: 0x1d4a37,
+  marble: 0xe6dccb,
+  terracotta: 0xa8553a,
+  leaf: 0x3f6e38,
+  leaf2: 0x55883f,
+  lampGlow: 0xffe6b0,
+};
+
+function makeTextSign(text, { color = '#ffd27a', glow = '#ff9a3c', bg = 'rgba(20,10,6,0.9)', w = 2.2, h = 0.55 } = {}) {
+  const cw = 512;
+  const ch = Math.round((cw * h) / w);
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const g = canvas.getContext('2d');
+  g.fillStyle = bg;
+  g.fillRect(0, 0, cw, ch);
+  g.strokeStyle = color;
+  g.lineWidth = 6;
+  g.strokeRect(8, 8, cw - 16, ch - 16);
+  g.font = `bold ${Math.round(ch * 0.52)}px "Trebuchet MS", Arial, sans-serif`;
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.shadowColor = glow;
+  g.shadowBlur = 18;
+  g.fillStyle = color;
+  g.fillText(text, cw / 2, ch / 2 + 2);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+}
+
+function makeTvScreen(w, h) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 144;
+  const g = canvas.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 144);
+  grad.addColorStop(0, '#1b2a3a');
+  grad.addColorStop(1, '#0b1118');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 256, 144);
+  g.fillStyle = 'rgba(255,255,255,0.75)';
+  g.font = 'bold 22px "Trebuchet MS", Arial, sans-serif';
+  g.textAlign = 'center';
+  g.fillText('KAHVEHANE TV', 128, 66);
+  g.font = '14px "Trebuchet MS", Arial, sans-serif';
+  g.fillStyle = 'rgba(255,255,255,0.45)';
+  g.fillText('yakında', 128, 92);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex }));
+}
+
+// Kahvehane + oyun salonu (tek büyük salon, kemer ve korkulukla bölgeler).
+// Krokisi ve gerekçesi: .calisma/MEKAN-PLAN.md
 export function buildWorld(scene) {
-  // Sıcak gün batımı atmosferi
-  scene.background = new THREE.Color(0xe59f71);
-  scene.fog = new THREE.Fog(0xe59f71, 25, 62);
+  const lowEnd = isLowEnd();
 
-  // Tek directional ışık + hemisphere ışık, küçük gölge haritası (1024)
-  const hemiLight = new THREE.HemisphereLight(0xffe0b8, 0x4b5c48, 0.88);
-  scene.add(hemiLight);
+  // Loş, sıcak iç mekân atmosferi
+  scene.background = new THREE.Color(0x1a110b);
+  scene.fog = new THREE.Fog(0x1a110b, 30, 72);
 
-  const sunLight = new THREE.DirectionalLight(0xffcf94, 1.85);
-  sunLight.position.set(17, 21, 13);
-  sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(1024, 1024);
-  sunLight.shadow.camera.near = 2;
-  sunLight.shadow.camera.far = 62;
-  sunLight.shadow.camera.left = -18;
-  sunLight.shadow.camera.right = 18;
-  sunLight.shadow.camera.top = 18;
-  sunLight.shadow.camera.bottom = -18;
-  sunLight.shadow.bias = -0.0005;
-  scene.add(sunLight);
+  // --- Işık: hemisphere + gölgeli tek directional + birkaç gölgesiz point light ---
+  scene.add(new THREE.HemisphereLight(0xffd6a6, 0x3a2416, lowEnd ? 0.95 : 0.7));
 
-  // Paylaşılan temel malzemeler
-  const woodDarkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.85 });
-  const woodMedMat = new THREE.MeshStandardMaterial({ color: 0x8a5b38, roughness: 0.84 });
-  const woodLightMat = new THREE.MeshStandardMaterial({ color: 0xb68152, roughness: 0.82 });
-  const feltMat = new THREE.MeshStandardMaterial({ color: 0x1f6e3c, roughness: 0.92 });
-  const plasterMat = new THREE.MeshStandardMaterial({ color: 0xe6cfb2, roughness: 0.9 });
-  const grassMat = new THREE.MeshStandardMaterial({ color: 0x577e48, roughness: 0.95 });
-  const stoneMat = new THREE.MeshStandardMaterial({ color: 0xb3a188, roughness: 0.92 });
-  const rugMat = new THREE.MeshStandardMaterial({ color: 0x9e362c, roughness: 0.95 });
-  const copperMat = new THREE.MeshStandardMaterial({ color: 0xc9833b, roughness: 0.32, metalness: 0.65 });
-  const brassMat = new THREE.MeshStandardMaterial({ color: 0xe0b254, roughness: 0.28, metalness: 0.72 });
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x61422a, roughness: 0.92 });
-  const leafMat1 = new THREE.MeshStandardMaterial({ color: 0x3f6e38, roughness: 0.88 });
-  const leafMat2 = new THREE.MeshStandardMaterial({ color: 0x4f8241, roughness: 0.88 });
+  const keyLight = new THREE.DirectionalLight(0xffd3a0, 1.25);
+  keyLight.position.set(9, 22, 12);
+  keyLight.castShadow = true;
+  const sm = lowEnd ? 512 : 1024;
+  keyLight.shadow.mapSize.set(sm, sm);
+  keyLight.shadow.camera.near = 4;
+  keyLight.shadow.camera.far = 55;
+  keyLight.shadow.camera.left = -20;
+  keyLight.shadow.camera.right = 20;
+  keyLight.shadow.camera.top = 20;
+  keyLight.shadow.camera.bottom = -20;
+  keyLight.shadow.bias = -0.0006;
+  keyLight.shadow.normalBias = 0.02;
+  scene.add(keyLight);
 
-  // --- 30x30 Zemin: yarısı ahşap salon, yarısı çay bahçesi ---
-  const halfGroundGeo = new THREE.PlaneGeometry(MAP_SIZE, MAP_SIZE / 2);
-
-  const salonFloor = new THREE.Mesh(halfGroundGeo, woodMedMat);
-  salonFloor.rotation.x = -Math.PI / 2;
-  salonFloor.position.set(0, 0, -MAP_SIZE / 4);
-  salonFloor.receiveShadow = true;
-  scene.add(salonFloor);
-
-  const gardenFloor = new THREE.Mesh(halfGroundGeo, grassMat);
-  gardenFloor.rotation.x = -Math.PI / 2;
-  gardenFloor.position.set(0, 0, MAP_SIZE / 4);
-  gardenFloor.receiveShadow = true;
-  scene.add(gardenFloor);
-
-  // Çay bahçesi taş avlusu ve salon kilimi
-  const patio = new THREE.Mesh(new THREE.BoxGeometry(9.5, 0.04, 6.2), stoneMat);
-  patio.position.set(0, 0.01, 3.1);
-  patio.receiveShadow = true;
-  scene.add(patio);
-
-  const rugGeo = new THREE.BoxGeometry(5.6, 0.02, 5.2);
-  for (const tbl of OKEY_TABLES) {
-    const rug = new THREE.Mesh(rugGeo, rugMat);
-    rug.position.set(tbl.x, 0.01, tbl.z - 0.5);
-    rug.receiveShadow = true;
-    scene.add(rug);
+  const pointDefs = [
+    { x: 0, y: 3.3, z: -6.0, color: 0xffc27a, intensity: 22, distance: 15 }, // okey salonu
+    { x: 0, y: 2.9, z: -14.6, color: 0xffb066, intensity: 12, distance: 9 }, // çay ocağı
+    { x: -13.5, y: 2.5, z: -10.5, color: 0xffe0a0, intensity: 10, distance: 9 }, // bilardo
+    { x: 13.6, y: 3.0, z: -3.5, color: 0xff9f6a, intensity: 16, distance: 13 }, // kumarhane kanadı
+  ];
+  for (const d of lowEnd ? pointDefs.slice(0, 2) : pointDefs) {
+    const pl = new THREE.PointLight(d.color, d.intensity, d.distance, 2);
+    pl.position.set(d.x, d.y, d.z);
+    scene.add(pl);
   }
 
-  // --- Salon kısmında alçak duvarlar ---
-  const wallHeight = 1.75;
-  const wallThick = 0.4;
+  // --- Paylaşılan köşe-renkli malzemeler (birleşik mesh başına bir çizim çağrısı) ---
+  const matte = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.86 });
+  const gloss = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42 });
+  const metal = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.3, metalness: 0.75 });
+  const glow = new THREE.MeshBasicMaterial({ vertexColors: true });
+  const MAT = {
+    matte: { material: matte, cast: true, receive: true },
+    gloss: { material: gloss, cast: true, receive: true },
+    metal: { material: metal, cast: true, receive: false },
+    glow: { material: glow },
+  };
+  // Duvar üstü gölge vermez: kesit gizlemesinde ışık/gölge sıçramaz
+  const WALL_MAT = {
+    matte: { material: matte, receive: true },
+    gloss: { material: gloss, receive: true },
+    metal: { material: metal },
+    glow: { material: glow },
+  };
 
-  const backWall = new THREE.Mesh(new THREE.BoxGeometry(MAP_SIZE, wallHeight, wallThick), plasterMat);
-  backWall.position.set(0, wallHeight / 2, -14.8);
-  backWall.castShadow = true;
-  backWall.receiveShadow = true;
-  scene.add(backWall);
+  const B = new StaticBatch(); // her zaman görünen statik dekor
+  const W = WALL_INNER;
+  const H = WALL_HEIGHT;
+  const WAINSCOT = 1.1;
 
-  const backTrim = new THREE.Mesh(new THREE.BoxGeometry(MAP_SIZE + 0.1, 0.14, wallThick + 0.1), woodDarkMat);
-  backTrim.position.set(0, wallHeight + 0.06, -14.8);
-  scene.add(backTrim);
+  // --- Zemin: orta parke, batı koyu parke, doğu kumarhane halısı, dışarıda karanlık zemin ---
+  const outerGround = new THREE.Mesh(
+    new THREE.PlaneGeometry(140, 140),
+    new THREE.MeshBasicMaterial({ color: 0x120c08 })
+  );
+  outerGround.rotation.x = -Math.PI / 2;
+  outerGround.position.y = -0.03;
+  scene.add(outerGround);
 
-  const sideWallGeo = new THREE.BoxGeometry(wallThick, wallHeight, MAP_SIZE / 2);
-  const sideTrimGeo = new THREE.BoxGeometry(wallThick + 0.1, 0.14, MAP_SIZE / 2 + 0.1);
+  const wingW = W - ZONE_EDGE_X; // 8 m
+  const centerW = ZONE_EDGE_X * 2; // 19 m
+  const depth = W * 2;
 
-  for (const sideX of [-14.8, 14.8]) {
-    const wall = new THREE.Mesh(sideWallGeo, plasterMat);
-    wall.position.set(sideX, wallHeight / 2, -MAP_SIZE / 4);
-    wall.castShadow = true;
-    wall.receiveShadow = true;
-    scene.add(wall);
+  function addFloor(width, x, map, color, roughness) {
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(width, depth),
+      new THREE.MeshStandardMaterial({ map, color, roughness })
+    );
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(x, 0, 0);
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+  }
+  addFloor(centerW, 0, plankTexture(centerW / 2, depth / 2, 7), 0xffffff, 0.74);
+  addFloor(wingW, -(ZONE_EDGE_X + wingW / 2), plankTexture(wingW / 2, depth / 2, 11), 0x9a7660, 0.7);
+  addFloor(wingW, ZONE_EDGE_X + wingW / 2, carpetTexture(wingW / 1.2, depth / 1.2), 0xffffff, 0.95);
 
-    const trim = new THREE.Mesh(sideTrimGeo, woodDarkMat);
-    trim.position.set(sideX, wallHeight + 0.06, -MAP_SIZE / 4);
-    scene.add(trim);
+  // Kilimler: okey yuvaları + lounge + giriş paspası (tek InstancedMesh)
+  const rugSpots = [
+    ...OKEY_TABLE_SLOTS.map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
+    { x: -13.4, z: 8.8, sx: 0.8, sz: 1.05, ry: 0 },
+    { x: 0, z: 15.6, sx: 0.5, sz: 0.36, ry: 0 },
+  ];
+  const rugMesh = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(5.6, 5.4),
+    new THREE.MeshStandardMaterial({ map: kilimTexture(), roughness: 0.96 }),
+    rugSpots.length
+  );
+  {
+    const dummy = new THREE.Object3D();
+    rugSpots.forEach((r, i) => {
+      dummy.position.set(r.x, 0.012, r.z);
+      dummy.rotation.set(-Math.PI / 2, r.ry, 0, 'YXZ');
+      dummy.scale.set(r.sx, r.sz, 1);
+      dummy.updateMatrix();
+      rugMesh.setMatrixAt(i, dummy.matrix);
+    });
+  }
+  rugMesh.receiveShadow = true;
+  scene.add(rugMesh);
+
+  // --- Dış duvarlar: alt lambri hep görünür; üst sıva + duvardaki dekor kesit grubunda ---
+  const wallGroups = {
+    north: new THREE.Group(),
+    south: new THREE.Group(),
+    west: new THREE.Group(),
+    east: new THREE.Group(),
+  };
+  for (const g of Object.values(wallGroups)) scene.add(g);
+  const wallBatch = {
+    north: new StaticBatch(),
+    south: new StaticBatch(),
+    west: new StaticBatch(),
+    east: new StaticBatch(),
+  };
+
+  const upperH = H - WAINSCOT;
+  const span = W * 2 + 0.8;
+  wallBatch.north.box('matte', span, upperH, 0.4, 0, WAINSCOT + upperH / 2, -W - 0.2, C.plaster);
+  wallBatch.south.box('matte', span, upperH, 0.4, 0, WAINSCOT + upperH / 2, W + 0.2, C.plaster);
+  wallBatch.west.box('matte', 0.4, upperH, W * 2, -W - 0.2, WAINSCOT + upperH / 2, 0, C.wallWest);
+  wallBatch.east.box('matte', 0.4, upperH, W * 2, W + 0.2, WAINSCOT + upperH / 2, 0, C.wallEast);
+  // Tepe kornişi
+  wallBatch.north.box('matte', span, 0.16, 0.56, 0, H + 0.02, -W - 0.2, C.woodDark);
+  wallBatch.south.box('matte', span, 0.16, 0.56, 0, H + 0.02, W + 0.2, C.woodDark);
+  wallBatch.west.box('matte', 0.56, 0.16, W * 2, -W - 0.2, H + 0.02, 0, C.woodDark);
+  wallBatch.east.box('matte', 0.56, 0.16, W * 2, W + 0.2, H + 0.02, 0, C.woodDark);
+
+  // Lambri (alçak duvar gibi hep görünür) + üst pervaz
+  B.box('matte', span, WAINSCOT, 0.44, 0, WAINSCOT / 2, -W - 0.18, C.woodMed);
+  B.box('matte', span, WAINSCOT, 0.44, 0, WAINSCOT / 2, W + 0.18, C.woodMed);
+  B.box('matte', 0.44, WAINSCOT, W * 2, -W - 0.18, WAINSCOT / 2, 0, C.woodMed);
+  B.box('matte', 0.44, WAINSCOT, W * 2, W + 0.18, WAINSCOT / 2, 0, C.woodMed);
+  B.box('gloss', span, 0.08, 0.52, 0, WAINSCOT, -W - 0.18, C.woodDark);
+  B.box('gloss', span, 0.08, 0.52, 0, WAINSCOT, W + 0.18, C.woodDark);
+  B.box('gloss', 0.52, 0.08, W * 2, -W - 0.18, WAINSCOT, 0, C.woodDark);
+  B.box('gloss', 0.52, 0.08, W * 2, W + 0.18, WAINSCOT, 0, C.woodDark);
+  // Lambri panel çıtaları (dikey, her 1.5 m)
+  for (let t = -W + 0.75; t < W; t += 1.5) {
+    B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, t, WAINSCOT / 2, -W + 0.06, C.woodDark);
+    B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, t, WAINSCOT / 2, W - 0.06, C.woodDark);
+    B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, -W + 0.06, WAINSCOT / 2, t, C.woodDark);
+    B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, W - 0.06, WAINSCOT / 2, t, C.woodDark);
   }
 
-  // --- Yeşil Çuhalı Okey Masaları + 4'er Sandalye (paylaşılan geometriler ve malzemeler) ---
-  const baseRef = OKEY_TABLES[0];
-  const tableBaseGeo = new THREE.BoxGeometry(baseRef.width, 0.14, baseRef.depth);
-  const feltTopGeo = new THREE.BoxGeometry(baseRef.width - 0.22, 0.03, baseRef.depth - 0.22);
-  const tableLegGeo = new THREE.BoxGeometry(0.14, baseRef.height - 0.12, 0.14);
-  const rackGeo = new THREE.BoxGeometry(0.82, 0.06, 0.08);
-  const tileStackGeo = new THREE.BoxGeometry(0.08, 0.1, 0.06);
-  const tileMat = new THREE.MeshStandardMaterial({ color: 0xf4ecd8, roughness: 0.45 });
-  const seatGeo = new THREE.BoxGeometry(0.56, 0.08, 0.56);
-  const backGeo = new THREE.BoxGeometry(0.56, 0.52, 0.08);
-  const chairLegGeo = new THREE.BoxGeometry(0.07, 0.44, 0.07);
+  // Duvar aplikleri (pirinç kol + sıcak küre); ışık maliyeti yok, yalnız emissive
+  function sconce(batch, x, z, nx, nz) {
+    const y = 2.55;
+    batch.box('metal', 0.14, 0.22, 0.06, x, y, z, C.brass, nx ? Math.PI / 2 : 0);
+    batch.add('metal', cylGeo(0.02, 0.02, 0.24, 6), C.brass, x + nx * 0.12, y, z + nz * 0.12, nz ? Math.PI / 2 : 0, 0, nx ? Math.PI / 2 : 0);
+    batch.add('glow', sphereGeo(0.11, 10, 8), C.lampGlow, x + nx * 0.26, y + 0.06, z + nz * 0.26);
+  }
+  for (const x of [-14, -9.5, 9.5, 14]) sconce(wallBatch.north, x, -W + 0.04, 0, 1);
+  for (const x of [-13, -7, 7, 13]) sconce(wallBatch.south, x, W - 0.04, 0, -1);
+  for (const z of [-15, -6, 4, 14]) sconce(wallBatch.west, -W + 0.04, z, 1, 0);
+  for (const z of [-15.5, -7.5, 1.5, 10.5]) sconce(wallBatch.east, W - 0.04, z, -1, 0);
 
+  // --- Bölge sınırı: kolon + lento + alçak korkuluk (kamerayı kapatmaz) ---
+  const colZ = [];
+  for (const [z1, z2] of RAIL_SEGMENTS_Z) {
+    if (z1 > -W) colZ.push(z1 + 0.25);
+    if (z2 < W) colZ.push(z2 - 0.25);
+  }
+  for (const sx of [-ZONE_EDGE_X, ZONE_EDGE_X]) {
+    for (const z of colZ) {
+      B.box('matte', 0.62, 0.22, 0.62, sx, 0.11, z, C.woodDark);
+      B.box('matte', 0.44, 3.4, 0.44, sx, 1.9, z, C.woodMed);
+      B.box('matte', 0.6, 0.2, 0.6, sx, 3.6, z, C.woodDark);
+    }
+    // Açıklıkların üstünde lento + köşe destekleri ("kemer")
+    for (const [za, zb] of [
+      [-14.25, -7.75],
+      [2.75, 9.25],
+    ]) {
+      const len = zb - za;
+      B.box('matte', 0.4, 0.34, len, sx, 3.55, (za + zb) / 2, C.woodDark);
+      B.add('matte', boxGeo(0.18, 0.9, 0.18), C.woodDark, sx, 3.12, za + 0.62, -0.75, 0, 0);
+      B.add('matte', boxGeo(0.18, 0.9, 0.18), C.woodDark, sx, 3.12, zb - 0.62, 0.75, 0, 0);
+      // Lentodan sarkan küçük fenerler
+      for (let i = 1; i <= 3; i++) {
+        const z = za + (len * i) / 4;
+        B.cyl('metal', 0.008, 0.008, 0.5, 4, sx, 3.13, z, C.iron);
+        B.add('glow', sphereGeo(0.09, 8, 6), i === 2 ? 0xff8a4c : C.lampGlow, sx, 2.82, z);
+      }
+    }
+    // Korkuluk: üst/alt küpeşte + babalar
+    for (const [z1, z2] of RAIL_SEGMENTS_Z) {
+      const len = z2 - z1;
+      const zc = (z1 + z2) / 2;
+      B.box('gloss', 0.18, 0.08, len, sx, 0.95, zc, C.woodDark);
+      B.box('matte', 0.14, 0.06, len, sx, 0.12, zc, C.woodDark);
+      for (let z = z1 + 0.3; z < z2 - 0.15; z += 0.32) {
+        B.cyl('matte', 0.035, 0.045, 0.8, 6, sx, 0.52, z, C.woodLight);
+      }
+    }
+  }
+
+  // --- Okey salonu: masalar + sandalyeler (birleşik), dekor grupları masa başına ---
   const okeyDecorGroups = new Map();
-
   for (const tbl of OKEY_TABLES) {
-    const tableGroup = new THREE.Group();
-    tableGroup.position.set(tbl.x, 0, tbl.z);
-    scene.add(tableGroup);
-
-    const tableBase = new THREE.Mesh(tableBaseGeo, woodDarkMat);
-    tableBase.position.y = tbl.height - 0.07;
-    tableBase.castShadow = true;
-    tableBase.receiveShadow = true;
-    tableGroup.add(tableBase);
-
-    const feltTop = new THREE.Mesh(feltTopGeo, feltMat);
-    feltTop.position.y = tbl.height + 0.01;
-    feltTop.receiveShadow = true;
-    tableGroup.add(feltTop);
-
+    B.push(tbl.x, 0, tbl.z);
+    B.box('gloss', tbl.width, 0.14, tbl.depth, 0, tbl.height - 0.07, 0, C.woodDark);
+    B.box('matte', tbl.width - 0.22, 0.03, tbl.depth - 0.22, 0, tbl.height + 0.01, 0, C.felt);
+    const e = tbl.width / 2 - 0.06;
+    for (const lx of [-e, e]) for (const lz of [-e, e]) B.box('metal', 0.14, 0.15, 0.14, lx, tbl.height - 0.07, lz, C.brass);
     const legOffset = tbl.width / 2 - 0.2;
     for (const lx of [-legOffset, legOffset]) {
       for (const lz of [-legOffset, legOffset]) {
-        const leg = new THREE.Mesh(tableLegGeo, woodDarkMat);
-        leg.position.set(lx, (tbl.height - 0.12) / 2, lz);
-        leg.castShadow = true;
-        tableGroup.add(leg);
+        B.box('matte', 0.14, tbl.height - 0.12, 0.14, lx, (tbl.height - 0.12) / 2, lz, C.woodDark);
       }
     }
+    B.box('matte', tbl.width - 0.4, 0.06, 0.06, 0, 0.18, 0, C.woodDark);
+    B.box('matte', 0.06, 0.06, tbl.depth - 0.4, 0, 0.18, 0, C.woodDark);
+    B.pop();
 
-    // Masada dekoratif ıstakalar ve okey taşları (aktif oyunda gizlenir)
-    const okeyDecorGroup = new THREE.Group();
-    tableGroup.add(okeyDecorGroup);
-    okeyDecorGroups.set(tbl.id, okeyDecorGroup);
-
-    for (let i = 0; i < 4; i++) {
-      const rack = new THREE.Mesh(rackGeo, woodLightMat);
-      const angle = (i * Math.PI) / 2;
-      const rackR = tbl.width / 2 - 0.38; // masa boyutundan (2.8 m -> 1.02)
-      rack.position.set(Math.sin(angle) * rackR, tbl.height + 0.055, Math.cos(angle) * rackR);
-      rack.rotation.y = angle;
-      okeyDecorGroup.add(rack);
-    }
-
-    for (let i = -1; i <= 1; i++) {
-      const stack = new THREE.Mesh(tileStackGeo, tileMat);
-      stack.position.set(i * 0.16, tbl.height + 0.07, 0);
-      okeyDecorGroup.add(stack);
-    }
-
-    // Masanın 4 sandalyesi
     for (const s of tbl.seats) {
-      const chair = new THREE.Group();
-      chair.position.set(s.x, 0, s.z);
-      chair.rotation.y = s.ry;
-
-      const cushion = new THREE.Mesh(seatGeo, woodLightMat);
-      cushion.position.y = 0.44;
-      cushion.castShadow = true;
-      cushion.receiveShadow = true;
-      chair.add(cushion);
-
-      // Sırtlık oyuncunun arkasında (-Z) durur
-      const back = new THREE.Mesh(backGeo, woodDarkMat);
-      back.position.set(0, 0.72, -0.24);
-      back.castShadow = true;
-      chair.add(back);
-
-      for (const cx of [-0.22, 0.22]) {
-        for (const cz of [-0.22, 0.22]) {
-          const cLeg = new THREE.Mesh(chairLegGeo, woodDarkMat);
-          cLeg.position.set(cx, 0.22, cz);
-          cLeg.castShadow = true;
-          chair.add(cLeg);
-        }
+      B.push(s.x, 0, s.z, s.ry);
+      B.box('gloss', 0.56, 0.1, 0.56, 0, 0.45, 0, C.leather);
+      B.box('matte', 0.6, 0.05, 0.6, 0, 0.38, 0, C.woodMed);
+      // sırtlık oyuncunun arkasında (-Z)
+      B.box('gloss', 0.5, 0.36, 0.06, 0, 0.8, -0.26, C.leather);
+      B.box('matte', 0.56, 0.06, 0.08, 0, 1.0, -0.27, C.woodMed);
+      for (const cx of [-0.24, 0.24]) {
+        B.box('matte', 0.06, 0.62, 0.06, cx, 0.69, -0.27, C.woodMed);
+        for (const cz of [-0.24, 0.24]) B.box('matte', 0.06, 0.38, 0.06, cx, 0.19, cz, C.woodDark);
       }
-
-      scene.add(chair);
+      B.pop();
     }
+
+    // Dekoratif ıstakalar ve okey taşları (aktif oyunda gizlenir)
+    const decor = new THREE.Group();
+    decor.position.set(tbl.x, 0, tbl.z);
+    scene.add(decor);
+    okeyDecorGroups.set(tbl.id, decor);
+    const D = new StaticBatch();
+    const rackR = tbl.width / 2 - 0.38;
+    for (let i = 0; i < 4; i++) {
+      const a = (i * Math.PI) / 2;
+      D.add('matte', boxGeo(0.82, 0.06, 0.08), C.woodLight, Math.sin(a) * rackR, tbl.height + 0.055, Math.cos(a) * rackR, 0, a, 0);
+    }
+    for (let i = -1; i <= 1; i++) D.box('gloss', 0.08, 0.1, 0.06, i * 0.16, tbl.height + 0.07, 0, C.cream);
+    D.build(decor, { matte: { material: matte }, gloss: { material: gloss } });
   }
 
-  // --- Köşede Semaver Tezgâhı (silindir + üstte küçük silindir) ---
-  const counterGroup = new THREE.Group();
-  counterGroup.position.set(SEMAVER_COUNTER.x, 0, SEMAVER_COUNTER.z);
-  scene.add(counterGroup);
+  // Sarkıt lambalar (yeşil emaye kahvehane lambası)
+  function pendant(x, z, y = 2.45) {
+    B.cyl('metal', 0.01, 0.01, H + 0.2 - y, 4, x, (H + 0.2 + y) / 2, z, C.iron);
+    B.cyl('gloss', 0.1, 0.46, 0.3, 14, x, y, z, C.enamel);
+    B.cyl('metal', 0.47, 0.47, 0.03, 14, x, y - 0.15, z, C.brass);
+    B.cyl('glow', 0.42, 0.42, 0.01, 14, x, y - 0.16, z, C.lampGlow);
+  }
+  for (const s of OKEY_TABLE_SLOTS) pendant(s.x, s.z);
 
-  const counterBody = new THREE.Mesh(
-    new THREE.BoxGeometry(SEMAVER_COUNTER.width, SEMAVER_COUNTER.height, SEMAVER_COUNTER.depth),
-    woodDarkMat
-  );
-  counterBody.position.y = SEMAVER_COUNTER.height / 2;
-  counterBody.castShadow = true;
-  counterBody.receiveShadow = true;
-  counterGroup.add(counterBody);
-
-  const counterTop = new THREE.Mesh(
-    new THREE.BoxGeometry(SEMAVER_COUNTER.width + 0.14, 0.08, SEMAVER_COUNTER.depth + 0.14),
-    woodLightMat
-  );
-  counterTop.position.y = SEMAVER_COUNTER.height + 0.04;
-  counterTop.castShadow = true;
-  counterTop.receiveShadow = true;
-  counterGroup.add(counterTop);
-
-  // Semaver gövdesi (alt büyük silindir + üst küçük demlik silindiri)
-  const samovarBase = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.36, 0.68, 12), copperMat);
-  samovarBase.position.set(0, SEMAVER_COUNTER.height + 0.42, 0);
-  samovarBase.castShadow = true;
-  counterGroup.add(samovarBase);
-
-  const samovarTop = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 0.34, 12), brassMat);
-  samovarTop.position.set(0, SEMAVER_COUNTER.height + 0.92, 0);
-  samovarTop.castShadow = true;
-  counterGroup.add(samovarTop);
-
-  const samovarSpout = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.24, 6), brassMat);
-  samovarSpout.rotation.x = Math.PI / 2;
-  samovarSpout.position.set(0, SEMAVER_COUNTER.height + 0.36, 0.38);
-  counterGroup.add(samovarSpout);
-
-  // Tezgâh üstünde birkaç hazır çay bardağı
+  // --- Çay ocağı: kuzey duvarına yaslı semaver tezgâhı ---
+  const ctr = SEMAVER_COUNTER;
+  B.push(ctr.x, 0, ctr.z);
+  B.box('matte', ctr.width, ctr.height - 0.08, ctr.depth, 0, (ctr.height - 0.08) / 2, 0, C.woodRed);
+  B.box('gloss', ctr.width + 0.14, 0.08, ctr.depth + 0.12, 0, ctr.height - 0.04, 0.02, C.marble);
+  for (const i of [-1, 1]) B.box('matte', 1.5, 0.6, 0.04, i * 1.45, 0.5, ctr.depth / 2 + 0.01, C.woodMed);
+  B.add('metal', cylGeo(0.03, 0.03, ctr.width, 8), C.brass, 0, 0.18, ctr.depth / 2 + 0.16, 0, 0, Math.PI / 2);
+  // Semaver (tepsi + gövde + demlik + musluk + kulplar)
+  const top = ctr.height;
+  B.cyl('metal', 0.5, 0.5, 0.03, 16, 0, top + 0.015, 0, C.brass);
+  B.cyl('metal', 0.22, 0.28, 0.16, 12, 0, top + 0.11, 0, C.copper);
+  B.cyl('metal', 0.34, 0.3, 0.52, 14, 0, top + 0.45, 0, C.copper);
+  B.cyl('metal', 0.36, 0.36, 0.05, 14, 0, top + 0.72, 0, C.brass);
+  B.cyl('metal', 0.18, 0.24, 0.2, 12, 0, top + 0.84, 0, C.copper);
+  B.cyl('metal', 0.14, 0.16, 0.22, 12, 0, top + 1.02, 0, C.brass);
+  B.add('metal', sphereGeo(0.05, 8, 6), C.brass, 0, top + 1.16, 0);
+  B.add('metal', cylGeo(0.03, 0.03, 0.26, 6), C.brass, 0, top + 0.32, 0.4, Math.PI / 2, 0, 0);
+  B.add('metal', torusGeo(0.11, 0.02, 5, 10), C.brass, 0.38, top + 0.58, 0, 0, Math.PI / 2, 0);
+  B.add('metal', torusGeo(0.11, 0.02, 5, 10), C.brass, -0.38, top + 0.58, 0, 0, Math.PI / 2, 0);
+  B.cyl('metal', 0.08, 0.06, 0.08, 10, -1.0, top + 0.04, 0.25, C.brass);
+  B.cyl('metal', 0.36, 0.36, 0.02, 14, 1.15, top + 0.01, 0.15, C.brass);
+  B.pop();
   for (let i = 0; i < 3; i++) {
     const cup = createTeaGlassMesh();
-    cup.position.set(0.85 + i * 0.26, SEMAVER_COUNTER.height + 0.08, 0.15);
-    counterGroup.add(cup);
+    cup.position.set(ctr.x + 0.9 + i * 0.25, ctr.height + 0.03, ctr.z + 0.15);
+    scene.add(cup);
   }
+  const ocakSign = makeTextSign('ÇAY OCAĞI', { w: 1.2, h: 0.3, color: '#ffe2a0', bg: 'rgba(60,18,10,0.95)' });
+  ocakSign.position.set(ctr.x, 0.55, ctr.z + ctr.depth / 2 + 0.035);
+  scene.add(ocakSign);
 
-  // Tezgâhın arkasında ahşap pano + absürt ejderha portresi
-  addCounterPortrait(scene);
+  // Kuzey duvarı: çini tezgâh arkası, büyük portre, raflar, TV yeri, çerçeveler
+  const ciniMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(ctr.width, 1.0),
+    new THREE.MeshStandardMaterial({ map: ciniTexture(ctr.width / 0.5, 2), roughness: 0.35 })
+  );
+  ciniMesh.position.set(ctr.x, WAINSCOT + 0.5, -W + 0.015);
+  ciniMesh.receiveShadow = true;
+  wallGroups.north.add(ciniMesh);
+  addCounterPortrait(wallGroups.north);
 
-  // --- Yan Masalar ve Tabureler ---
-  const sideTableTopGeo = new THREE.CylinderGeometry(0.65, 0.65, 0.08, 12);
-  const sideTableLegGeo = new THREE.CylinderGeometry(0.08, 0.14, 0.68, 8);
-  const stoolTopGeo = new THREE.BoxGeometry(0.38, 0.07, 0.38);
-  const stoolLegGeo = new THREE.BoxGeometry(0.06, 0.38, 0.06);
-
-  function addStool(x, z) {
-    const stool = new THREE.Group();
-    stool.position.set(x, 0, z);
-    const top = new THREE.Mesh(stoolTopGeo, woodLightMat);
-    top.position.y = 0.4;
-    top.castShadow = true;
-    stool.add(top);
-
-    for (const sx of [-0.13, 0.13]) {
-      for (const sz of [-0.13, 0.13]) {
-        const leg = new THREE.Mesh(stoolLegGeo, woodDarkMat);
-        leg.position.set(sx, 0.19, sz);
-        leg.castShadow = true;
-        stool.add(leg);
+  const NB = wallBatch.north;
+  for (const side of [-1, 1]) {
+    const sx = ctr.x + side * 1.75;
+    for (const y of [2.45, 3.15]) {
+      NB.box('matte', 0.9, 0.05, 0.28, sx, y, -W + 0.14, C.woodDark);
+      NB.box('metal', 0.03, 0.14, 0.2, sx - 0.38, y - 0.08, -W + 0.1, C.brass);
+      NB.box('metal', 0.03, 0.14, 0.2, sx + 0.38, y - 0.08, -W + 0.1, C.brass);
+      for (let k = -1; k <= 1; k++) {
+        const color = [0xb5402a, 0xd9a441, 0x6c8f3a][(k + 1 + (y > 3 ? 1 : 0)) % 3];
+        NB.cyl('gloss', 0.07, 0.07, 0.2, 8, sx + k * 0.26, y + 0.125, -W + 0.15, color);
+        NB.cyl('gloss', 0.075, 0.075, 0.03, 8, sx + k * 0.26, y + 0.24, -W + 0.15, C.woodLight);
       }
     }
-    scene.add(stool);
   }
 
-  for (const st of SIDE_TABLES) {
-    const top = new THREE.Mesh(sideTableTopGeo, woodLightMat);
-    top.position.set(st.x, 0.72, st.z);
-    top.castShadow = true;
-    top.receiveShadow = true;
-    scene.add(top);
+  // TV yeri: çerçeve + boş ekran + ses çubuğu (ileride ortak YouTube TV'si)
+  NB.box('gloss', TV_SPOT.width + 0.16, TV_SPOT.height + 0.16, 0.1, TV_SPOT.x, TV_SPOT.y, -W + 0.05, C.black);
+  NB.box('gloss', TV_SPOT.width * 0.55, 0.1, 0.12, TV_SPOT.x, TV_SPOT.y - TV_SPOT.height / 2 - 0.22, -W + 0.07, C.iron);
+  const tvScreen = makeTvScreen(TV_SPOT.width, TV_SPOT.height);
+  tvScreen.position.set(TV_SPOT.x, TV_SPOT.y, -W + 0.105);
+  wallGroups.north.add(tvScreen);
 
-    const leg = new THREE.Mesh(sideTableLegGeo, woodDarkMat);
-    leg.position.set(st.x, 0.34, st.z);
-    leg.castShadow = true;
-    scene.add(leg);
-
-    addStool(st.x - 1.05, st.z);
-    addStool(st.x + 1.05, st.z);
-    addStool(st.x, st.z + 1.05);
+  // TV'nin simetriği: duvar saati + fotoğraf çerçeveleri
+  NB.add('gloss', cylGeo(0.36, 0.36, 0.06, 20), C.woodDark, -6.6, 3.55, -W + 0.04, Math.PI / 2, 0, 0);
+  NB.add('matte', cylGeo(0.31, 0.31, 0.02, 20), C.cream, -6.6, 3.55, -W + 0.08, Math.PI / 2, 0, 0);
+  NB.box('matte', 0.03, 0.22, 0.01, -6.6, 3.63, -W + 0.095, C.black);
+  NB.add('matte', boxGeo(0.03, 0.16, 0.01), C.black, -6.55, 3.52, -W + 0.095, 0, 0, 1.0);
+  for (const [fx, fy, fw, fh, col] of [
+    [-7.8, 2.3, 0.7, 0.9, 0x6d7b5a],
+    [-6.6, 2.4, 0.9, 0.65, 0x8a5a3a],
+    [-5.4, 2.3, 0.6, 0.8, 0x45607a],
+  ]) {
+    NB.box('gloss', fw + 0.1, fh + 0.1, 0.05, fx, fy, -W + 0.03, C.woodDark);
+    NB.box('matte', fw, fh, 0.02, fx, fy, -W + 0.06, col);
   }
 
-  // --- Ağaçlar (silindir gövde + koni yapraklar) ---
-  const trunkGeo = new THREE.CylinderGeometry(0.22, 0.32, 1.9, 7);
-  const coneGeo1 = new THREE.ConeGeometry(1.45, 2.3, 7);
-  const coneGeo2 = new THREE.ConeGeometry(1.05, 1.9, 7);
-
-  for (const t of TREES) {
-    const tree = new THREE.Group();
-    tree.position.set(t.x, 0, t.z);
-    tree.scale.setScalar(t.scale);
-
-    const trunk = new THREE.Mesh(trunkGeo, trunkMat);
-    trunk.position.y = 0.95;
-    trunk.castShadow = true;
-    tree.add(trunk);
-
-    const foliage1 = new THREE.Mesh(coneGeo1, leafMat1);
-    foliage1.position.y = 2.6;
-    foliage1.castShadow = true;
-    tree.add(foliage1);
-
-    const foliage2 = new THREE.Mesh(coneGeo2, leafMat2);
-    foliage2.position.y = 3.85;
-    foliage2.castShadow = true;
-    tree.add(foliage2);
-
-    scene.add(tree);
-  }
-
-  // --- İp Üzerinde Renkli Işık Küreleri ---
-  const poleGeo = new THREE.CylinderGeometry(0.08, 0.1, 4.4, 7);
-  const poleCoords = [
-    [-12.2, 0.2],
-    [12.2, 0.2],
-    [-11.2, 10.2],
-    [11.2, 10.2],
-  ];
-
-  for (const [px, pz] of poleCoords) {
-    const pole = new THREE.Mesh(poleGeo, woodDarkMat);
-    pole.position.set(px, 2.2, pz);
-    pole.castShadow = true;
-    scene.add(pole);
-  }
-
-  const bulbGeo = new THREE.SphereGeometry(0.11, 8, 6);
-  const bulbColors = [0xffc857, 0xff6b6b, 0x4ecdc4, 0xffe66d, 0xff8fa3];
-  const bulbMats = bulbColors.map(
-    (c) =>
-      new THREE.MeshStandardMaterial({
-        color: c,
-        emissive: c,
-        emissiveIntensity: 0.95,
-        roughness: 0.3,
-      })
-  );
-  const wireMat = new THREE.LineBasicMaterial({ color: 0x2c221e });
-
-  function addStringLights(p1, p2, bulbCount, sag) {
-    const pts = [];
-    const segs = 16;
-    for (let i = 0; i <= segs; i++) {
-      const t = i / segs;
-      const x = p1[0] + (p2[0] - p1[0]) * t;
-      const z = p1[2] + (p2[2] - p1[2]) * t;
-      const y = p1[1] + (p2[1] - p1[1]) * t - Math.sin(t * Math.PI) * sag;
-      pts.push(new THREE.Vector3(x, y, z));
+  // --- Oyun bölgeleri (yalnız mekân + sade yer tutucu masa) ---
+  // Bilardo (batı-kuzey), uzun ekseni z
+  {
+    const z = GAME_ZONES.bilardo;
+    B.push(z.x, 0, z.z);
+    for (const lx of [-0.58, 0.58]) for (const lz of [-1.1, 0, 1.1]) B.box('matte', 0.2, 0.62, 0.2, lx, 0.31, lz, C.woodDark);
+    B.box('gloss', 1.56, 0.22, 2.76, 0, 0.71, 0, C.woodRed);
+    B.box('matte', 1.36, 0.04, 2.56, 0, 0.83, 0, C.felt);
+    for (const sx of [-0.73, 0.73]) B.box('gloss', 0.1, 0.08, 2.76, sx, 0.86, 0, C.woodDark);
+    for (const sz of [-1.33, 1.33]) B.box('gloss', 1.56, 0.08, 0.1, 0, 0.86, sz, C.woodDark);
+    for (const px of [-0.64, 0.64]) for (const pz of [-1.24, 0, 1.24]) B.cyl('matte', 0.06, 0.06, 0.012, 8, px, 0.853, pz, C.black);
+    const balls = [0xd8b13a, 0x2d5fa8, 0xb8322a, 0x5a2d82, 0xd0702a, 0x2a7a3c];
+    let bi = 0;
+    for (let row = 0; row < 3; row++) {
+      for (let k = 0; k <= row; k++) {
+        B.add('gloss', sphereGeo(0.035, 8, 6), balls[bi++ % balls.length], (k - row / 2) * 0.072, 0.885, -0.6 - row * 0.064);
+      }
     }
-    const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
-    scene.add(new THREE.Line(lineGeo, wireMat));
+    B.add('gloss', sphereGeo(0.035, 8, 6), C.cream, 0, 0.885, 0.7);
+    B.box('gloss', 0.46, 0.16, 1.9, 0, 1.95, 0, C.enamel);
+    B.box('glow', 0.4, 0.01, 1.82, 0, 1.865, 0, C.lampGlow);
+    for (const lz of [-0.7, 0.7]) B.cyl('metal', 0.008, 0.008, H + 0.2 - 2.03, 4, 0, (H + 0.2 + 2.03) / 2, lz, C.iron);
+    B.pop();
+    // ıstaka askısı (batı duvarı, lambri üstü)
+    const WB = wallBatch.west;
+    WB.box('matte', 0.08, 0.12, 1.4, -W + 0.04, 1.35, -14.6, C.woodDark);
+    WB.box('matte', 0.08, 0.12, 1.4, -W + 0.04, 2.65, -14.6, C.woodDark);
+    for (let i = 0; i < 4; i++) WB.cyl('gloss', 0.016, 0.026, 1.45, 6, -W + 0.1, 2.0, -15.1 + i * 0.32, C.woodLight);
+  }
 
-    for (let i = 1; i <= bulbCount; i++) {
-      const t = i / (bulbCount + 1);
-      const x = p1[0] + (p2[0] - p1[0]) * t;
-      const z = p1[2] + (p2[2] - p1[2]) * t;
-      const y = p1[1] + (p2[1] - p1[1]) * t - Math.sin(t * Math.PI) * sag - 0.1;
+  // Poker (doğu-kuzey): sekizgen masa
+  {
+    const z = GAME_ZONES.poker;
+    B.push(z.x, 0, z.z);
+    B.cyl('matte', 0.3, 0.5, 0.72, 8, 0, 0.36, 0, C.woodDark);
+    B.add('gloss', cylGeo(1.15, 1.15, 0.1, 8), C.woodRed, 0, 0.78, 0, 0, Math.PI / 8, 0);
+    B.add('matte', cylGeo(0.95, 0.95, 0.03, 8), C.feltTeal, 0, 0.84, 0, 0, Math.PI / 8, 0);
+    const chips = [0xb8322a, 0x2d5fa8, 0x141110, 0xe8e0d0];
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const h = 0.06 + (i % 3) * 0.03;
+      B.cyl('gloss', 0.045, 0.045, h, 10, Math.sin(a) * 0.72, 0.855 + h / 2, Math.cos(a) * 0.72, chips[i % chips.length]);
+    }
+    B.pop();
+    pendant(z.x, z.z, 2.3);
+  }
 
-      const bulb = new THREE.Mesh(bulbGeo, bulbMats[i % bulbMats.length]);
-      bulb.position.set(x, y, z);
-      scene.add(bulb);
+  // Blackjack (doğu-orta): yarım ay masa, krupiye tarafı doğu duvarı
+  {
+    const z = GAME_ZONES.blackjack;
+    const flatX = z.x + z.halfW - 0.3; // düz kenar; kavis batıya (-x) doğru
+    B.push(flatX, 0, z.z);
+    const half = (r, h) => new THREE.CylinderGeometry(r, r, h, 16, 1, false, Math.PI, Math.PI);
+    B.box('matte', 0.5, 0.72, 1.2, -0.35, 0.36, 0, C.woodDark);
+    B.add('gloss', half(1.3, 0.1), C.woodRed, 0, 0.78, 0);
+    B.add('matte', half(1.12, 0.03), C.feltTeal, 0, 0.84, 0);
+    B.box('gloss', 0.03, 0.1, 2.6, 0, 0.78, 0, C.woodRed); // düz kenar kapağı
+    B.box('gloss', 0.3, 0.06, 0.7, -0.18, 0.86, 0, C.black);
+    B.box('gloss', 0.18, 0.12, 0.26, -0.2, 0.89, 0.5, C.woodDark);
+    B.pop();
+    pendant(z.x - 0.4, z.z, 2.3);
+  }
+
+  // Rulet (doğu-güney): uzun masa + kuzey ucunda çark
+  {
+    const z = GAME_ZONES.rulet;
+    B.push(z.x, 0, z.z);
+    for (const lx of [-0.55, 0.55]) for (const lz of [-1.15, 1.15]) B.box('matte', 0.14, 0.64, 0.14, lx, 0.32, lz, C.woodDark);
+    B.box('gloss', 1.5, 0.18, 2.7, 0, 0.73, 0, C.woodRed);
+    B.box('matte', 1.3, 0.03, 1.7, 0, 0.835, 0.4, C.felt);
+    for (let r = 0; r < 12; r++) {
+      for (let c = 0; c < 3; c++) {
+        B.box('matte', 0.3, 0.006, 0.11, (c - 1) * 0.34, 0.852, -0.25 + r * 0.125, (r + c) % 2 === 0 ? 0xb8322a : C.black);
+      }
+    }
+    B.cyl('gloss', 0.5, 0.44, 0.12, 20, 0, 0.88, -0.85, C.woodDark);
+    B.cyl('metal', 0.38, 0.38, 0.03, 20, 0, 0.95, -0.85, C.brass);
+    B.add('metal', coneGeo(0.06, 0.16, 8), C.brass, 0, 1.03, -0.85);
+    B.pop();
+    pendant(z.x, z.z, 2.4);
+  }
+
+  // Bölge tabelaları (neon havası)
+  for (const [text, group, x, z, ry] of [
+    ['BİLARDO', wallGroups.west, -W + 0.03, -10.5, Math.PI / 2],
+    ['POKER', wallGroups.east, W - 0.03, -12.0, -Math.PI / 2],
+    ['BLACKJACK', wallGroups.east, W - 0.03, -3.0, -Math.PI / 2],
+    ['RULET', wallGroups.east, W - 0.03, 6.0, -Math.PI / 2],
+  ]) {
+    const s = makeTextSign(text);
+    s.position.set(x, 3.3, z);
+    s.rotation.y = ry;
+    group.add(s);
+  }
+
+  // --- Lounge (batı-güney): divan, yan masalar, atari dolabı, dart ---
+  {
+    B.push(-16.85, 0, 8.65);
+    B.box('matte', 0.8, 0.36, 3.4, 0, 0.18, 0, C.woodDark);
+    B.box('gloss', 0.74, 0.16, 3.3, 0, 0.44, 0, C.leather);
+    B.box('gloss', 0.22, 0.5, 3.3, -0.3, 0.78, 0, C.leather);
+    [0xd9a441, 0x2f4a6a, 0xd9a441].forEach((col, i) => {
+      B.add('matte', boxGeo(0.14, 0.36, 0.5), col, -0.12, 0.72, (i - 1) * 1.1, 0, 0, -0.25);
+    });
+    B.pop();
+
+    for (const st of SIDE_TABLES) {
+      B.cyl('gloss', st.r, st.r, 0.08, 12, st.x, 0.72, st.z, C.woodLight);
+      B.cyl('matte', 0.08, 0.14, 0.68, 8, st.x, 0.34, st.z, C.woodDark);
+      B.box('matte', 0.5, 0.05, 0.36, st.x, 0.785, st.z, C.woodRed); // tavla
+      for (const [dx, dz] of [
+        [-1.05, 0],
+        [1.05, 0],
+        [0, 1.05],
+      ]) {
+        B.push(st.x + dx, 0, st.z + dz);
+        B.box('matte', 0.38, 0.07, 0.38, 0, 0.4, 0, C.woodLight);
+        for (const sx of [-0.13, 0.13]) for (const sz of [-0.13, 0.13]) B.box('matte', 0.06, 0.38, 0.06, sx, 0.19, sz, C.woodDark);
+        B.pop();
+      }
+    }
+
+    // Atari dolabı (doğuya bakar)
+    const ar = DECOR_CIRCLES[4];
+    B.push(ar.x, 0, ar.z, Math.PI / 2);
+    B.box('gloss', 0.8, 1.75, 0.75, 0, 0.875, 0, 0x3a1f5c);
+    B.box('gloss', 0.84, 0.08, 0.5, 0, 1.0, 0.45, C.black);
+    B.add('glow', boxGeo(0.62, 0.48, 0.02), 0x3fd6c8, 0, 1.38, 0.38, -0.25, 0, 0);
+    B.box('glow', 0.7, 0.16, 0.02, 0, 1.68, 0.385, 0xff5fa0);
+    B.add('gloss', sphereGeo(0.035, 8, 6), 0xd8322a, -0.15, 1.07, 0.55);
+    B.add('gloss', sphereGeo(0.03, 8, 6), 0xe8c43a, 0.1, 1.06, 0.58);
+    B.pop();
+
+    // Dart tahtası (batı duvarı)
+    for (const [r, col, off] of [
+      [0.4, C.black, 0.02],
+      [0.32, 0xb8322a, 0.035],
+      [0.24, C.cream, 0.05],
+      [0.14, 0x2a7a3c, 0.065],
+      [0.05, 0xb8322a, 0.08],
+    ]) {
+      wallBatch.west.add('matte', cylGeo(r, r, 0.02, 16), col, -W + off, 1.75, 1.0, 0, 0, Math.PI / 2);
     }
   }
 
-  // Salon eşiği ve çay bahçesi üstünde çapraz ışık ipleri
-  addStringLights([-12.2, 4.2, 0.2], [12.2, 4.2, 0.2], 12, 0.95);
-  addStringLights([-12.2, 4.2, 0.2], [11.2, 4.2, 10.2], 11, 1.1);
-  addStringLights([12.2, 4.2, 0.2], [-11.2, 4.2, 10.2], 11, 1.1);
-  addStringLights([-11.2, 4.2, 10.2], [11.2, 4.2, 10.2], 10, 0.85);
+  // Saksılar (köşeler + giriş)
+  for (const p of DECOR_CIRCLES.slice(0, 4)) {
+    B.cyl('matte', 0.32, 0.24, 0.55, 10, p.x, 0.275, p.z, C.terracotta);
+    B.add('matte', sphereGeo(0.42, 8, 6), C.leaf, p.x, 0.95, p.z, 0, 0, 0, 1, 1.15, 1);
+    B.add('matte', coneGeo(0.26, 0.9, 7), C.leaf2, p.x + 0.08, 1.35, p.z - 0.05);
+  }
+
+  // Güney duvarı: giriş kapısı (çift kanat) + tabela
+  {
+    const SB = wallBatch.south;
+    SB.box('matte', 2.5, 2.8, 0.06, 0, 1.41, W - 0.03, C.woodDark);
+    SB.box('gloss', 1.0, 2.5, 0.05, -0.52, 1.27, W - 0.08, C.woodRed);
+    SB.box('gloss', 1.0, 2.5, 0.05, 0.52, 1.27, W - 0.08, C.woodRed);
+    SB.add('metal', sphereGeo(0.05, 8, 6), C.brass, -0.12, 1.2, W - 0.13);
+    SB.add('metal', sphereGeo(0.05, 8, 6), C.brass, 0.12, 1.2, W - 0.13);
+    const s = makeTextSign('KAHVEHANE', { w: 2.4, h: 0.5 });
+    s.position.set(0, 3.25, W - 0.03);
+    s.rotation.y = Math.PI;
+    wallGroups.south.add(s);
+  }
+
+  // Birleştir
+  B.build(scene, MAT);
+  for (const k of Object.keys(wallGroups)) wallBatch[k].build(wallGroups[k], WALL_MAT);
+
+  // --- Kesit (cutaway): kamera bir duvarın gerisine geçince o duvarın üst kısmı gizlenir ---
+  const cut = W - 0.25;
+  scene.onBeforeRender = (_r, _s, cam) => {
+    const p = cam.position;
+    wallGroups.north.visible = p.z > -cut;
+    wallGroups.south.visible = p.z < cut;
+    wallGroups.west.visible = p.x > -cut;
+    wallGroups.east.visible = p.x < cut;
+  };
 
   return {
+    tvScreen, // ileride YouTube dokusu bu ekrana bağlanacak
     setOkeyDecorVisible(tableIdOrVisible, maybeVisible) {
       if (typeof tableIdOrVisible === 'number') {
         const group = okeyDecorGroups.get(tableIdOrVisible);
