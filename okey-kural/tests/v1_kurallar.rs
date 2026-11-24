@@ -1,8 +1,8 @@
 use okey_kural::puan::el_ham_puanlari;
 use okey_kural::{
-    el_puanla, sagdaki, takim_arkadasi, tam_set, AcilisTuru, Bitis, BitisTuru, Ceza, CezaTuru,
-    DiziTuru, El, ElDurumu, ElKurulum, FizikselTas, Hamle, KuralHatasi, Olay, Oyun, OyunAyarlari,
-    Renk, Tas, TasDegeri, TasId, TurAsamasi, TOPLAM_TAS_SAYISI,
+    el_puanla, gorunum, sagdaki, takim_arkadasi, tam_set, AcilisTuru, Bitis, BitisTuru, Ceza,
+    CezaTuru, DiziTuru, El, ElDurumu, ElKurulum, FizikselTas, Hamle, KuralHatasi, Olay, Oyun,
+    OyunAyarlari, Renk, Tas, TasDegeri, TasId, TurAsamasi, TOPLAM_TAS_SAYISI,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -1708,6 +1708,23 @@ fn test_v1_06_otomatik_acma_ve_hatali_acma() {
     // 3) Oyuncu 3: yetersiz -> HataliAcma +101, taşlar elde kalır, tur devam eder (atabilir)!
     el.uygula(3, Hamle::DestedenCek).unwrap();
     let el3_onceki_uzunluk = el.eller()[3].len();
+
+    // Hatalı açma öncesi mevcut Hamle::Ac hâlâ YetersizAcilis hatası döndürür ve ceza yazmaz.
+    assert_eq!(
+        el.uygula(
+            3,
+            Hamle::Ac {
+                diziler: vec![idleri(&o3_p13), idleri(&o3_p10)],
+            },
+        ),
+        Err(KuralHatasi::YetersizAcilis {
+            toplam: 69,
+            gereken: 101,
+        })
+    );
+    assert!(el.cezalar().is_empty());
+    assert!(!el.bu_turda_hatali_acti());
+
     let ol3 = el
         .uygula(
             3,
@@ -1733,8 +1750,11 @@ fn test_v1_06_otomatik_acma_ve_hatali_acma() {
     assert_eq!(el.eller()[3].len(), el3_onceki_uzunluk);
     assert_eq!(el.sira(), 3);
     assert_eq!(el.tur_asamasi(), TurAsamasi::Oynama);
+    assert!(el.bu_turda_hatali_acti());
+    assert!(gorunum(&el, 3).unwrap().bu_turda_hatali_acti);
+    assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
 
-    // Mevcut Hamle::Ac hâlâ YetersizAcilis hatası döndürür ve ek ceza yazmaz.
+    // Aynı turda tekrar OtomatikAc veya Ac reddedilir, ek ceza yazılmaz.
     assert_eq!(
         el.uygula(
             3,
@@ -1742,16 +1762,223 @@ fn test_v1_06_otomatik_acma_ve_hatali_acma() {
                 diziler: vec![idleri(&o3_p13), idleri(&o3_p10)],
             },
         ),
-        Err(KuralHatasi::YetersizAcilis {
-            toplam: 69,
-            gereken: 101,
-        })
+        Err(KuralHatasi::HataliAcmaBuTurYapildi)
     );
     assert_eq!(el.cezalar().len(), 1);
 
-    // Tur devam ettiği için oyuncu 3 taş atabilir.
+    // Tur devam ettiği için oyuncu 3 taş atabilir; sıra geçince bayrak sıfırlanır.
     el.uygula(3, Hamle::At { tas: o3_at.id }).unwrap();
     assert_eq!(el.sira(), 0);
+    assert!(!el.bu_turda_hatali_acti());
+
+    tas_korunumu_dogrula(&el);
+}
+
+#[test]
+fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+
+    // Oyuncu 1: ilk turda yetersiz (39 + 30 = 69 < 101), 2. turda Kirmizi 9-10-11 (30) + Kirmizi 12 (toplam 111) ile açacak.
+    let o1_p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let o1_p10 = vec![
+        h.al_normal(Renk::Sari, 10),
+        h.al_normal(Renk::Mavi, 10),
+        h.al_normal(Renk::Siyah, 10),
+    ];
+    let o1_k9_10 = vec![h.al_normal(Renk::Kirmizi, 9), h.al_normal(Renk::Kirmizi, 10)];
+    let o1_k12 = h.al_normal(Renk::Kirmizi, 12);
+    let o1_at_1 = h.al_normal(Renk::Mavi, 1);
+    let o1_at_2 = h.al_normal(Renk::Mavi, 2);
+    let o1_kalan = h.al_normal(Renk::Mavi, 3);
+
+    // Oyuncu 2: her iki turda da yetersiz blokla hatalı açma deneyecek.
+    let o2_t1 = h.al_normal(Renk::Siyah, 3);
+    let o2_t2 = h.al_normal(Renk::Siyah, 4);
+    let o2_at = h.al_normal(Renk::Siyah, 1);
+
+    let o3_at = h.al_normal(Renk::Siyah, 2);
+    let o3_kalan = h.al_normal(Renk::Siyah, 5);
+    let o0_at = h.al_normal(Renk::Siyah, 6);
+    let o0_kalan = h.al_normal(Renk::Siyah, 7);
+
+    // Desteden çekim sırası (sondan pop): o2, o3, o0, o1 (Kirmizi 11 -> 9-10-11-12 = 42, 39+30+42 = 111!), o2 (2. tur)
+    let d_o2_t2 = h.al_normal(Renk::Mavi, 7);
+    let d_o1_k11 = h.al_normal(Renk::Kirmizi, 11);
+    let d_o0 = h.al_normal(Renk::Mavi, 4);
+    let d_o3 = h.al_normal(Renk::Mavi, 5);
+    let d_o2_t1 = h.al_normal(Renk::Mavi, 6);
+
+    let mut deste = h.kalan_hepsi();
+    deste.push(d_o2_t2);
+    deste.push(d_o1_k11);
+    deste.push(d_o0);
+    deste.push(d_o3);
+    deste.push(d_o2_t1);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&o1_p13);
+    el1.extend_from_slice(&o1_p10);
+    el1.extend_from_slice(&o1_k9_10);
+    el1.push(o1_k12);
+    el1.push(o1_at_1);
+    el1.push(o1_at_2);
+    el1.push(o1_kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![o0_at, o0_kalan],
+            el1,
+            vec![o2_t1, o2_t2, o2_at],
+            vec![o3_at, o3_kalan],
+        ],
+        deste,
+    })
+    .unwrap();
+
+    // Tur 1 (Oyuncu 1): hatalı açma -> +101 ve bu_turda_hatali_acti = true.
+    assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
+    let ol1 = el
+        .uygula(
+            1,
+            Hamle::OtomatikAc {
+                bloklar: vec![idleri(&o1_p13), idleri(&o1_p10)],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ol1,
+        vec![Olay::CezaKesildi(Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::HataliAcma,
+            puan: 101,
+        })]
+    );
+    assert!(el.bu_turda_hatali_acti());
+    assert!(gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
+    assert!(!gorunum(&el, 2).unwrap().bu_turda_hatali_acti);
+    assert_eq!(el.cezalar().len(), 1);
+
+    // Aynı turda 2. OtomatikAc denemesi -> HataliAcmaBuTurYapildi, ceza sayısı 1, durum değişmez.
+    let onceki = el.clone();
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OtomatikAc {
+                bloklar: vec![idleri(&o1_p13)],
+            },
+        ),
+        Err(KuralHatasi::HataliAcmaBuTurYapildi)
+    );
+    assert_eq!(el, onceki);
+    assert_eq!(el.cezalar().len(), 1);
+
+    // Aynı turda Hamle::Ac da reddedilir ve durum değişmez.
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::Ac {
+                diziler: vec![idleri(&o1_p13), idleri(&o1_p10)],
+            },
+        ),
+        Err(KuralHatasi::HataliAcmaBuTurYapildi)
+    );
+    assert_eq!(el, onceki);
+    assert_eq!(el.cezalar().len(), 1);
+
+    // Oyuncu 1 atar -> sıra değişince bayrak sıfırlanır.
+    el.uygula(1, Hamle::At { tas: o1_at_1.id }).unwrap();
+    assert!(!el.bu_turda_hatali_acti());
+    assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
+
+    // Oyuncu 2 tur 1'de hatalı açma yapar (+101), 2. deneme reddedilir, atar.
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        2,
+        Hamle::OtomatikAc {
+            bloklar: vec![vec![o2_t1.id, o2_t2.id]],
+        },
+    )
+    .unwrap();
+    assert_eq!(el.cezalar().len(), 2);
+    assert_eq!(
+        el.uygula(
+            2,
+            Hamle::OtomatikAc {
+                bloklar: vec![vec![o2_t1.id, o2_t2.id]],
+            },
+        ),
+        Err(KuralHatasi::HataliAcmaBuTurYapildi)
+    );
+    assert_eq!(el.cezalar().len(), 2);
+    el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
+
+    // Oyuncu 3 ve 0 oynar.
+    el.uygula(3, Hamle::DestedenCek).unwrap();
+    el.uygula(3, Hamle::At { tas: o3_at.id }).unwrap();
+    el.uygula(0, Hamle::DestedenCek).unwrap();
+    el.uygula(0, Hamle::At { tas: o0_at.id }).unwrap();
+
+    // Tur 2 (Oyuncu 1): Kirmizi 11 çeker, bayrak false; tekrar OtomatikAc deneyip başarıyla açabilir!
+    el.uygula(1, Hamle::DestedenCek).unwrap();
+    assert!(!el.bu_turda_hatali_acti());
+    assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
+    let ol_ac = el
+        .uygula(
+            1,
+            Hamle::OtomatikAc {
+                bloklar: vec![
+                    idleri(&o1_p13),
+                    idleri(&o1_p10),
+                    vec![o1_k9_10[0].id, o1_k9_10[1].id, d_o1_k11.id, o1_k12.id],
+                ],
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ol_ac[0],
+        Olay::Acildi {
+            oyuncu: 1,
+            tur: AcilisTuru::SeriVeyaPer,
+            toplam_deger: 111,
+            ..
+        }
+    ));
+    el.uygula(1, Hamle::At { tas: o1_at_2.id }).unwrap();
+
+    // Tur 2 (Oyuncu 2): sonraki turunda tekrar hatalı açma deneyebilir -> 2. kez +101 yazılır.
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    assert!(!el.bu_turda_hatali_acti());
+    let ol_o2_2 = el
+        .uygula(
+            2,
+            Hamle::OtomatikAc {
+                bloklar: vec![vec![o2_t1.id, o2_t2.id]],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ol_o2_2,
+        vec![Olay::CezaKesildi(Ceza {
+            oyuncu: 2,
+            tur: CezaTuru::HataliAcma,
+            puan: 101,
+        })]
+    );
+    assert_eq!(el.cezalar().len(), 3);
+    assert!(gorunum(&el, 2).unwrap().bu_turda_hatali_acti);
 
     tas_korunumu_dogrula(&el);
 }

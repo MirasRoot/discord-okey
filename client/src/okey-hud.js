@@ -198,6 +198,58 @@ function ensureHudStyles() {
       font-variant-numeric: tabular-nums;
       color: #ffe2b3;
     }
+    .okey-penalty-feed {
+      position: fixed;
+      top: 64px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      max-width: min(460px, calc(100vw - 24px));
+      z-index: 28;
+      pointer-events: none;
+    }
+    .okey-penalty-banner {
+      border-radius: 999px;
+      text-align: center;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+      opacity: 0;
+      transform: translateY(-6px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    .okey-penalty-banner.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .okey-penalty-banner.mine {
+      padding: 8px 18px;
+      background: rgba(156, 26, 22, 0.94);
+      border: 1.5px solid rgba(255, 204, 128, 0.85);
+      color: #fff8f0;
+      font-size: 0.94rem;
+      font-weight: 800;
+      letter-spacing: 0.2px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 14px rgba(255, 92, 72, 0.35);
+    }
+    .okey-penalty-banner.other {
+      padding: 4px 12px;
+      background: rgba(34, 22, 18, 0.78);
+      border: 1px solid rgba(255, 175, 155, 0.34);
+      color: rgba(255, 232, 220, 0.84);
+      font-size: 0.76rem;
+      font-weight: 600;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
+    }
+    @media (max-width: 960px), (max-height: 700px) {
+      .okey-penalty-feed {
+        top: 56px;
+      }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -222,6 +274,80 @@ export function createOkeyHUD({ onIntent }) {
   let timerIntervalId = null;
   let lastTickDeadline = null;
   let lastTickSec = null;
+
+  // Üst-orta kısa ceza bildirimleri (#okey-hud dışındadır; HUD yeniden çizilse de ~3 sn korunur)
+  const PENALTY_DURATION_MS = 3000;
+  const PENALTY_FADEOUT_MS = 240;
+  const MAX_PENALTY_BANNERS = 4;
+  let penaltyFeedEl = null;
+  const penaltyEntries = new Set();
+
+  function ensurePenaltyFeed() {
+    if (penaltyFeedEl) return penaltyFeedEl;
+    if (typeof document === 'undefined' || !document.body) return null;
+    const existing = document.getElementById('okey-penalty-feed');
+    if (existing) {
+      penaltyFeedEl = existing;
+      return penaltyFeedEl;
+    }
+    const el = document.createElement('div');
+    el.id = 'okey-penalty-feed';
+    el.className = 'okey-penalty-feed';
+    el.setAttribute('aria-live', 'polite');
+    document.body.appendChild(el);
+    penaltyFeedEl = el;
+    return penaltyFeedEl;
+  }
+
+  function removePenaltyEntry(entry) {
+    if (!entry || entry.removed) return;
+    entry.removed = true;
+    clearTimeout(entry.hideTimer);
+    clearTimeout(entry.removeTimer);
+    penaltyEntries.delete(entry);
+    if (entry.el && entry.el.parentNode) {
+      entry.el.parentNode.removeChild(entry.el);
+    }
+  }
+
+  function clearPenaltyNotices() {
+    for (const entry of Array.from(penaltyEntries)) {
+      removePenaltyEntry(entry);
+    }
+  }
+
+  function showPenaltyNotice({ text, isMine = false, durationMs = PENALTY_DURATION_MS }) {
+    if (!text) return;
+    const feed = ensurePenaltyFeed();
+    if (!feed) return;
+
+    while (penaltyEntries.size >= MAX_PENALTY_BANNERS) {
+      const oldest = penaltyEntries.values().next().value;
+      removePenaltyEntry(oldest);
+    }
+
+    const banner = document.createElement('div');
+    banner.className = isMine ? 'okey-penalty-banner mine' : 'okey-penalty-banner other';
+    banner.textContent = text;
+    feed.appendChild(banner);
+
+    const entry = { el: banner, hideTimer: null, removeTimer: null, removed: false };
+    penaltyEntries.add(entry);
+
+    const reveal = () => {
+      if (!entry.removed) banner.classList.add('show');
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(reveal);
+    } else {
+      reveal();
+    }
+
+    entry.hideTimer = setTimeout(() => {
+      banner.classList.remove('show');
+      entry.removeTimer = setTimeout(() => removePenaltyEntry(entry), PENALTY_FADEOUT_MS);
+    }, durationMs);
+  }
 
   function emit(intent) {
     onIntent?.(intent);
@@ -287,6 +413,7 @@ export function createOkeyHUD({ onIntent }) {
     if (!hudEl) return;
     if (!vm) {
       stopTimerLoop();
+      clearPenaltyNotices();
       if (lastHudKey !== 'empty') {
         lastHudKey = 'empty';
         hudEl.className = 'hidden';
@@ -302,6 +429,7 @@ export function createOkeyHUD({ onIntent }) {
     const visible = vm.phase === 'game' || vm.phase === 'spectate';
     if (!visible) {
       stopTimerLoop();
+      clearPenaltyNotices();
       hudEl.className = 'hidden';
       hudEl.replaceChildren();
       return;
@@ -584,7 +712,10 @@ export function createOkeyHUD({ onIntent }) {
           'Aç',
           'okey-btn okey-btn-primary',
           () => emit({ type: 'openMelds' }),
-          !vm.canPlay
+          !vm.canPlay || Boolean(vm.failedOpenThisTurn),
+          vm.failedOpenThisTurn
+            ? 'Bu turda hatalı açma yaptın, sonraki turda tekrar deneyebilirsin'
+            : ''
         )
       );
     } else {
@@ -645,5 +776,5 @@ export function createOkeyHUD({ onIntent }) {
     hudEl.appendChild(bottomBar);
   }
 
-  return { update };
+  return { update, showPenaltyNotice, clearPenaltyNotices };
 }

@@ -76,6 +76,8 @@ pub enum KuralHatasi {
     DesteBosDegil,
     /// Çifte işleme hedefi olan oyuncu bu elde çiftle açmamış.
     HedefCiftAcmamis(usize),
+    /// Bu turda zaten hatalı açma yapıldı; aynı turda tekrar açma denenemez.
+    HataliAcmaBuTurYapildi,
 }
 
 impl fmt::Display for KuralHatasi {
@@ -141,6 +143,9 @@ impl fmt::Display for KuralHatasi {
             }
             KuralHatasi::HedefCiftAcmamis(o) => {
                 write!(f, "hedef oyuncu ({}) bu elde çiftle açmamış", o)
+            }
+            KuralHatasi::HataliAcmaBuTurYapildi => {
+                write!(f, "bu turda zaten hatalı açma yapıldı, tekrar denenemez")
             }
         }
     }

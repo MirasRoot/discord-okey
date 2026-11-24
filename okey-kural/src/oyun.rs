@@ -281,6 +281,8 @@ pub struct El {
     soldan_geri_birakti: bool,
     bu_turda_acti: bool,
     bu_turda_masaya_oynadi: bool,
+    #[serde(default)]
+    bu_turda_hatali_acti: bool,
 }
 
 /// Bir taşın yer aldığı doğrulanmış dizide temsil ettiği yüz değerini (1..=13) döndürür.
@@ -396,6 +398,7 @@ impl El {
             soldan_geri_birakti: false,
             bu_turda_acti: false,
             bu_turda_masaya_oynadi: false,
+            bu_turda_hatali_acti: false,
         }
     }
 
@@ -464,6 +467,7 @@ impl El {
             soldan_geri_birakti: false,
             bu_turda_acti: false,
             bu_turda_masaya_oynadi: false,
+            bu_turda_hatali_acti: false,
         })
     }
 
@@ -568,6 +572,11 @@ impl El {
         self.soldan_geri_birakti
     }
 
+    /// Sıradaki oyuncu bu turda hatalı açma yaptı mı?
+    pub fn bu_turda_hatali_acti(&self) -> bool {
+        self.bu_turda_hatali_acti
+    }
+
     /// Verilen taş masadaki mevcut dizilerden en az birine işlenebilir mi?
     pub fn tas_masaya_islek_mi(&self, tas: Tas) -> bool {
         self.masa_dizileri
@@ -634,6 +643,7 @@ impl El {
         self.soldan_geri_birakti = false;
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
+        self.bu_turda_hatali_acti = false;
         Ok(vec![Olay::DestedenCekildi { oyuncu, tas: id }])
     }
 
@@ -653,6 +663,7 @@ impl El {
         self.soldan_alinan_kullanildi = false;
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
+        self.bu_turda_hatali_acti = false;
         Ok(vec![Olay::SoldanAlindi { oyuncu, tas: id }])
     }
 
@@ -692,6 +703,7 @@ impl El {
         self.soldan_geri_birakti = true;
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
+        self.bu_turda_hatali_acti = false;
 
         let ceza = Ceza {
             oyuncu,
@@ -725,6 +737,9 @@ impl El {
         }
         if self.acilislar[oyuncu] != AcilisTuru::Acilmadi {
             return Err(KuralHatasi::ZatenAcildi);
+        }
+        if self.bu_turda_hatali_acti {
+            return Err(KuralHatasi::HataliAcmaBuTurYapildi);
         }
         if diziler.is_empty() {
             return Err(KuralHatasi::GecersizDizi);
@@ -879,6 +894,9 @@ impl El {
         if self.acilislar[oyuncu] != AcilisTuru::Acilmadi {
             return Err(KuralHatasi::ZatenAcildi);
         }
+        if self.bu_turda_hatali_acti {
+            return Err(KuralHatasi::HataliAcmaBuTurYapildi);
+        }
 
         let mut gorulen = HashSet::new();
         let mut seri_per_bloklari: Vec<(Vec<TasId>, u32)> = Vec::new();
@@ -920,6 +938,7 @@ impl El {
         }
 
         // Ne seri/per eşiğine ne de çift eşiğine ulaşıldı: hatalı açma (+101), taşlar elde kalır.
+        self.bu_turda_hatali_acti = true;
         let ceza = Ceza {
             oyuncu,
             tur: CezaTuru::HataliAcma,
@@ -1298,6 +1317,7 @@ impl El {
         self.soldan_geri_birakti = false;
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
+        self.bu_turda_hatali_acti = false;
 
         Ok(olaylar)
     }

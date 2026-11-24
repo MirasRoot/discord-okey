@@ -49,6 +49,8 @@ pub struct OyuncuGorunumu {
     pub soldan_geri_birakabilir: bool,
     /// Oyuncu bu turda soldan aldığı taşı geri bıraktı mı (tekrar soldan alamaz, desteden çekmelidir)?
     pub soldan_geri_birakti: bool,
+    /// Oyuncu bu turda hatalı açma yaptı mı (aynı turda tekrar açma deneyemez)?
+    pub bu_turda_hatali_acti: bool,
     pub masa: AcikMasaBilgisi,
 }
 
@@ -131,6 +133,7 @@ pub fn gorunum(el: &El, oyuncu: usize) -> Result<OyuncuGorunumu, KuralHatasi> {
     };
     let soldan_geri_birakabilir = el.soldan_geri_birakabilir_mi(oyuncu);
     let soldan_geri_birakti = el.sira() == oyuncu && el.soldan_geri_birakti();
+    let bu_turda_hatali_acti = el.sira() == oyuncu && el.bu_turda_hatali_acti();
 
     Ok(OyuncuGorunumu {
         oyuncu,
@@ -138,6 +141,7 @@ pub fn gorunum(el: &El, oyuncu: usize) -> Result<OyuncuGorunumu, KuralHatasi> {
         soldan_alinan_bekleyen,
         soldan_geri_birakabilir,
         soldan_geri_birakti,
+        bu_turda_hatali_acti,
         masa: acik_masa_bilgisi(el),
     })
 }

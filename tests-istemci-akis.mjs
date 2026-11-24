@@ -2,6 +2,12 @@
 // Çalıştırma: node tests-istemci-akis.mjs
 
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
+import {
+  diffPenalties,
+  formatPenaltyNotice,
+  penaltyNoticeTypeLabel,
+} from './client/src/okey-bildirim.js';
 import {
   DEFAULT_RACK_COLS,
   bitisSummaryText,
@@ -16,6 +22,13 @@ import {
   penaltyLabel,
   penaltyTypeLabel,
 } from './client/src/okey-flow.js';
+import {
+  MELD_SCALES,
+  MELD_ZONES,
+  buildMeldZones,
+  computeZoneMeldLayout,
+} from './client/src/okey-table3d.js';
+import { TABLE_HALF, TILE_D, TILE_H } from './client/src/okey-tiles.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -191,6 +204,245 @@ test('oyun bozuldu mesajları ve el bitiş etiketleri doğru üretilir', () => {
   );
   assert.equal(formatPlayerName('Ece', 1, true), 'Ece (B)');
   assert.equal(formatPlayerName('Ece', 1, false), 'Ece');
+});
+
+// --- 4) Açılmış dizi bölgeleri ve isabet kutuları (çakışma + 43° ışın testi) ---
+function meldObbOverlap(a, b) {
+  const dx = Math.abs(b.cx - a.cx);
+  if (dx >= (a.sx + b.sx) * 0.5) return false;
+  const dy = b.cy - a.cy;
+  const dz = b.cz - a.cz;
+  const c = Math.cos(a.rotX);
+  const s = Math.sin(a.rotX);
+  const py = Math.abs(dy * c + dz * s);
+  if (py >= (a.sy + b.sy) * 0.5) return false;
+  const pz = Math.abs(-dy * s + dz * c);
+  if (pz >= (a.sz + b.sz) * 0.5) return false;
+  return true;
+}
+
+function meldXzFootprintOverlap(a, b) {
+  const dx = Math.abs(b.cx - a.cx);
+  if (dx >= (a.sx + b.sx) * 0.5) return false;
+  const absS = Math.abs(Math.sin(a.rotX));
+  const absC = Math.abs(Math.cos(a.rotX));
+  const hzA = (a.sy * absS + a.sz * absC) * 0.5;
+  const hzB = (b.sy * absS + b.sz * absC) * 0.5;
+  return Math.abs(b.cz - a.cz) < hzA + hzB;
+}
+
+test('MELD_ZONES boyutları TABLE_HALF\'tan türetilir ve bölgeler çakışmaz', () => {
+  for (const half of [1.1, TABLE_HALF, 1.8]) {
+    const zones = buildMeldZones(half);
+    assert.equal(zones.length, 4);
+    const bounds = zones.map((z) => ({
+      minX: z.x - z.w * 0.5,
+      maxX: z.x + z.w * 0.5,
+      minZ: z.dir === 0 ? z.z - z.d * 0.5 : z.dir > 0 ? z.z : z.z - z.d,
+      maxZ: z.dir === 0 ? z.z + z.d * 0.5 : z.dir > 0 ? z.z + z.d : z.z,
+    }));
+    for (let i = 0; i < bounds.length; i++) {
+      const b = bounds[i];
+      assert.ok(b.maxX > b.minX && b.maxZ > b.minZ);
+      assert.ok(Math.max(Math.abs(b.minX), Math.abs(b.maxX)) <= half - 0.43 + 1e-9);
+      assert.ok(Math.max(Math.abs(b.minZ), Math.abs(b.maxZ)) <= half - 0.43 + 1e-9);
+      for (let j = i + 1; j < bounds.length; j++) {
+        const o = bounds[j];
+        const sepX = b.maxX <= o.minX || o.maxX <= b.minX;
+        const sepZ = b.maxZ <= o.minZ || o.maxZ <= b.minZ;
+        assert.ok(sepX || sepZ, `bölge ${i} ve ${j} (half=${half}) çakıştı`);
+      }
+    }
+  }
+  const small = buildMeldZones(1.1);
+  const large = buildMeldZones(1.8);
+  assert.ok(large[0].w > small[0].w && large[0].d > small[0].d);
+  assert.ok(large[1].w > small[1].w);
+});
+
+test('isabet kutuları tüm ölçeklerde ve bölgelerde çakışmaz', () => {
+  const cases = [
+    [3, 4, 3, 4],
+    new Array(16).fill(3),
+    new Array(24).fill(3),
+    new Array(32).fill(3),
+    new Array(44).fill(3),
+    [14, 3, 3, 3],
+  ];
+  const seenScales = new Set();
+  for (let rel = 0; rel < MELD_ZONES.length; rel++) {
+    for (const counts of cases) {
+      const layout = computeZoneMeldLayout(rel, counts);
+      assert.ok(layout);
+      seenScales.add(Number(layout.tileScale.toFixed(2)));
+      for (let i = 0; i < layout.items.length; i++) {
+        const hbA = layout.items[i].hitBox;
+        assert.ok(hbA.sy >= TILE_H * layout.tileScale);
+        assert.ok(hbA.sz > TILE_D * layout.tileScale);
+        for (let j = i + 1; j < layout.items.length; j++) {
+          const hbB = layout.items[j].hitBox;
+          assert.equal(
+            meldObbOverlap(hbA, hbB),
+            false,
+            `OBB çakışması rel=${rel} s=${layout.tileScale} (${i},${j})`
+          );
+          assert.equal(
+            meldXzFootprintOverlap(hbA, hbB),
+            false,
+            `XZ izdüşüm çakışması rel=${rel} s=${layout.tileScale} (${i},${j})`
+          );
+        }
+      }
+    }
+  }
+  // Hem büyük ölçek, hem <=0.68 / 0.52, hem de sıkıştırılmış ölçek kapsanmalı
+  assert.ok([...seenScales].some((s) => s >= 1.0));
+  assert.ok([...seenScales].some((s) => s <= 0.68 && s >= 0.52));
+  assert.ok([...seenScales].some((s) => s < MELD_SCALES[MELD_SCALES.length - 1]));
+
+  // 4 bölge aynı anda doluyken bölgeler arası da çakışma olmamalı
+  const allBoxes = [];
+  for (let rel = 0; rel < 4; rel++) {
+    const layout = computeZoneMeldLayout(rel, new Array(20).fill(3));
+    for (const it of layout.items) allBoxes.push(it.hitBox);
+  }
+  for (let i = 0; i < allBoxes.length; i++) {
+    for (let j = i + 1; j < allBoxes.length; j++) {
+      assert.equal(meldObbOverlap(allBoxes[i], allBoxes[j]), false);
+    }
+  }
+});
+
+test('en küçük ölçekte sığmayan diziler bölge içine sıkıştırılır', () => {
+  const minScale = MELD_SCALES[MELD_SCALES.length - 1];
+  for (const counts of [[14, 3, 3], new Array(44).fill(3)]) {
+    const layout = computeZoneMeldLayout(1, counts);
+    assert.ok(layout.tileScale < minScale);
+    const z = layout.zone;
+    const minX = z.x - z.w * 0.5 - 1e-9;
+    const maxX = z.x + z.w * 0.5 + 1e-9;
+    const minZ = z.z - z.d * 0.5 - 1e-9;
+    const maxZ = z.z + z.d * 0.5 + 1e-9;
+    for (const it of layout.items) {
+      assert.ok(it.centerX - it.w * 0.5 >= minX && it.centerX + it.w * 0.5 <= maxX);
+      assert.ok(it.z - layout.footD * 0.5 >= minZ && it.z + layout.footD * 0.5 <= maxZ);
+    }
+  }
+});
+
+test('~43° oturmuş kameradan arka satırın görünen yüzüne atılan ışın doğru diziye çarpar', () => {
+  const camOrigin = new THREE.Vector3(0, 1.12, 1.78);
+  const raycaster = new THREE.Raycaster();
+  const mat = new THREE.MeshBasicMaterial();
+  const tilt = 30 * (Math.PI / 180);
+  const cosT = Math.cos(tilt);
+  const sinT = Math.sin(tilt);
+
+  for (const counts of [[5, 5, 5, 5], new Array(28).fill(3)]) {
+    const layout = computeZoneMeldLayout(0, counts);
+    assert.ok(layout.rowsCount >= 2);
+    const meshes = layout.items.map((it) => {
+      const hb = it.hitBox;
+      const m = new THREE.Mesh(new THREE.BoxGeometry(hb.sx, hb.sy, hb.sz), mat);
+      m.position.set(hb.cx, hb.cy, hb.cz);
+      m.quaternion.setFromEuler(new THREE.Euler(hb.rotX, 0, 0));
+      m.userData = { meldIndex: it.meldIndex, row: it.row };
+      m.updateMatrixWorld(true);
+      return m;
+    });
+
+    for (const it of layout.items) {
+      const target = new THREE.Vector3(
+        it.centerX,
+        layout.tileY + TILE_D * layout.tileScale * 0.5 * cosT,
+        it.z + TILE_D * layout.tileScale * 0.5 * sinT
+      );
+      const dir = target.sub(camOrigin).normalize();
+      raycaster.set(camOrigin, dir);
+      const hits = raycaster.intersectObjects(meshes, false);
+      assert.ok(hits.length > 0, `ışın dizi ${it.meldIndex} (satır ${it.row}) hedefini ıskaladı`);
+      assert.equal(
+        hits[0].object.userData.meldIndex,
+        it.meldIndex,
+        `ışın satır ${it.row} yerine satır ${hits[0].object.userData.row} kutusuna çarptı`
+      );
+    }
+  }
+});
+
+// --- 5) Ceza bildirimi fark hesabı (diffPenalties) ve Türkçe bildirim metinleri ---
+test('diffPenalties yeni eklenen ve tekrar eden cezaları doğru ayıklar', () => {
+  const c1 = { oyuncu: 0, tur: 'HataliAcma', puan: 101 };
+  const c2 = { oyuncu: 1, tur: 'OkeyAtma', puan: 101 };
+  const c3 = { oyuncu: 0, tur: 'HataliAcma', puan: 101 }; // sonraki turda özdeş ceza
+  const c4 = { oyuncu: 2, tur: 'SureAsimi', puan: 202 };
+
+  // Boş / geçersiz yeni liste
+  assert.deepEqual(diffPenalties([], []), []);
+  assert.deepEqual(diffPenalties([c1], []), []);
+  assert.deepEqual(diffPenalties([c1], null), []);
+
+  // İlk ceza ve art arda eklenen cezalar
+  assert.deepEqual(diffPenalties([], [c1]), [c1]);
+  assert.deepEqual(diffPenalties([c1], [c1]), []);
+  assert.deepEqual(diffPenalties([c1], [c1, c2]), [c2]);
+  assert.deepEqual(diffPenalties([c1, c2], [c1, c2, c3, c4]), [c3, c4]);
+
+  // Aynı önekte kısalma (bayat paket) yeni bildirim üretmez
+  assert.deepEqual(diffPenalties([c1, c2], [c1]), []);
+
+  // El değişiminde sıfırlanan (veya farklılaşan) liste yeni cezaları döner
+  assert.deepEqual(diffPenalties([], [c4]), [c4]);
+  assert.deepEqual(diffPenalties([c1, c2], [c4]), [c4]);
+});
+
+test('ceza bildirim metinleri yerel oyuncu ve diğer oyuncular için doğru biçimlenir', () => {
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'HataliAcma', puan: 101 }, { isMine: true }),
+    'Hatalı açma +101'
+  );
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'OkeyAtma', puan: 101 }, { isMine: true }),
+    'Okey attın +101'
+  );
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'IslekTasAtma', puan: 101 }, { isMine: true }),
+    'İşlek taş attın +101'
+  );
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'SoldanAlamadi', puan: 101 }, { isMine: true }),
+    'Soldan alamadın +101'
+  );
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'SureAsimi', puan: 202 }, { isMine: true }),
+    'Süre aşımı +202'
+  );
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'SoldanKullanilan', puan: 90 }, { isMine: true }),
+    'Soldan kullanılan +90'
+  );
+  assert.equal(
+    formatPenaltyNotice({ oyuncu: 0, tur: 'Islenen', puan: 80 }, { isMine: true }),
+    'İşlenen +80'
+  );
+
+  // Diğer oyuncular için "<ad>: <tür> +<puan>" biçimi
+  assert.equal(
+    formatPenaltyNotice(
+      { oyuncu: 2, tur: 'HataliAcma', puan: 101 },
+      { isMine: false, playerName: 'Ece' }
+    ),
+    'Ece: Hatalı açma +101'
+  );
+  assert.equal(
+    formatPenaltyNotice(
+      { oyuncu: 1, tur: 'OkeyAtma', puan: 101 },
+      { isMine: false, playerName: 'Ali' }
+    ),
+    'Ali: Okey attı +101'
+  );
+  assert.equal(penaltyNoticeTypeLabel('IslekTasAtma', false), 'İşlek taş attı');
+  assert.equal(penaltyNoticeTypeLabel('SoldanAlamadi', false), 'Soldan alamadı');
 });
 
 console.log(`OK (${passed} test geçti)`);

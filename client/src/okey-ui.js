@@ -3,6 +3,7 @@
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
 
 import { OKEY_TABLES } from './constants.js';
+import { diffPenalties, formatPenaltyNotice } from './okey-bildirim.js';
 import {
   bitisSummaryText,
   bitisTypeLabel,
@@ -14,6 +15,7 @@ import {
   teamOfSeat,
 } from './okey-flow.js';
 import { createOkeyHUD } from './okey-hud.js';
+import { playOkeySound } from './okey-sound.js';
 
 // Istaka boyutu tek kaynaktan (2x15 = 30 yuva; en fazla 22 taş + düzenleme boşlukları)
 import { RACK_COLS, RACK_SIZE } from './okey-tiles.js';
@@ -352,6 +354,8 @@ function createTableState(tableId) {
     rackSlots: new Array(RACK_SIZE).fill(null), // TasId | null
     lastHandKey: '',
     activeHandKey: '',
+    lastPenalties: null, // Ceza[] | null (ilk snapshot öncesi null)
+    penaltyHandKey: '',
     pendingDrawTarget: null,
     selectedIds: new Set(),
     pendingCiftMeld: null, // { targetSeat, tileId } | null
@@ -443,6 +447,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     ts.rackSlots = new Array(RACK_SIZE).fill(null);
     ts.lastHandKey = '';
     ts.activeHandKey = '';
+    ts.lastPenalties = null;
+    ts.penaltyHandKey = '';
     ts.pendingDrawTarget = null;
     ts.lastClickedTileId = null;
     ts.lastClickTime = 0;
@@ -1008,6 +1014,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
   function handleOpenMelds(ts) {
     if (!canTablePlayNow(ts)) return;
     if (ts.gorunum.masa.acilislar[ts.gorunum.oyuncu] !== 'Acilmadi') return;
+    if (ts.gorunum.bu_turda_hatali_acti) return;
     const handMap = getHandMap(ts);
     const sanitizedSlots = ts.rackSlots.map((id) =>
       id !== null && id !== undefined && handMap.has(id) ? id : null
@@ -1388,6 +1395,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     );
     const canPassEmptyDeck = Boolean(playerMode && canDraw && masa && masa.deste_sayisi === 0);
     const canReturnLeft = Boolean(playerMode && ts.gorunum.soldan_geri_birakabilir);
+    const failedOpenThisTurn = Boolean(playerMode && ts.gorunum.bu_turda_hatali_acti);
     const leftPendingId =
       playerMode &&
       ts.gorunum.soldan_alinan_bekleyen !== null &&
@@ -1565,6 +1573,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       canTakeLeft,
       canPassEmptyDeck,
       canReturnLeft,
+      failedOpenThisTurn,
       canMeld,
       myOpened,
       myOpenType,
@@ -1893,6 +1902,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
         prevTs.clockAnchor = null;
         prevTs.dusmus = [false, false, false, false];
         prevTs.activeHandKey = '';
+        prevTs.lastPenalties = null;
+        prevTs.penaltyHandKey = '';
         prevTs.vmVersion += 1;
       }
     }
@@ -1991,6 +2002,43 @@ export function createOkeyUI({ send, showToast, onStand }) {
       if (ts.role === 'oyuncu' && Array.isArray(ts.gorunum.el)) {
         const handKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${statusFlag}:${gId}`;
         syncRackWithHand(ts, ts.gorunum.el, handKey);
+      }
+
+      const nextPenalties = Array.isArray(masa.cezalar) ? masa.cezalar : [];
+      let newPenalties = [];
+      if (ts.lastPenalties === null) {
+        ts.penaltyHandKey = ts.activeHandKey;
+        ts.lastPenalties = nextPenalties.slice();
+      } else if (ts.penaltyHandKey !== ts.activeHandKey) {
+        ts.penaltyHandKey = ts.activeHandKey;
+        newPenalties = diffPenalties([], nextPenalties);
+        ts.lastPenalties = nextPenalties.slice();
+      } else {
+        newPenalties = diffPenalties(ts.lastPenalties, nextPenalties);
+        ts.lastPenalties = nextPenalties.slice();
+      }
+
+      const focused = getFocusedTable();
+      if (newPenalties.length > 0 && focused && focused.id === ts.id) {
+        const localSeat = isTablePlayerMode(ts) ? ts.gorunum.oyuncu : null;
+        const names = Array.isArray(ts.defter.oyuncu_adlari) ? ts.defter.oyuncu_adlari : [];
+        let hasLocalPenalty = false;
+        for (let i = 0; i < newPenalties.length; i++) {
+          const ceza = newPenalties[i];
+          const isMine = localSeat !== null && ceza.oyuncu === localSeat;
+          if (isMine) hasLocalPenalty = true;
+          const playerName =
+            names[ceza.oyuncu] ||
+            (ts.lobbySeats[ceza.oyuncu] && ts.lobbySeats[ceza.oyuncu].name) ||
+            `Oyuncu ${ceza.oyuncu + 1}`;
+          hud.showPenaltyNotice({
+            text: formatPenaltyNotice(ceza, { isMine, playerName }),
+            isMine,
+          });
+        }
+        if (hasLocalPenalty) {
+          playOkeySound('tick', { volume: 0.85 });
+        }
       }
     }
 
