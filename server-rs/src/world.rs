@@ -230,6 +230,7 @@ pub struct World {
     next_conn_id: u64,
     next_color_idx: usize,
     okey_timing: OkeyTiming,
+    dev_dagitim: bool,
     discord_not_in_instance_since: Option<Instant>,
 }
 
@@ -240,6 +241,10 @@ impl World {
     }
 
     pub fn with_timing(okey_timing: OkeyTiming) -> Self {
+        Self::with_timing_and_dev(okey_timing, false)
+    }
+
+    pub fn with_timing_and_dev(okey_timing: OkeyTiming, dev_dagitim: bool) -> Self {
         let tables = TABLE_DEFS
             .iter()
             .enumerate()
@@ -252,6 +257,7 @@ impl World {
             next_conn_id: 1,
             next_color_idx: 0,
             okey_timing,
+            dev_dagitim,
             discord_not_in_instance_since: None,
         }
     }
@@ -1255,13 +1261,16 @@ impl World {
         };
 
         let mut rng = rand::thread_rng();
-        let Ok(oyun) = Oyun::ayarlarla(
-            &mut rng,
-            OyunAyarlari {
-                el_sayisi: VARSAYILAN_EL_SAYISI,
-                takimli,
-            },
-        ) else {
+        let ayarlar = OyunAyarlari {
+            el_sayisi: VARSAYILAN_EL_SAYISI,
+            takimli,
+        };
+        let oyun_res = if self.dev_dagitim {
+            crate::dev_dagitim::oyun_baslat(&mut rng, ayarlar)
+        } else {
+            Oyun::ayarlarla(&mut rng, ayarlar)
+        };
+        let Ok(oyun) = oyun_res else {
             return Vec::new();
         };
         let Some(el) = oyun.aktif_el().cloned() else {
@@ -1454,6 +1463,7 @@ impl World {
         }
 
         let timing = self.okey_timing;
+        let dev_dagitim = self.dev_dagitim;
         let outcome = {
             let Some(session) = self.tables.get_mut(masa).and_then(|t| t.okey.as_mut()) else {
                 return Vec::new();
@@ -1467,7 +1477,12 @@ impl World {
                 session.hazir[seat] = true;
                 if session.hazir.iter().all(|&h| h) {
                     let mut rng = rand::thread_rng();
-                    match session.oyun.sonraki_el_baslat(&mut rng) {
+                    let next_res = if dev_dagitim {
+                        crate::dev_dagitim::sonraki_el_baslat(&mut session.oyun, &mut rng)
+                    } else {
+                        session.oyun.sonraki_el_baslat(&mut rng)
+                    };
+                    match next_res {
                         Ok(yeni_el) => {
                             session.el = yeni_el.clone();
                             session.el_no = session.el_no.wrapping_add(1);

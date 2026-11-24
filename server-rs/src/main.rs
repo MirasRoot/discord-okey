@@ -1,3 +1,4 @@
+mod dev_dagitim;
 mod discord;
 mod okey;
 mod protocol;
@@ -62,14 +63,17 @@ struct RoomStore {
 impl RoomStore {
     #[cfg(test)]
     fn new() -> Self {
-        Self::with_timing(OkeyTiming::default())
+        Self::with_timing_and_dev(OkeyTiming::default(), false)
     }
 
-    fn with_timing(okey_timing: OkeyTiming) -> Self {
+    fn with_timing_and_dev(okey_timing: OkeyTiming, dev_dagitim: bool) -> Self {
         let mut rooms = HashMap::new();
         rooms.insert(
             WEB_ROOM_KEY.to_owned(),
-            Arc::new(Mutex::new(World::with_timing(okey_timing))),
+            Arc::new(Mutex::new(World::with_timing_and_dev(
+                okey_timing,
+                dev_dagitim,
+            ))),
         );
         Self {
             rooms,
@@ -313,10 +317,19 @@ async fn main() {
         println!("Discord Activity modu kapalı (env eksik); yalnız web modu etkin.");
     }
 
-    let rooms = Arc::new(Mutex::new(RoomStore::with_timing(OkeyTiming::from_env())));
+    let web_mode = web_mode_from_env();
+    let dev_dagitim = dev_dagitim::from_env(web_mode, discord.is_some());
+    if dev_dagitim {
+        eprintln!("DEV DAĞITIM AÇIK - yalnız yerel test");
+    }
+
+    let rooms = Arc::new(Mutex::new(RoomStore::with_timing_and_dev(
+        OkeyTiming::from_env(),
+        dev_dagitim,
+    )));
     let mut state = AppState::new(Arc::clone(&rooms), discord);
     state.client_ip_header = client_ip_header_from_env();
-    state.web_mode = web_mode_from_env();
+    state.web_mode = web_mode;
 
     // 15 Hz durum yayını, away süre aşımı, boş Discord odalarını ve IP hız sınırlarını temizleme görevi
     let tick_rooms = Arc::clone(&rooms);
