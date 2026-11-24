@@ -40,7 +40,7 @@ Kaynak: pagat.com/rummy/okey101.html (birincil), tr.wikipedia "Okey 101" (kaynak
 ### 6.7 Bitiş
 - Oyuncu elindeki tüm taşları dizip **son taşı atınca** el biter (taş atmadan bitemez).
 - **Okeyle bitme:** son atılan taş okeyse.
-- **Elden bitme:** önceden açmadan, tek turda bütün eli dizip bitirmek.
+- **Elden bitme:** önceden açmadan, tek turda bütün eli **seri/perle** dizip bitirmek. **Çiftle** tek turda açıp bitirmek elden değil **çiftle bitiş** sayılır (Miraç, 2026-11-24).
 - **Deste biterse:** el puansız biter; yalnız elinde okey tutanlar okey başına +101 alır; aynı dağıtıcı yeniden dağıtır.
 - Dört oyuncu da çiftle açarsa el iptal, puan yok.
 
