@@ -262,6 +262,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<Mutex<World>>) {
                             deliver(d);
                         }
                     }
+                    ClientMsg::OkeySync => {
+                        if !joined {
+                            continue;
+                        }
+                        let delivery = {
+                            let world = state.lock().await;
+                            world.handle_okey_sync(&client_id)
+                        };
+                        if let Some(d) = delivery {
+                            deliver(d);
+                        }
+                    }
                     ClientMsg::Okey { hamle } => {
                         if !joined {
                             continue;

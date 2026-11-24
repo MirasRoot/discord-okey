@@ -3,15 +3,15 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
 use okey_kural::{
-    gorunum, izleyici_gorunumu, El, Hamle, Oyun, OYUNCU_SAYISI, VARSAYILAN_EL_SAYISI,
+    gorunum, izleyici_gorunumu, El, Hamle, KuralHatasi, Oyun, OYUNCU_SAYISI, VARSAYILAN_EL_SAYISI,
 };
 use rand::Rng;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::okey::{
-    OkeyBittiMsg, OkeyDurumIzleyiciMsg, OkeyDurumOyuncuMsg, OkeyHataMsg, OkeyIptalMsg,
-    OkeySession,
+    DefterSnapshot, OkeyBittiMsg, OkeyDurumIzleyiciMsg, OkeyDurumOyuncuMsg, OkeyHataMsg,
+    OkeyIptalMsg, OkeySession,
 };
 use crate::protocol::{LeftMsg, PlayerSnapshot, PunchedMsg, StateMsg, TeaMsg, WelcomeMsg};
 
@@ -574,17 +574,35 @@ impl World {
 
         let mut next_hand_timer = None;
         let mut game_finished = false;
+        let mut score_record_err = false;
         if let Some(session) = self.okey.as_mut() {
             if session.el.bitti_mi() {
-                let _ = session.oyun.biten_el_kaydet(&session.el);
-                if session.oyun.bitti_mi() {
-                    session.sonraki_el_bekliyor = false;
-                    game_finished = true;
-                } else {
-                    session.sonraki_el_bekliyor = true;
-                    next_hand_timer = Some((session.id, session.el_no));
+                match session.oyun.biten_el_kaydet(&session.el) {
+                    Ok(_) | Err(KuralHatasi::ElZatenKaydedildi) => {
+                        if session.oyun.bitti_mi() {
+                            session.sonraki_el_bekliyor = false;
+                            game_finished = true;
+                        } else {
+                            session.sonraki_el_bekliyor = true;
+                            next_hand_timer = Some((session.id, session.el_no));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Biten el puan kaydı hatası: {err}");
+                        score_record_err = true;
+                    }
                 }
             }
+        }
+
+        if score_record_err {
+            self.okey = None;
+            let msg = OkeyIptalMsg {
+                t: "okey_iptal",
+                neden: "Puan kaydı hatası, oyun iptal edildi.",
+            };
+            let deliveries = self.make_broadcast(&msg).into_iter().collect();
+            return (deliveries, None);
         }
 
         let mut deliveries = self.build_okey_state_deliveries();
@@ -639,6 +657,17 @@ impl World {
         }
     }
 
+    pub fn handle_okey_sync(&self, player_id: &str) -> Option<Delivery> {
+        let session = self.okey.as_ref()?;
+        let player = self.players.get(player_id)?;
+        if let Some(seat) = session.seat_of(player_id) {
+            let defter = session.build_defter();
+            Self::build_player_okey_delivery(session, seat, &defter, player.tx.clone())
+        } else {
+            self.build_spectator_okey_delivery(player.tx.clone())
+        }
+    }
+
     pub fn make_okey_error(&self, player_id: &str, mesaj: &str) -> Option<Delivery> {
         let player = self.players.get(player_id)?;
         let raw = serde_json::to_string(&OkeyHataMsg {
@@ -668,15 +697,36 @@ impl World {
             return None;
         }
         self.okey = None;
-        if !was_active {
-            return None;
-        }
-        let neden = format!("{player_name} masadan ayrıldığı için oyun iptal edildi.");
+        let neden = if was_active {
+            format!("{player_name} masadan ayrıldığı için oyun iptal edildi.")
+        } else {
+            "Masa dağıldı.".to_owned()
+        };
         let msg = OkeyIptalMsg {
             t: "okey_iptal",
             neden: &neden,
         };
         self.make_broadcast(&msg)
+    }
+
+    fn build_player_okey_delivery(
+        session: &OkeySession,
+        seat: usize,
+        defter: &DefterSnapshot,
+        tx: mpsc::Sender<String>,
+    ) -> Option<Delivery> {
+        let g = gorunum(&session.el, seat).ok()?;
+        let msg = OkeyDurumOyuncuMsg {
+            t: "okey_durum",
+            rol: "oyuncu",
+            gorunum: g,
+            defter,
+        };
+        let raw = serde_json::to_string(&msg).ok()?;
+        Some(Delivery {
+            recipients: vec![tx],
+            payload: raw,
+        })
     }
 
     fn build_spectator_okey_delivery(&self, tx: mpsc::Sender<String>) -> Option<Delivery> {
@@ -705,19 +755,10 @@ impl World {
 
         for player in self.players.values() {
             if let Some(seat) = session.seat_of(&player.id) {
-                if let Ok(g) = gorunum(&session.el, seat) {
-                    let msg = OkeyDurumOyuncuMsg {
-                        t: "okey_durum",
-                        rol: "oyuncu",
-                        gorunum: g,
-                        defter: &defter,
-                    };
-                    if let Ok(raw) = serde_json::to_string(&msg) {
-                        deliveries.push(Delivery {
-                            recipients: vec![player.tx.clone()],
-                            payload: raw,
-                        });
-                    }
+                if let Some(delivery) =
+                    Self::build_player_okey_delivery(session, seat, &defter, player.tx.clone())
+                {
+                    deliveries.push(delivery);
                 }
             } else {
                 spectator_txs.push(player.tx.clone());

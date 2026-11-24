@@ -198,6 +198,16 @@ const okeyUI = createOkeyUI({
   onStand: () => net.send({ t: 'stand' }),
 });
 
+window.addEventListener('focus', () => {
+  if (joined) okeyUI.requestSync();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && joined) {
+    okeyUI.requestSync();
+  }
+});
+
 function syncOkeySeats() {
   const me = myId ? players.get(myId) : null;
   const seats = seatOccupied.map((pid) => {
@@ -393,7 +403,11 @@ window.addEventListener('keydown', (e) => {
     }
     if (me.seat !== null) {
       if (e.code === 'KeyQ' && okeyUI.hasActiveGame()) return;
-      net.send({ t: 'stand' });
+      if (e.code === 'Escape') {
+        okeyUI.requestStand();
+      } else {
+        net.send({ t: 'stand' });
+      }
     }
     return;
   }

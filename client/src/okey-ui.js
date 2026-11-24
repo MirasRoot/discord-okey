@@ -4,6 +4,8 @@
 const RACK_ROWS = 2;
 const RACK_COLS = 13;
 const RACK_SIZE = RACK_ROWS * RACK_COLS; // 26 yuva (en fazla 22 taş + düzenleme boşlukları)
+const MAX_MULTI_MELD = 10;
+const MELD_SEND_INTERVAL_MS = 80;
 
 const RENK_ORDER = { Sari: 0, Mavi: 1, Siyah: 2, Kirmizi: 3 };
 const RENK_LABELS = { Sari: 'Sarı', Mavi: 'Mavi', Siyah: 'Siyah', Kirmizi: 'Kırmızı' };
@@ -520,12 +522,23 @@ export function createOkeyUI({ send, showToast, onStand }) {
   // Onay modalı durumu
   let pendingModalConfirm = null;
 
+  // Çoklu işleme zamanlayıcıları
+  let pendingMeldTimers = [];
+
+  function clearPendingMeldTimers() {
+    for (let i = 0; i < pendingMeldTimers.length; i++) {
+      clearTimeout(pendingMeldTimers[i]);
+    }
+    pendingMeldTimers = [];
+  }
+
   function clearDraftAndSelection() {
     selectedIds.clear();
     draftGroups = [];
   }
 
   function clearGameState() {
+    clearPendingMeldTimers();
     role = null;
     gorunum = null;
     defter = null;
@@ -533,6 +546,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
     spectating = false;
     rackSlots = new Array(RACK_SIZE).fill(null);
     lastHandKey = '';
+    draggedTileId = null;
+    dragSourceSlot = -1;
     animatedRowCount = 0;
     lastScorebookSig = '';
     clearDraftAndSelection();
@@ -633,6 +648,29 @@ export function createOkeyUI({ send, showToast, onStand }) {
     return gorunum !== null && defter !== null;
   }
 
+  function isGameOngoing() {
+    return hasActiveGame() && !defter.oyun_bitti;
+  }
+
+  function requestSync() {
+    if (hasActiveGame()) {
+      send({ t: 'okey_sync' });
+    }
+  }
+
+  function requestStand() {
+    if (isGameOngoing()) {
+      openConfirmModal(
+        'Masadan Kalk',
+        'Kalkarsan oyun herkes için iptal olur. Emin misin?',
+        'Masadan Kalk',
+        () => onStand?.()
+      );
+      return;
+    }
+    onStand?.();
+  }
+
   function isOpen() {
     return mySeat !== null || isSpectatorMode();
   }
@@ -708,15 +746,24 @@ export function createOkeyUI({ send, showToast, onStand }) {
     const masa = gorunum.masa;
     const isLastTile = gorunum.el.length === 1;
     if (!isLastTile) {
+      const confirmDiscard = () => {
+        if (
+          !canPlayNow() ||
+          !gorunum ||
+          !Array.isArray(gorunum.el) ||
+          !gorunum.el.some((t) => t.id === ft.id)
+        ) {
+          return;
+        }
+        selectedIds.delete(ft.id);
+        sendHamle({ At: { tas: ft.id } });
+      };
       if (isOkeyTile(ft.tas, masa.okey)) {
         openConfirmModal(
           'Okey Atma Uyarısı',
           'Bu taş OKEY! Bitiş taşı olmadan atarsan +101 ceza alırsın, emin misin?',
           'At (+101 Ceza)',
-          () => {
-            selectedIds.delete(ft.id);
-            sendHamle({ At: { tas: ft.id } });
-          }
+          confirmDiscard
         );
         return;
       }
@@ -725,10 +772,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
           'İşlek Taş Uyarısı',
           'Bu taş masadaki bir diziye işlek! Atarsan +101 ceza alırsın, emin misin?',
           'At (+101 Ceza)',
-          () => {
-            selectedIds.delete(ft.id);
-            sendHamle({ At: { tas: ft.id } });
-          }
+          confirmDiscard
         );
         return;
       }
@@ -764,11 +808,12 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
     const simulatedTaslar = md.taslar.map((t) => t.tas);
     const maxPlayable = Math.max(0, gorunum.el.length - 1);
+    const maxToMeld = Math.min(maxPlayable, MAX_MULTI_MELD);
     const remaining = candidateIds.filter((id) => handMap.has(id));
     const orderedToSend = [];
 
     let progress = true;
-    while (progress && remaining.length > 0 && orderedToSend.length < maxPlayable) {
+    while (progress && remaining.length > 0 && orderedToSend.length < maxToMeld) {
       progress = false;
       for (let i = 0; i < remaining.length; i++) {
         const id = remaining[i];
@@ -794,10 +839,23 @@ export function createOkeyUI({ send, showToast, onStand }) {
       return;
     }
 
+    clearPendingMeldTimers();
+    const startHandKey = lastHandKey;
     for (let i = 0; i < orderedToSend.length; i++) {
       const id = orderedToSend[i];
       selectedIds.delete(id);
-      sendHamle({ Isle: { masa_dizi: masaDiziIdx, tas: id } });
+      if (i === 0) {
+        sendHamle({ Isle: { masa_dizi: masaDiziIdx, tas: id } });
+      } else {
+        const timerId = setTimeout(() => {
+          pendingMeldTimers = pendingMeldTimers.filter((t) => t !== timerId);
+          if (!canPlayNow() || lastHandKey !== startHandKey || !getHandMap().has(id)) {
+            return;
+          }
+          sendHamle({ Isle: { masa_dizi: masaDiziIdx, tas: id } });
+        }, i * MELD_SEND_INTERVAL_MS);
+        pendingMeldTimers.push(timerId);
+      }
     }
   }
 
@@ -1138,7 +1196,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     standBtn.type = 'button';
     standBtn.className = 'okey-btn';
     standBtn.textContent = 'Masadan Kalk (Esc)';
-    standBtn.addEventListener('click', () => onStand?.());
+    standBtn.addEventListener('click', () => requestStand());
     header.appendChild(standBtn);
 
     rootEl.appendChild(header);
@@ -1347,7 +1405,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       });
     } else {
       closeBtn.textContent = 'Kalk (Esc)';
-      closeBtn.addEventListener('click', () => onStand?.());
+      closeBtn.addEventListener('click', () => requestStand());
     }
     meta.appendChild(closeBtn);
     topbar.appendChild(meta);
@@ -1752,7 +1810,14 @@ export function createOkeyUI({ send, showToast, onStand }) {
           e.preventDefault();
           e.stopPropagation();
           slotEl.classList.remove('drop-active');
-          if (dragSourceSlot < 0 || dragSourceSlot === slotIdx) return;
+          if (
+            draggedTileId === null ||
+            dragSourceSlot < 0 ||
+            dragSourceSlot === slotIdx ||
+            rackSlots[dragSourceSlot] !== draggedTileId
+          ) {
+            return;
+          }
           const tmp = rackSlots[slotIdx];
           rackSlots[slotIdx] = rackSlots[dragSourceSlot];
           rackSlots[dragSourceSlot] = tmp;
@@ -1860,6 +1925,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
       spectating = false;
     } else if (prevSeat !== null && mySeat === null) {
       // Masadan kalkıldı: yerel taslak ve seçimi temizle
+      clearPendingMeldTimers();
       clearDraftAndSelection();
       closeModal();
       if (role === 'oyuncu') {
@@ -1875,6 +1941,8 @@ export function createOkeyUI({ send, showToast, onStand }) {
 
   function handleOkeyDurum(msg) {
     if (!msg || !msg.gorunum || !msg.defter) return;
+    draggedTileId = null;
+    dragSourceSlot = -1;
     role = msg.rol || (Array.isArray(msg.gorunum.el) ? 'oyuncu' : 'izleyici');
     gorunum = msg.gorunum;
     defter = msg.defter;
@@ -1894,8 +1962,10 @@ export function createOkeyUI({ send, showToast, onStand }) {
   }
 
   function handleOkeyHata(msg) {
+    clearPendingMeldTimers();
     const text = (msg && msg.mesaj) || 'Geçersiz hamle.';
     showToast(text, 'error');
+    requestSync();
   }
 
   function handleOkeyBitti(msg) {
@@ -1947,5 +2017,7 @@ export function createOkeyUI({ send, showToast, onStand }) {
     isOpen,
     hasOpenModal,
     closeModal,
+    requestStand,
+    requestSync,
   };
 }

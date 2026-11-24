@@ -24,6 +24,7 @@ pub enum ClientMsg {
     },
     Stand,
     OkeyStart,
+    OkeySync,
     Okey {
         hamle: Hamle,
     },
@@ -123,6 +124,7 @@ pub fn parse_client_msg(raw: &str, seat_count: usize) -> Option<ClientMsg> {
         }
         "stand" => Some(ClientMsg::Stand),
         "okey_start" => Some(ClientMsg::OkeyStart),
+        "okey_sync" => Some(ClientMsg::OkeySync),
         "okey" => {
             let hamle_val = obj.get("hamle")?;
             match serde_json::from_value::<Hamle>(hamle_val.clone()) {
