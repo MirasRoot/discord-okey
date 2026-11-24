@@ -629,7 +629,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyE') {
-    if (me.seat === null && ePrefersWatch && nearestWatchTableId !== null) {
+    if (me.seat === null && me.salon === null && ePrefersWatch && nearestWatchTableId !== null) {
       okeyUI.setSpectating(true, nearestWatchTableId);
       return;
     }
@@ -786,6 +786,10 @@ function updateInteractions(me) {
   }
 
   if (me.salon !== null) {
+    ePrefersSit = false;
+    ePrefersWatch = false;
+    nearestEmptySeat = null;
+    nearestWatchTableId = null;
     ui.setHint(nearestPlayer ? 'Q: Kalk  E: Çay ısmarla' : 'Q: Kalk', false);
     return;
   }
@@ -895,6 +899,12 @@ function updateCamera(me, dt) {
     desiredCamPos.set(s.x - fx * 2.4, 2.0, s.z - fz * 2.4);
     seatedLookAt.set(s.x, 1.3, s.z);
     constrainCameraToRoom(seatedLookAt, desiredCamPos);
+    const remDist = Math.hypot(desiredCamPos.x - s.x, desiredCamPos.z - s.z);
+    if (remDist < 1.6) {
+      // Duvara bitişik yerlerde (divan vb.) kamera baş/etiket hizasına sıkışmasın: yukarı ve hafif öne al
+      desiredCamPos.set(s.x + fx * 0.35, 2.6, s.z + fz * 0.35);
+      constrainCameraToRoom(seatedLookAt, desiredCamPos);
+    }
     camera.position.lerp(desiredCamPos, damp);
   } else if (me.seat !== null) {
     // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)

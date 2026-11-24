@@ -195,10 +195,11 @@ export function buildWorld(scene) {
     { x: -13.5, y: 2.5, z: -10.5, color: 0xffe0a0, intensity: 10, distance: 9 }, // bilardo
     { x: 13.6, y: 3.0, z: -3.5, color: 0xff9f6a, intensity: 16, distance: 13 }, // kumarhane kanadı
   ];
-  // Kalite profili kaç tanesinin yanacağını seçer (setPointLightCount); gölgesizdir
-  const pointLights = pointDefs.map((d) => {
+  // Kalite profili kaç tanesinin yanacağını seçer (setPointLightCount); düşük donanım varsayılanı ilk 2'si, gölgesizdir
+  const pointLights = pointDefs.map((d, i) => {
     const pl = new THREE.PointLight(d.color, d.intensity, d.distance, 2);
     pl.position.set(d.x, d.y, d.z);
+    if (lowEnd && i >= 2) pl.visible = false;
     scene.add(pl);
     return pl;
   });

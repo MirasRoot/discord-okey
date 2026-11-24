@@ -41,8 +41,8 @@ export function createPerfAndQuality({ renderer, scene, camera, world, isLowEnd 
   const perfMode = Number(params.get('perf')) || 0;
   const urlQuality = QUALITY_LEVELS.includes(params.get('kalite')) ? params.get('kalite') : null;
   const manual = urlQuality || readStored();
-  let level = manual || (isLowEnd ? 'orta' : 'yuksek');
-  let autoEnabled = !manual;
+  let level = manual || (isLowEnd ? 'dusuk' : 'yuksek');
+  let autoEnabled = !manual && level !== 'dusuk';
   let autoSteps = 0;
 
   function applyQuality(next) {
