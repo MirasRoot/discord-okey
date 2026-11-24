@@ -44,6 +44,7 @@ const TEA_COOLDOWN: Duration = Duration::from_millis(3000);
 const KNOCKBACK_LOCK: Duration = Duration::from_millis(220);
 pub const RESUME_GRACE: Duration = Duration::from_secs(120);
 pub const PARTICIPANT_MISSING_CONFIRM: Duration = Duration::from_secs(2);
+const PARTICIPANT_MISSING_WINDOW_GRACE: Duration = Duration::from_secs(10);
 pub const KICK_ERR_DISCORD_LEFT: &str =
     "Discord etkinliğinden ayrıldığın için bağlantın kapatıldı.";
 
@@ -324,10 +325,11 @@ impl World {
     }
 
     /// Discord Activity katılımcı listesini aktif okey masalarıyla karşılaştırır.
-    /// Aktif oyunda oturan Discord oyuncusu yalnız arada ≥2 sn olan iki ardışık kontrolde
-    /// listede yoksa masayı `okey_bozuldu { neden: "ayrildi" }` ile bozar.
+    /// Aktif oyunda oturan Discord oyuncusu yalnız arada ≥2 sn (ve en çok onay+10 sn pencere
+    /// içinde) olan iki ardışık kontrolde listede yoksa masayı `okey_bozuldu { neden: "ayrildi" }`
+    /// ile bozar.
     /// İlk eksik görülüşte oyuncu başına zaman damgası tutulur ve izleyen kontrol gecikmesi döner;
-    /// arada listede görünürse zaman damgası sıfırlanır.
+    /// arada listede görünürse sıfırlanır, pencere aşılırsa bu görülüş yeni ilk görülüş sayılır.
     /// Okey dışındaki (salon koltuğu, ayakta, oyunsuz masa) oyunculara dokunmaz.
     #[allow(dead_code)]
     pub fn reconcile_discord_participants(
@@ -351,6 +353,7 @@ impl World {
         // Geçerli katılımcı listesi geldi; oda düzeyindeki 404 beklemesi sıfırlanır.
         self.discord_not_in_instance_since = None;
 
+        let max_window = confirm_after.saturating_add(PARTICIPANT_MISSING_WINDOW_GRACE);
         let mut deliveries = Vec::new();
         let table_count = self.tables.len();
         for masa in 0..table_count {
@@ -383,9 +386,10 @@ impl World {
                             player.discord_missing_since = Some(now);
                         }
                         Some(first_seen) => {
-                            if now.saturating_duration_since(first_seen) >= confirm_after
-                                && confirmed_seat.is_none()
-                            {
+                            let elapsed = now.saturating_duration_since(first_seen);
+                            if elapsed > max_window {
+                                player.discord_missing_since = Some(now);
+                            } else if elapsed >= confirm_after && confirmed_seat.is_none() {
                                 confirmed_seat = Some(seat);
                             }
                         }
@@ -427,7 +431,8 @@ impl World {
     }
 
     /// Discord Activity instance 404 / NotInInstance yanıtını oda düzeyinde iki ardışık
-    /// kontrol (arada ≥2 sn) kuralıyla işler. Tek 404 tek başına masaları bozmaz.
+    /// kontrol (arada ≥2 sn, en çok onay+10 sn pencere içinde) kuralıyla işler. Tek 404 tek
+    /// başına masaları bozmaz; pencere aşılırsa yeni ilk görülüş sayılır.
     #[allow(dead_code)]
     pub fn reconcile_discord_not_in_instance(&mut self, now: Instant) -> ReconcileOutcome {
         self.reconcile_discord_not_in_instance_with_confirm(now, PARTICIPANT_MISSING_CONFIRM)
@@ -446,6 +451,7 @@ impl World {
             };
         }
 
+        let max_window = confirm_after.saturating_add(PARTICIPANT_MISSING_WINDOW_GRACE);
         match self.discord_not_in_instance_since {
             None => {
                 self.discord_not_in_instance_since = Some(now);
@@ -456,6 +462,13 @@ impl World {
             }
             Some(first_seen) => {
                 let elapsed = now.saturating_duration_since(first_seen);
+                if elapsed > max_window {
+                    self.discord_not_in_instance_since = Some(now);
+                    return ReconcileOutcome {
+                        deliveries: Vec::new(),
+                        recheck_after: Some(confirm_after),
+                    };
+                }
                 if elapsed < confirm_after {
                     return ReconcileOutcome {
                         deliveries: Vec::new(),
@@ -3891,6 +3904,154 @@ mod tests {
             assert!(other_msgs
                 .iter()
                 .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "ayrildi"));
+        }
+    }
+
+    #[test]
+    fn discord_eksik_ve_404_bayat_damga_pencere_asimi_sifirlanir() {
+        let setup_discord_table = |now: Instant| {
+            let mut world = World::new();
+            let mut pids = Vec::with_capacity(SEATS_PER_TABLE);
+            let mut rxs = Vec::with_capacity(SEATS_PER_TABLE);
+            let mut kicks = Vec::with_capacity(SEATS_PER_TABLE);
+            for s in 0..SEATS_PER_TABLE {
+                let (tx, rx) = mpsc::channel(32);
+                let (ktx, krx) = oneshot::channel();
+                let cid = world.next_conn_id();
+                let did = format!("disc_{s}");
+                let name = format!("D_{s}");
+                let (pid, _) = world
+                    .handle_join(cid, Some(&name), None, Some(&did), None, tx, ktx, now)
+                    .expect("Discord katılımı");
+                let seat_def = world.tables[0].seats[s];
+                place(&mut world, &pid, seat_def.stand_x, seat_def.stand_z);
+                assert!(world.handle_sit(&pid, 0, s).is_some());
+                pids.push(pid);
+                rxs.push(rx);
+                kicks.push(krx);
+            }
+            dispatch_deliveries(world.handle_okey_start(&pids[0], 0, false, now));
+            for rx in &mut rxs {
+                drain_json(rx);
+            }
+            (world, pids, rxs, kicks)
+        };
+
+        let missing_one = vec![
+            "disc_0".to_owned(),
+            "disc_2".to_owned(),
+            "disc_3".to_owned(),
+        ];
+        let max_window = PARTICIPANT_MISSING_CONFIRM + PARTICIPANT_MISSING_WINDOW_GRACE;
+        assert_eq!(max_window, Duration::from_secs(12));
+
+        // 1) Oyuncu damgası: t0 eksik -> t0+60 sn eksik (yeni ilk görülüş, bozulma YOK) -> t0+63 sn eksik (bozulma)
+        {
+            let t0 = Instant::now();
+            let (mut world, pids, mut rxs, mut kicks) = setup_discord_table(t0);
+
+            let r1 = world.reconcile_discord_participants(&missing_one, t0);
+            assert!(r1.deliveries.is_empty());
+            assert_eq!(r1.recheck_after, Some(PARTICIPANT_MISSING_CONFIRM));
+            assert_eq!(world.players[&pids[1]].discord_missing_since, Some(t0));
+
+            let t_stale = t0 + Duration::from_secs(60);
+            let r_stale = world.reconcile_discord_participants(&missing_one, t_stale);
+            assert!(r_stale.deliveries.is_empty());
+            assert_eq!(r_stale.recheck_after, Some(PARTICIPANT_MISSING_CONFIRM));
+            assert!(world.tables[0].okey.is_some());
+            assert!(world.players.contains_key(&pids[1]));
+            assert!(kicks[1].try_recv().is_err());
+            assert_eq!(world.players[&pids[1]].discord_missing_since, Some(t_stale));
+
+            let t_confirm = t0 + Duration::from_secs(63);
+            let r_confirm = world.reconcile_discord_participants(&missing_one, t_confirm);
+            assert!(r_confirm.recheck_after.is_none());
+            assert!(!r_confirm.deliveries.is_empty());
+            dispatch_deliveries(r_confirm.deliveries);
+
+            assert!(world.tables[0].okey.is_none());
+            assert!(!world.players.contains_key(&pids[1]));
+            assert!(kicks[1].try_recv().is_ok());
+            let msgs = drain_json(&mut rxs[0]);
+            assert!(msgs
+                .iter()
+                .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "ayrildi" && m["oyuncu_adi"] == "D_1"));
+        }
+
+        // 2) 404 oda damgası: t0 404 -> t0+60 sn 404 (yeni ilk görülüş, bozulma YOK) -> t0+63 sn 404 (bozulma)
+        {
+            let t0 = Instant::now();
+            let (mut world, pids, mut rxs, mut kicks) = setup_discord_table(t0);
+
+            let r1 = world.reconcile_discord_not_in_instance(t0);
+            assert!(r1.deliveries.is_empty());
+            assert_eq!(r1.recheck_after, Some(PARTICIPANT_MISSING_CONFIRM));
+            assert_eq!(world.discord_not_in_instance_since, Some(t0));
+
+            let t_stale = t0 + Duration::from_secs(60);
+            let r_stale = world.reconcile_discord_not_in_instance(t_stale);
+            assert!(r_stale.deliveries.is_empty());
+            assert_eq!(r_stale.recheck_after, Some(PARTICIPANT_MISSING_CONFIRM));
+            assert!(world.tables[0].okey.is_some());
+            assert!(world.players.contains_key(&pids[0]));
+            assert!(kicks[0].try_recv().is_err());
+            assert_eq!(world.discord_not_in_instance_since, Some(t_stale));
+
+            let t_confirm = t0 + Duration::from_secs(63);
+            let r_confirm = world.reconcile_discord_not_in_instance(t_confirm);
+            assert!(r_confirm.recheck_after.is_none());
+            assert!(!r_confirm.deliveries.is_empty());
+            dispatch_deliveries(r_confirm.deliveries);
+
+            assert!(world.tables[0].okey.is_none());
+            assert!(world.discord_not_in_instance_since.is_none());
+            assert!(!world.players.contains_key(&pids[0]));
+            assert!(kicks[0].try_recv().is_ok());
+            let msgs = drain_json(&mut rxs[1]);
+            assert!(msgs
+                .iter()
+                .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "ayrildi"));
+        }
+
+        // 3) Sınır kontrolü: tam max_window (12 sn) bozar; max_window + 1 ms yeni ilk görülüş olur
+        {
+            let t0 = Instant::now();
+            let (mut world, _pids, _rxs, _kicks) = setup_discord_table(t0);
+            world.reconcile_discord_participants(&missing_one, t0);
+            let r_edge = world.reconcile_discord_participants(&missing_one, t0 + max_window);
+            assert!(!r_edge.deliveries.is_empty());
+            assert!(world.tables[0].okey.is_none());
+        }
+        {
+            let t0 = Instant::now();
+            let (mut world, pids, _rxs, _kicks) = setup_discord_table(t0);
+            world.reconcile_discord_participants(&missing_one, t0);
+            let t_over = t0 + max_window + Duration::from_millis(1);
+            let r_over = world.reconcile_discord_participants(&missing_one, t_over);
+            assert!(r_over.deliveries.is_empty());
+            assert_eq!(r_over.recheck_after, Some(PARTICIPANT_MISSING_CONFIRM));
+            assert!(world.tables[0].okey.is_some());
+            assert_eq!(world.players[&pids[1]].discord_missing_since, Some(t_over));
+        }
+        {
+            let t0 = Instant::now();
+            let (mut world, _pids, _rxs, _kicks) = setup_discord_table(t0);
+            world.reconcile_discord_not_in_instance(t0);
+            let r_edge = world.reconcile_discord_not_in_instance(t0 + max_window);
+            assert!(!r_edge.deliveries.is_empty());
+            assert!(world.tables[0].okey.is_none());
+        }
+        {
+            let t0 = Instant::now();
+            let (mut world, _pids, _rxs, _kicks) = setup_discord_table(t0);
+            world.reconcile_discord_not_in_instance(t0);
+            let t_over = t0 + max_window + Duration::from_millis(1);
+            let r_over = world.reconcile_discord_not_in_instance(t_over);
+            assert!(r_over.deliveries.is_empty());
+            assert_eq!(r_over.recheck_after, Some(PARTICIPANT_MISSING_CONFIRM));
+            assert!(world.tables[0].okey.is_some());
+            assert_eq!(world.discord_not_in_instance_since, Some(t_over));
         }
     }
 }
