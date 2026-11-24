@@ -342,8 +342,8 @@ impl DiscordClient {
         });
     }
 
-    fn handle_rate_limit(&self, headers: &reqwest::header::HeaderMap) {
-        if is_global_rate_limit(headers) {
+    fn handle_rate_limit(&self, headers: &reqwest::header::HeaderMap, always_trip: bool) {
+        if always_trip || is_global_rate_limit(headers) {
             self.trip_circuit(parse_retry_after(headers));
         }
     }
@@ -420,7 +420,7 @@ impl DiscordClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.handle_rate_limit(resp.headers());
+            self.handle_rate_limit(resp.headers(), true);
             return Err(DiscordError::Busy);
         }
         if !status.is_success() {
@@ -486,7 +486,7 @@ impl DiscordClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.handle_rate_limit(resp.headers());
+            self.handle_rate_limit(resp.headers(), false);
             return Err(DiscordError::Busy);
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -573,7 +573,7 @@ impl DiscordClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.handle_rate_limit(resp.headers());
+            self.handle_rate_limit(resp.headers(), true);
             return Err(DiscordError::Busy);
         }
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -717,6 +717,9 @@ pub(crate) mod test_helpers {
         if code == Some("rate_limit_user_code") {
             return too_many_requests(Some("60"), false, Some("user"));
         }
+        if code == Some("rate_limit_plain_code") {
+            return too_many_requests(None, false, None);
+        }
 
         if client_id == Some("test_app")
             && client_secret == Some("test_secret")
@@ -806,6 +809,8 @@ pub(crate) mod test_helpers {
 
         match instance_id.as_str() {
             "inst-429" => too_many_requests(Some("60"), true, None),
+            "inst-429-user" => too_many_requests(Some("60"), false, Some("user")),
+            "inst-429-plain" => too_many_requests(None, false, None),
             "inst-1:abc" => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1200,7 +1205,7 @@ mod tests {
 
     #[tokio::test]
     async fn kullanici_429_devreyi_acmiyor_global_ve_shared_aciyor() {
-        // 1) Kullanıcıya özel veya başlıksız 429 devreyi açmamalı
+        // 1) fetch_me için kullanıcıya özel veya başlıksız 429 devreyi açmamalı
         let (client, state) = client_from_mock_full().await;
 
         assert_eq!(
@@ -1218,19 +1223,9 @@ mod tests {
         );
         assert!(
             client.fetch_me("tok_ok").await.is_ok(),
-            "global/scope başlığı olmayan 429 devreyi açmamalı"
-        );
-
-        assert_eq!(
-            client.exchange_code("rate_limit_user_code").await,
-            Err(DiscordError::Busy)
-        );
-        assert_eq!(
-            client.exchange_code("good_code").await,
-            Ok("tok_ok".to_owned())
+            "global/scope başlığı olmayan 429 fetch_me için devreyi açmamalı"
         );
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 4);
-        assert_eq!(state.token_calls.load(Ordering::SeqCst), 2);
 
         // 2) X-RateLimit-Global: true devreyi açmalı
         let (c_global, s_global) = client_from_mock_full().await;
@@ -1255,6 +1250,77 @@ mod tests {
         );
         assert_eq!(c_scope_s.fetch_me("tok_ok").await, Err(DiscordError::Busy));
         assert_eq!(s_scope_s.me_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn uygulama_kimlikli_uclar_her_429da_devreyi_acar() {
+        // 1) exchange_code: X-RateLimit-Scope: user olsa bile devreyi açmalı
+        let (c_tok_user, s_tok_user) = client_from_mock_full().await;
+        assert_eq!(
+            c_tok_user.exchange_code("rate_limit_user_code").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            c_tok_user.exchange_code("good_code").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            c_tok_user.fetch_me("tok_ok").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(s_tok_user.token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s_tok_user.me_calls.load(Ordering::SeqCst), 0);
+
+        // 2) exchange_code: başlıksız 429 (Cloudflare kenarı) varsayılan süre kadar devreyi açmalı
+        let (c_tok_plain, s_tok_plain) = client_from_mock_full().await;
+        assert_eq!(
+            c_tok_plain.exchange_code("rate_limit_plain_code").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            c_tok_plain.exchange_code("good_code").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(s_tok_plain.token_calls.load(Ordering::SeqCst), 1);
+        assert!(c_tok_plain.is_circuit_open(
+            Instant::now() + DEFAULT_RETRY_AFTER - Duration::from_secs(5)
+        ));
+
+        // 3) verify_instance: X-RateLimit-Scope: user olsa bile devreyi açmalı
+        let (c_ver_user, s_ver_user) = client_from_mock_full().await;
+        assert_eq!(
+            c_ver_user
+                .verify_instance("inst-429-user", "111222333")
+                .await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            c_ver_user.verify_instance("inst-1:abc", "111222333").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            c_ver_user.fetch_me("tok_ok").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(s_ver_user.verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s_ver_user.me_calls.load(Ordering::SeqCst), 0);
+
+        // 4) verify_instance: başlıksız 429 varsayılan süre kadar devreyi açmalı
+        let (c_ver_plain, s_ver_plain) = client_from_mock_full().await;
+        assert_eq!(
+            c_ver_plain
+                .verify_instance("inst-429-plain", "111222333")
+                .await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            c_ver_plain.verify_instance("inst-1:abc", "111222333").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(s_ver_plain.verify_calls.load(Ordering::SeqCst), 1);
+        assert!(c_ver_plain.is_circuit_open(
+            Instant::now() + DEFAULT_RETRY_AFTER - Duration::from_secs(5)
+        ));
     }
 
     #[tokio::test]

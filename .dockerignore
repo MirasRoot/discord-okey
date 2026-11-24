@@ -1,0 +1,13 @@
+**/node_modules
+**/target
+**/dist
+**/.env
+.git
+.worktrees
+.calisma
+.claude
+*.log
+server
+docs
+**/.env.*
+!**/.env.example

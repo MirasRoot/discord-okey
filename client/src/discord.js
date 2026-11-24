@@ -20,7 +20,14 @@ export async function bootDiscord() {
 
   const { DiscordSDK } = await import('@discord/embedded-app-sdk');
   const sdk = new DiscordSDK(clientId);
-  await sdk.ready();
+  // Discord dışında ?frame_id ile açılırsa ready() hiç çözülmez; sonsuz beklemeyi kes
+  let readyTimer;
+  await Promise.race([
+    sdk.ready(),
+    new Promise((_, reject) => {
+      readyTimer = setTimeout(() => reject(new Error('Discord SDK zaman aşımı.')), 15000);
+    }),
+  ]).finally(() => clearTimeout(readyTimer));
 
   const authz = await sdk.commands.authorize({
     client_id: clientId,

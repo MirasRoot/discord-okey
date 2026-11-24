@@ -4,7 +4,7 @@ mod protocol;
 mod world;
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,20 @@ impl RoomStore {
     }
 }
 
+fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let [s0, s1, s2, s3, ..] = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s0, s1, s2, s3, 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
 struct IpRateLimiter {
     entries: HashMap<IpAddr, VecDeque<Instant>>,
     limit: usize,
@@ -98,22 +112,27 @@ impl IpRateLimiter {
     }
 
     fn is_limited(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let key = normalize_rate_limit_ip(ip);
         let (empty, limited) = {
-            let Some(times) = self.entries.get_mut(&ip) else {
+            let Some(times) = self.entries.get_mut(&key) else {
                 return false;
             };
             prune_window(times, now);
             (times.is_empty(), times.len() >= self.limit)
         };
         if empty {
-            self.entries.remove(&ip);
+            self.entries.remove(&key);
             return false;
         }
         limited
     }
 
     fn check_and_record(&mut self, ip: IpAddr, now: Instant) -> bool {
-        if let Some(times) = self.entries.get_mut(&ip) {
+        if self.limit == 0 {
+            return false;
+        }
+        let key = normalize_rate_limit_ip(ip);
+        if let Some(times) = self.entries.get_mut(&key) {
             prune_window(times, now);
             if times.len() >= self.limit {
                 return false;
@@ -128,10 +147,11 @@ impl IpRateLimiter {
                 let oldest_ip = self
                     .entries
                     .iter()
+                    .filter(|(_, times)| times.len() < self.limit)
                     .min_by_key(|(_, times)| times.back().copied())
                     .map(|(&k, _)| k);
                 let Some(evict) = oldest_ip else {
-                    break;
+                    return false;
                 };
                 self.entries.remove(&evict);
             }
@@ -139,7 +159,7 @@ impl IpRateLimiter {
 
         let mut times = VecDeque::with_capacity(4);
         times.push_back(now);
-        self.entries.insert(ip, times);
+        self.entries.insert(key, times);
         true
     }
 
@@ -175,8 +195,9 @@ fn client_ip_header_from_env() -> Option<HeaderName> {
 }
 
 fn parse_web_mode(raw: &str) -> bool {
+    // Kapanma yönünde güvenli: yalnız boş, "1" veya "on" web modunu açar; diğer her değer kapatır
     let normalized = raw.trim();
-    !(normalized.eq_ignore_ascii_case("0") || normalized.eq_ignore_ascii_case("off"))
+    normalized.is_empty() || normalized == "1" || normalized.eq_ignore_ascii_case("on")
 }
 
 fn web_mode_from_env() -> bool {
@@ -190,24 +211,21 @@ fn extract_client_ip(
     headers: &HeaderMap,
     peer_addr: SocketAddr,
     client_ip_header: Option<&HeaderName>,
-) -> IpAddr {
+) -> Option<IpAddr> {
     let Some(header_name) = client_ip_header else {
-        return peer_addr.ip();
+        return Some(peer_addr.ip());
     };
     let raw = headers
         .get_all(header_name)
         .iter()
         .last()
-        .and_then(|v| v.to_str().ok());
-    let candidate = match raw {
-        Some(s) if header_name.as_str() == "x-forwarded-for" => s.rsplit(',').next(),
-        Some(s) => Some(s),
-        None => None,
+        .and_then(|v| v.to_str().ok())?;
+    let candidate = if header_name.as_str() == "x-forwarded-for" {
+        raw.rsplit(',').next()?
+    } else {
+        raw
     };
-    candidate
-        .map(str::trim)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .unwrap_or_else(|| peer_addr.ip())
+    candidate.trim().parse::<IpAddr>().ok()
 }
 
 #[derive(Clone)]
@@ -395,7 +413,10 @@ async fn token_handler(
     let Some(discord) = state.discord.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let client_ip = extract_client_ip(&headers, peer_addr, state.client_ip_header.as_ref());
+    let Some(client_ip) = extract_client_ip(&headers, peer_addr, state.client_ip_header.as_ref())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     if state
         .ip_limiter
         .lock()
@@ -462,11 +483,15 @@ async fn ws_handler(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let client_ip = extract_client_ip(&headers, peer_addr, state.client_ip_header.as_ref());
+    let Some(client_ip) = extract_client_ip(&headers, peer_addr, state.client_ip_header.as_ref())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     // Aşırı büyük paketlere karşı koruma; >1 KB mesajlar aşağıda sessizce yok sayılır
     ws.max_message_size(MAX_PAYLOAD_BYTES)
         .max_frame_size(MAX_PAYLOAD_BYTES)
         .on_upgrade(move |socket| handle_socket(socket, state, client_ip))
+        .into_response()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,7 +775,15 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                 break;
                             }
                             Err(JoinRoomError::RoomFull) => {
-                                // Oda dolu (en fazla 64 oyuncu); join reddedilip soket kapatılır
+                                // Oda dolu (en fazla 64 oyuncu); join reddedilip soket kapatılır.
+                                // İstemci normal kopma sanıp sonsuz yeniden bağlanmasın diye join_hata gönder.
+                                if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
+                                    t: "join_hata",
+                                    mesaj: "Oda dolu.",
+                                }) {
+                                    let _ = tx.try_send(err_raw);
+                                }
+                                flush_writer = true;
                                 break;
                             }
                         };
@@ -1140,30 +1173,24 @@ mod tests {
 
     #[tokio::test]
     async fn ip_siniri_discord_join_ve_api_token_toplam_20() {
-        // X-Forwarded-For etkinleştirildiğinde en sağdaki değer ve geçersizde soket adresine dönüş
+        // X-Forwarded-For etkinleştirildiğinde en sağdaki değer alınır; yok/geçersizde None döner
         let peer: SocketAddr = "127.0.0.1:50000".parse().expect("peer");
         let xff = HeaderName::from_static("x-forwarded-for");
         let mut h = HeaderMap::new();
-        assert_eq!(
-            extract_client_ip(&h, peer, Some(&xff)),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(extract_client_ip(&h, peer, Some(&xff)), None);
         h.insert(
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
         );
         assert_eq!(
             extract_client_ip(&h, peer, Some(&xff)),
-            "10.0.0.1".parse::<IpAddr>().unwrap()
+            Some("10.0.0.1".parse::<IpAddr>().unwrap())
         );
         h.insert(
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("not-an-ip"),
         );
-        assert_eq!(
-            extract_client_ip(&h, peer, Some(&xff)),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(extract_client_ip(&h, peer, Some(&xff)), None);
 
         let (discord, mock_state) = mock_discord_client_full().await;
         let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
@@ -1261,7 +1288,7 @@ mod tests {
         );
         assert_eq!(
             extract_client_ip(&h, peer, None),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
+            Some("127.0.0.1".parse::<IpAddr>().unwrap())
         );
 
         // Uçtan uca: env yokken sahte XFF ile IP sınırı aşılamamalı
@@ -1325,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             extract_client_ip(&h, peer, Some(&xff)),
-            "10.0.0.5".parse::<IpAddr>().unwrap()
+            Some("10.0.0.5".parse::<IpAddr>().unwrap())
         );
 
         // Birden fazla X-Forwarded-For başlığı varsa son başlıktaki en sağdaki değer alınır
@@ -1335,21 +1362,27 @@ mod tests {
         );
         assert_eq!(
             extract_client_ip(&h, peer, Some(&xff)),
-            "192.0.2.42".parse::<IpAddr>().unwrap()
+            Some("192.0.2.42".parse::<IpAddr>().unwrap())
         );
 
-        // En sağdaki değer geçersizse soldaki sahte IP'ye değil soket adresine dönülür
+        // En sağdaki değer geçersiz veya boşsa soket adresine düşülmez, reddedilir (None)
         let mut h_bad = HeaderMap::new();
         h_bad.insert(
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("203.0.113.10, not-an-ip"),
         );
-        assert_eq!(
-            extract_client_ip(&h_bad, peer, Some(&xff)),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(extract_client_ip(&h_bad, peer, Some(&xff)), None);
 
-        // Özel tekil başlık (cf-connecting-ip): yalnız o başlık okunur
+        h_bad.insert("x-forwarded-for", axum::http::HeaderValue::from_static(""));
+        assert_eq!(extract_client_ip(&h_bad, peer, Some(&xff)), None);
+
+        h_bad.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.10,   "),
+        );
+        assert_eq!(extract_client_ip(&h_bad, peer, Some(&xff)), None);
+
+        // Özel tekil başlık (cf-connecting-ip): yalnız o başlık okunur, yoksa None döner
         let cf = {
             let _lock = env_lock().lock().await;
             let _guard = EnvGuard::set(&[(CLIENT_IP_HEADER_ENV, Some("cf-connecting-ip"))]);
@@ -1360,17 +1393,14 @@ mod tests {
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("203.0.113.10"),
         );
-        assert_eq!(
-            extract_client_ip(&h_cf, peer, Some(&cf)),
-            "127.0.0.1".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(extract_client_ip(&h_cf, peer, Some(&cf)), None);
         h_cf.insert(
             "cf-connecting-ip",
             axum::http::HeaderValue::from_static("198.51.100.9"),
         );
         assert_eq!(
             extract_client_ip(&h_cf, peer, Some(&cf)),
-            "198.51.100.9".parse::<IpAddr>().unwrap()
+            Some("198.51.100.9".parse::<IpAddr>().unwrap())
         );
     }
 
@@ -1420,6 +1450,227 @@ mod tests {
         assert_eq!(full.entries.len(), IP_RATE_MAX_ENTRIES);
         assert!(!full.entries.contains_key(&oldest));
         assert!(full.entries.contains_key(&newcomer));
+    }
+
+    #[test]
+    fn ipv6_64_tek_kova_ve_ipv4_mapped_normalizasyon() {
+        let v4: IpAddr = "198.51.100.10".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:198.51.100.10".parse().unwrap();
+        let v6_a: IpAddr = "2001:db8:abcd:12:1111:2222:3333:4444".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:12:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let v6_c: IpAddr = "2001:db8:abcd:12::1".parse().unwrap();
+        let v6_d: IpAddr = "2001:db8:abcd:12::ffff".parse().unwrap();
+        let v6_other_prefix: IpAddr = "2001:db8:abcd:13::1".parse().unwrap();
+        let v6_prefix: IpAddr = "2001:db8:abcd:12::".parse().unwrap();
+        let v6_loopback: IpAddr = "::1".parse().unwrap();
+        let v6_zero: IpAddr = "::".parse().unwrap();
+
+        assert_eq!(normalize_rate_limit_ip(v4), v4);
+        assert_eq!(normalize_rate_limit_ip(v4_mapped), v4);
+        assert_eq!(normalize_rate_limit_ip(v6_a), v6_prefix);
+        assert_eq!(normalize_rate_limit_ip(v6_b), v6_prefix);
+        assert_eq!(normalize_rate_limit_ip(v6_loopback), v6_zero);
+
+        let t0 = Instant::now();
+        let mut limiter = IpRateLimiter::with_limits(3, 16);
+
+        // Aynı /64 önekindeki farklı IPv6 adresleri tek kovada sayılmalı
+        assert!(limiter.check_and_record(v6_a, t0));
+        assert!(limiter.check_and_record(v6_b, t0 + Duration::from_secs(1)));
+        assert!(limiter.check_and_record(v6_c, t0 + Duration::from_secs(2)));
+        assert_eq!(limiter.entries.len(), 1);
+        assert!(limiter.entries.contains_key(&v6_prefix));
+
+        // 4. farklı adres aynı /64'te olduğu için reddedilmeli
+        assert!(limiter.is_limited(v6_d, t0 + Duration::from_secs(3)));
+        assert!(!limiter.check_and_record(v6_d, t0 + Duration::from_secs(3)));
+
+        // Farklı /64 öneki ayrı kovada kabul edilmeli
+        assert!(limiter.check_and_record(v6_other_prefix, t0 + Duration::from_secs(3)));
+        assert_eq!(limiter.entries.len(), 2);
+
+        // IPv4 ve IPv4-mapped IPv6 aynı kovayı paylaşmalı
+        assert!(limiter.check_and_record(v4, t0 + Duration::from_secs(4)));
+        assert!(limiter.check_and_record(v4_mapped, t0 + Duration::from_secs(5)));
+        assert!(limiter.check_and_record(v4, t0 + Duration::from_secs(6)));
+        assert_eq!(limiter.entries.len(), 3);
+        assert!(limiter.is_limited(v4_mapped, t0 + Duration::from_secs(7)));
+        assert!(!limiter.check_and_record(v4_mapped, t0 + Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn ip_tablosu_limitli_kayit_lru_ile_silinmez() {
+        let t0 = Instant::now();
+        let mut limiter = IpRateLimiter::with_limits(2, 3);
+
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        let ip3: IpAddr = "198.51.100.3".parse().unwrap();
+        let ip4: IpAddr = "198.51.100.4".parse().unwrap();
+        let ip5: IpAddr = "198.51.100.5".parse().unwrap();
+
+        // ip1 sınırı doldurur ve tablodaki en eski kayıt olur
+        assert!(limiter.check_and_record(ip1, t0));
+        assert!(limiter.check_and_record(ip1, t0 + Duration::from_secs(1)));
+        assert!(limiter.is_limited(ip1, t0 + Duration::from_secs(1)));
+
+        // ip2 ve ip3 sınırın altında kalır
+        assert!(limiter.check_and_record(ip2, t0 + Duration::from_secs(2)));
+        assert!(limiter.check_and_record(ip3, t0 + Duration::from_secs(3)));
+
+        // Tablo doluyken ip4 gelince en eski limitli olmayan kayıt (ip2) düşmeli; limitli ip1 korunmalı
+        assert!(limiter.check_and_record(ip4, t0 + Duration::from_secs(4)));
+        assert_eq!(limiter.entries.len(), 3);
+        assert!(limiter.entries.contains_key(&ip1));
+        assert!(limiter.is_limited(ip1, t0 + Duration::from_secs(4)));
+        assert!(!limiter.entries.contains_key(&ip2));
+        assert!(limiter.entries.contains_key(&ip3));
+        assert!(limiter.entries.contains_key(&ip4));
+
+        // ip3 ve ip4 de sınırı doldurunca yalnız limitli kayıtlar kalır
+        assert!(limiter.check_and_record(ip3, t0 + Duration::from_secs(5)));
+        assert!(limiter.check_and_record(ip4, t0 + Duration::from_secs(6)));
+
+        // Yalnız limitli kayıtlar varken yeni IP reddedilmeli ve limitli kayıtlar silinmemeli
+        assert!(!limiter.check_and_record(ip5, t0 + Duration::from_secs(7)));
+        assert_eq!(limiter.entries.len(), 3);
+        assert!(limiter.entries.contains_key(&ip1));
+        assert!(limiter.entries.contains_key(&ip3));
+        assert!(limiter.entries.contains_key(&ip4));
+        assert!(!limiter.entries.contains_key(&ip5));
+
+        // ip1'in ilk zaman damgası pencere dışına çıkınca artık limitli olmaz ve düşürülebilir
+        let after_first = t0 + IP_RATE_WINDOW;
+        assert!(limiter.check_and_record(ip5, after_first));
+        assert_eq!(limiter.entries.len(), 3);
+        assert!(!limiter.entries.contains_key(&ip1));
+        assert!(limiter.entries.contains_key(&ip5));
+    }
+
+    #[tokio::test]
+    async fn client_ip_baslik_tanimli_yok_veya_gecersizse_400() {
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        state.client_ip_header = Some(HeaderName::from_static("cf-connecting-ip"));
+        let ip_limiter = Arc::clone(&state.ip_limiter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+
+        // /api/token: başlık yok -> 400
+        let r_missing = http
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("başlık yok");
+        assert_eq!(r_missing.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // /api/token: başlık boş -> 400
+        let r_empty = http
+            .post(format!("http://{addr}/api/token"))
+            .header("cf-connecting-ip", "")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("başlık boş");
+        assert_eq!(r_empty.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // /api/token: başlık geçersiz -> 400
+        let r_invalid = http
+            .post(format!("http://{addr}/api/token"))
+            .header("cf-connecting-ip", "not-an-ip")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("başlık geçersiz");
+        assert_eq!(r_invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 0);
+        assert!(ip_limiter.lock().await.entries.is_empty());
+
+        // /api/token: geçerli başlık -> 200
+        let r_ok = http
+            .post(format!("http://{addr}/api/token"))
+            .header("cf-connecting-ip", "198.51.100.20")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("geçerli başlık");
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 1);
+
+        // WebSocket yükseltme: başlık yok / boş / geçersiz -> 400 (bağlantı kurulmaz)
+        async fn ws_upgrade_header(addr: SocketAddr, extra_header: Option<&str>) -> String {
+            let mut stream = TcpStream::connect(addr).await.expect("ws tcp bağlantı");
+            let mut req = String::from(concat!(
+                "GET /ws HTTP/1.1\r\n",
+                "Host: localhost\r\n",
+                "Upgrade: websocket\r\n",
+                "Connection: Upgrade\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+            ));
+            if let Some(h) = extra_header {
+                req.push_str(h);
+                req.push_str("\r\n");
+            }
+            req.push_str("\r\n");
+            stream
+                .write_all(req.as_bytes())
+                .await
+                .expect("ws upgrade yazımı");
+            stream.flush().await.expect("ws upgrade flush");
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let header_end = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
+                        return pos + 4;
+                    }
+                    let n = stream.read(&mut tmp).await.expect("ws yanıt okuma");
+                    assert!(n > 0, "ws yanıtı erken kapandı");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+            })
+            .await
+            .expect("ws yanıt zaman aşımı");
+            String::from_utf8_lossy(&buf[..header_end]).into_owned()
+        }
+
+        let ws_missing = ws_upgrade_header(addr, None).await;
+        assert!(
+            ws_missing.starts_with("HTTP/1.1 400"),
+            "başlık yokken 400 bekleniyordu, gelen: {ws_missing:?}"
+        );
+
+        let ws_empty = ws_upgrade_header(addr, Some("cf-connecting-ip: ")).await;
+        assert!(
+            ws_empty.starts_with("HTTP/1.1 400"),
+            "başlık boşken 400 bekleniyordu, gelen: {ws_empty:?}"
+        );
+
+        let ws_invalid = ws_upgrade_header(addr, Some("cf-connecting-ip: not-an-ip")).await;
+        assert!(
+            ws_invalid.starts_with("HTTP/1.1 400"),
+            "başlık geçersizken 400 bekleniyordu, gelen: {ws_invalid:?}"
+        );
+
+        let ws_ok = ws_upgrade_header(addr, Some("cf-connecting-ip: 198.51.100.20")).await;
+        assert!(
+            ws_ok.starts_with("HTTP/1.1 101"),
+            "geçerli başlıkta 101 bekleniyordu, gelen: {ws_ok:?}"
+        );
     }
 
     #[tokio::test]

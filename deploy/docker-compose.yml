@@ -1,0 +1,63 @@
+# VDS: /opt/discord-okey/deploy icinde `docker compose up -d --build`
+# Sirlar yalniz deploy/.env (git'e girmez). Disari acik port yok: 127.0.0.1:3010 -> Cloudflare Tunnel.
+name: okey
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/server.Dockerfile
+    image: okey-server:latest
+    container_name: okey-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      KAHVEHANE_ADDR: 0.0.0.0:3001
+      KAHVEHANE_CLIENT_IP_HEADER: cf-connecting-ip
+      KAHVEHANE_WEB_MODE: "0"
+    networks:
+      okey-net:
+        ipv4_address: 172.30.10.10   # egress: yalniz bu IP'den 443 (docker-egress.sh)
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 256
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+      args:
+        VITE_DISCORD_CLIENT_ID: ${VITE_DISCORD_CLIENT_ID:?deploy/.env icinde VITE_DISCORD_CLIENT_ID gerekli}
+    image: okey-web:latest
+    container_name: okey-web
+    restart: unless-stopped
+    depends_on: [server]
+    ports:
+      - "127.0.0.1:3010:8080"
+    user: "65534:65534"
+    environment:
+      XDG_DATA_HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+    networks:
+      okey-net:
+        ipv4_address: 172.30.10.20
+    read_only: true
+    tmpfs: ["/tmp:size=16m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+networks:
+  okey-net:
+    name: okey-net
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-okey
+    ipam:
+      config:
+        - subnet: 172.30.10.0/24

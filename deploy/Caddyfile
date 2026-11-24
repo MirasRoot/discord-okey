@@ -1,0 +1,25 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+:8080 {
+	# Oyun sunucusu: WebSocket ve OAuth kod takasi
+	@backend path /ws /api/*
+	handle @backend {
+		reverse_proxy server:3001
+	}
+
+	handle {
+		root * /srv
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		header @html Cache-Control "no-cache, must-revalidate"
+		@html path / /index.html
+		header X-Content-Type-Options nosniff
+		header Referrer-Policy no-referrer
+		header -Server
+		file_server
+	}
+}

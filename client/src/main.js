@@ -225,6 +225,10 @@ const net = createNetClient({
       ui.setDiscordError(text);
       return;
     }
+    if (info?.fatal) {
+      joined = false;
+      ui.setReconnecting(false);
+    }
     ui.showToast(text, 'error');
   },
   onMessage(msg) {

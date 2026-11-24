@@ -221,7 +221,17 @@ export function createNetClient(handlers) {
           }
           return;
         }
-        handlers.onJoinError?.(mesaj, { retrying: false, fatal: false });
+        // Web modu: sunucu join'i reddetti (ör. web modu kapalı); yeniden bağlanma döngüsüne girme
+        started = false;
+        clearWatchdog();
+        clearReconnectTimer();
+        ws = null;
+        try {
+          socket.close();
+        } catch {
+          // Kapatma hatasını yok say
+        }
+        handlers.onJoinError?.(mesaj, { retrying: false, fatal: true });
         return;
       }
 
