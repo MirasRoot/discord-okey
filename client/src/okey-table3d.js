@@ -81,24 +81,188 @@ const V_ONE = new THREE.Vector3(1, 1, 1);
 // --- Açılmış diziler (izleyen çerçevesi) ---
 // Taşlar yüzü yukarı, üstü masa merkezine, izleyene doğru MELD_TILT kadar kalkık (okunurluk).
 const MELD_TILT = 30 * (Math.PI / 180);
-const Q_MELD = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2 + MELD_TILT, 0, 0));
+const MELD_ROT_X = -Math.PI / 2 + MELD_TILT;
+const Q_MELD = new THREE.Quaternion().setFromEuler(new THREE.Euler(MELD_ROT_X, 0, 0));
 const Q_GOSTERGE = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2 + GOSTERGE_TILT, 0, 0));
 // Eğik taşın masadaki izdüşüm derinliği ve merkez yüksekliği (ölçek 1)
 const MELD_FOOT_D = TILE_H * Math.cos(MELD_TILT) + TILE_D * Math.sin(MELD_TILT);
 const MELD_LIFT = TILE_H * 0.5 * Math.sin(MELD_TILT) + TILE_D * 0.5 * Math.cos(MELD_TILT);
 const GOSTERGE_LIFT = TILE_H * 0.5 * Math.sin(GOSTERGE_TILT) + TILE_D * 0.5 * Math.cos(GOSTERGE_TILT);
 // Bölge sığmazsa sırayla denenen taş ölçekleri
-const MELD_SCALES = [1.15, 1.0, 0.88, 0.78, 0.68, 0.6, 0.52];
+export const MELD_SCALES = [1.15, 1.0, 0.88, 0.78, 0.68, 0.6, 0.52];
+
 // İzleyen çerçevesinde (x sağ, +z izleyene doğru) bölgeler; rel = (sahip - perspectiveSeat + 4) % 4.
-// x/z: bölge merkezi (alt/üstte z = merkeze yakın kenar), w/d: genişlik/derinlik, dir: satırların ilerleme
-// yönü (0 = yan bölge, dikeyde ortalı). Deste/gösterge |x| < 0.30, |z| < 0.24 (+ önünde etiket); ıstakalar |x|,|z| > 0.97;
-// köşe atık yığınları (±0.82, ±0.82) bölgelerin dışında kalır.
-const MELD_ZONES = [
-  { x: 0, z: 0.3, w: 1.16, d: 0.6, dir: 1 },
-  { x: 0.7, z: 0, w: 0.54, d: 0.64, dir: 0 },
-  { x: 0, z: -0.36, w: 1.16, d: 0.54, dir: -1 },
-  { x: -0.7, z: 0, w: 0.54, d: 0.64, dir: 0 },
-];
+// Tüm kenarlar TABLE_HALF'tan türetilir: deste/gösterge (|x| < 0.30, |z| < 0.24 + etiket),
+// ıstakalar (|x|,|z| > TABLE_HALF - 0.43) ve köşe atık yığınları (±(TABLE_HALF - 0.58)) dışarıda kalır.
+export function buildMeldZones(tableHalf = TABLE_HALF) {
+  const outerMain = Math.max(0.5, tableHalf - 0.5);
+  const innerFront = Math.min(0.3, outerMain - 0.22);
+  const innerBack = Math.min(0.36, outerMain - 0.22);
+  const mainW = Math.max(0.56, (tableHalf - 0.82) * 2);
+
+  const sideOuterX = Math.max(0.55, tableHalf - 0.43);
+  const sideInnerX = Math.min(0.43, sideOuterX - 0.2);
+  const sideW = sideOuterX - sideInnerX;
+  const sideX = (sideInnerX + sideOuterX) * 0.5;
+  const sidePileLim = Math.max(0.2, tableHalf - 0.8);
+  const sideMinZ = Math.max(-(innerBack - 0.02), -sidePileLim);
+  const sideMaxZ = Math.min(innerFront - 0.02, sidePileLim);
+  const sideZ = (sideMinZ + sideMaxZ) * 0.5;
+  const sideD = Math.max(0.2, sideMaxZ - sideMinZ);
+
+  return [
+    { x: 0, z: innerFront, w: mainW, d: outerMain - innerFront, dir: 1 },
+    { x: sideX, z: sideZ, w: sideW, d: sideD, dir: 0 },
+    { x: 0, z: -innerBack, w: mainW, d: outerMain - innerBack, dir: -1 },
+    { x: -sideX, z: sideZ, w: sideW, d: sideD, dir: 0 },
+  ];
+}
+export const MELD_ZONES = buildMeldZones(TABLE_HALF);
+
+function packMeldRows(counts, pitch, gap, maxW) {
+  const rows = [];
+  let curRow = [];
+  let curW = 0;
+  for (let i = 0; i < counts.length; i++) {
+    const count = Math.max(1, counts[i] || 0);
+    const w = count * pitch;
+    const extra = curRow.length > 0 ? gap : 0;
+    if (curRow.length > 0 && curW + extra + w > maxW) {
+      rows.push({ items: curRow, width: curW });
+      curRow = [{ index: i, count, w }];
+      curW = w;
+    } else {
+      curRow.push({ index: i, count, w });
+      curW += extra + w;
+    }
+  }
+  if (curRow.length > 0) rows.push({ items: curRow, width: curW });
+  return rows;
+}
+
+// Saf bölge yerleşim hesabı: taş ölçeği, satır dizilimi ve Q_MELD ile döndürülmüş çakışmasız isabet kutuları.
+// En küçük ölçekte de sığmazsa bölge (zone.w, zone.d) içine orantılı sıkıştırır.
+export function computeZoneMeldLayout(zoneOrRel, tileCounts) {
+  if (!Array.isArray(tileCounts) || tileCounts.length === 0) return null;
+  const zone = typeof zoneOrRel === 'number' ? MELD_ZONES[zoneOrRel] : zoneOrRel;
+  if (!zone) return null;
+
+  let tileScale = 1;
+  let pitch = 0;
+  let gap = 0;
+  let rowStep = 0;
+  let rows = null;
+  let widest = 0;
+  let totalD = 0;
+  for (let si = 0; si < MELD_SCALES.length; si++) {
+    const s = MELD_SCALES[si];
+    tileScale = s;
+    pitch = (TILE_W + 0.005) * s;
+    gap = 0.03 * s;
+    rowStep = (MELD_FOOT_D + 0.03) * s;
+    rows = packMeldRows(tileCounts, pitch, gap, zone.w);
+    widest = 0;
+    for (let i = 0; i < rows.length; i++) widest = Math.max(widest, rows[i].width);
+    totalD = (rows.length - 1) * rowStep + MELD_FOOT_D * s;
+    if (widest <= zone.w && totalD <= zone.d) break;
+  }
+
+  // En küçük ölçekte de sığmazsa bölge içine sıkıştır
+  if (widest > zone.w || totalD > zone.d) {
+    const fitW = widest > zone.w ? zone.w / widest : 1;
+    const fitD = totalD > zone.d ? zone.d / totalD : 1;
+    const fit = Math.min(fitW, fitD);
+    tileScale *= fit;
+    pitch = (TILE_W + 0.005) * tileScale;
+    gap = 0.03 * tileScale;
+    rowStep = (MELD_FOOT_D + 0.03) * tileScale;
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      let rw = 0;
+      for (let mi = 0; mi < row.items.length; mi++) {
+        const it = row.items[mi];
+        it.w = it.count * pitch;
+        rw += (mi > 0 ? gap : 0) + it.w;
+      }
+      row.width = rw;
+    }
+    totalD = (rows.length - 1) * rowStep + MELD_FOOT_D * tileScale;
+  }
+
+  const footD = MELD_FOOT_D * tileScale;
+  const rowGap = Math.max(0, rowStep - footD);
+  const trayPadW = Math.min(0.016, gap * 0.8);
+  const trayPadD = Math.min(0.014, rowGap * 0.8);
+  const trayDepth = footD + trayPadD;
+  const tileY = MELD_LIFT * tileScale + 0.003;
+
+  // İsabet kutusu: taş profiline göre Q_MELD ile döner (X: genişlik, Y: TILE_H·s + derinlik payı,
+  // Z: TILE_D·s + birkaç mm). Paylar komşu/satır aralığının kesin altında tutulur; kutular çakışmaz.
+  const hitPadW = Math.min(0.024, gap * 0.9);
+  const hitPadD = Math.min(0.016, rowGap * 0.9);
+  const hitPadT = Math.min(0.004, 0.01 * tileScale);
+  const hitL = TILE_H * tileScale + hitPadD;
+  const hitT = TILE_D * tileScale + hitPadT;
+
+  let firstZ;
+  let stepZ;
+  if (zone.dir === 0) {
+    firstZ = zone.z - (totalD - footD) * 0.5;
+    stepZ = rowStep;
+  } else {
+    firstZ = zone.z + zone.dir * footD * 0.5;
+    stepZ = zone.dir * rowStep;
+  }
+
+  const items = [];
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    const z = firstZ + r * stepZ;
+    let cursorX = zone.x - row.width * 0.5;
+    for (let mi = 0; mi < row.items.length; mi++) {
+      const { index, count, w } = row.items[mi];
+      const centerX = cursorX + w * 0.5;
+      items.push({
+        meldIndex: index,
+        row: r,
+        col: mi,
+        count,
+        w,
+        cursorX,
+        centerX,
+        z,
+        hitBox: {
+          cx: centerX,
+          cy: tileY,
+          cz: z,
+          sx: w + hitPadW,
+          sy: hitL,
+          sz: hitT,
+          rotX: MELD_ROT_X,
+        },
+      });
+      cursorX += w + gap;
+    }
+  }
+
+  return {
+    zone,
+    tileScale,
+    pitch,
+    gap,
+    rowStep,
+    footD,
+    totalD,
+    tileY,
+    trayPadW,
+    trayDepth,
+    hitPadW,
+    hitPadD,
+    hitPadT,
+    rowsCount: rows.length,
+    items,
+  };
+}
 
 // Taş kimliğinden sabit küçük sapma (yığına düşen taş hep aynı açıyla durur, titreme yok)
 function idJitter(id, salt) {
@@ -1477,61 +1641,14 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   // yığınlarıyla çakışmaz. Sığmazsa ölçek kademeli küçülür (MELD_SCALES).
   function layoutZoneMelds(rel, ownerSeat, melds, vm) {
     if (melds.length === 0) return;
-    const zone = MELD_ZONES[rel];
-
-    function packRows(pitch, gap, maxW) {
-      const rows = [];
-      let curRow = [];
-      let curW = 0;
-      for (let i = 0; i < melds.length; i++) {
-        const md = melds[i];
-        const count = Array.isArray(md.ordered) ? md.ordered.length : 0;
-        const w = Math.max(1, count) * pitch;
-        const extra = curRow.length > 0 ? gap : 0;
-        if (curRow.length > 0 && curW + extra + w > maxW) {
-          rows.push({ items: curRow, width: curW });
-          curRow = [{ md, w }];
-          curW = w;
-        } else {
-          curRow.push({ md, w });
-          curW += extra + w;
-        }
-      }
-      if (curRow.length > 0) rows.push({ items: curRow, width: curW });
-      return rows;
+    const counts = new Array(melds.length);
+    for (let i = 0; i < melds.length; i++) {
+      counts[i] = Array.isArray(melds[i].ordered) ? melds[i].ordered.length : 0;
     }
+    const layout = computeZoneMeldLayout(rel, counts);
+    if (!layout) return;
 
-    let tileScale = 1;
-    let pitch = 0;
-    let gap = 0;
-    let rowStep = 0;
-    let rows = null;
-    for (let si = 0; si < MELD_SCALES.length; si++) {
-      const s = MELD_SCALES[si];
-      tileScale = s;
-      pitch = (TILE_W + 0.005) * s;
-      gap = 0.03 * s;
-      rowStep = (MELD_FOOT_D + 0.03) * s;
-      rows = packRows(pitch, gap, zone.w);
-      let widest = 0;
-      for (let i = 0; i < rows.length; i++) widest = Math.max(widest, rows[i].width);
-      if (widest <= zone.w && (rows.length - 1) * rowStep + MELD_FOOT_D * s <= zone.d) break;
-    }
-
-    const footD = MELD_FOOT_D * tileScale;
-    const trayDepth = footD + 0.014;
-    const tileY = MELD_LIFT * tileScale + 0.003;
-    const totalD = (rows.length - 1) * rowStep + footD;
-    // Satır merkezleri: alt/üst bölgede ilk satır merkeze en yakın, yan bölgede dikeyde ortalanır
-    let firstZ;
-    let stepZ;
-    if (zone.dir === 0) {
-      firstZ = zone.z - (totalD - footD) * 0.5;
-      stepZ = rowStep;
-    } else {
-      firstZ = zone.z + zone.dir * footD * 0.5;
-      stepZ = zone.dir * rowStep;
-    }
+    const { tileScale, pitch, trayDepth, trayPadW, tileY, items } = layout;
 
     let hasCift = false;
     let ciftMinX = Infinity;
@@ -1539,109 +1656,102 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     let ciftMinZ = Infinity;
     let ciftMaxZ = -Infinity;
 
-    for (let r = 0; r < rows.length; r++) {
-      const row = rows[r];
-      const z = firstZ + r * stepZ;
-      let cursorX = zone.x - row.width * 0.5;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const md = melds[item.meldIndex];
+      const { centerX, z, w, cursorX, hitBox: hb } = item;
+      const isCift = Boolean(md.dizi && md.dizi.tur === 'Cift');
+      const canDrop = Boolean(vm.canMeld);
 
-      for (let mi = 0; mi < row.items.length; mi++) {
-        const { md, w } = row.items[mi];
-        const centerX = cursorX + w * 0.5;
-        const isCift = Boolean(md.dizi && md.dizi.tur === 'Cift');
-        const canDrop = Boolean(vm.canMeld);
+      if (isCift) {
+        hasCift = true;
+        ciftMinX = Math.min(ciftMinX, centerX - w * 0.5);
+        ciftMaxX = Math.max(ciftMaxX, centerX + w * 0.5);
+        ciftMinZ = Math.min(ciftMinZ, z - trayDepth * 0.5);
+        ciftMaxZ = Math.max(ciftMaxZ, z + trayDepth * 0.5);
+      }
 
-        if (isCift) {
-          hasCift = true;
-          ciftMinX = Math.min(ciftMinX, centerX - w * 0.5);
-          ciftMaxX = Math.max(ciftMaxX, centerX + w * 0.5);
-          ciftMinZ = Math.min(ciftMinZ, z - trayDepth * 0.5);
-          ciftMaxZ = Math.max(ciftMaxZ, z + trayDepth * 0.5);
+      // Dizi altlığı (beklemede nötr; el tutma / işlenebilir vurgu yok)
+      const trayGeo = new THREE.PlaneGeometry(w + trayPadW, trayDepth);
+      meldTrayGeos.push(trayGeo);
+      const trayMesh = new THREE.Mesh(trayGeo, meldTrayNormalMat);
+      trayMesh.rotation.x = -Math.PI / 2;
+      trayMesh.position.set(centerX, 0.0025, z);
+      meldViewGroup.add(trayMesh);
+
+      // Dizi raycast isabet kutusu (taş profiline göre Q_MELD ile döner, satır/komşu çakışmaz)
+      const hitGeo = new THREE.BoxGeometry(hb.sx, hb.sy, hb.sz);
+      meldTrayGeos.push(hitGeo);
+      const hitBox = new THREE.Mesh(hitGeo, invisMat);
+      hitBox.visible = false; // yalnız raycast
+      hitBox.position.set(hb.cx, hb.cy, hb.cz);
+      hitBox.quaternion.copy(Q_MELD);
+      hitBox.userData = {
+        hitKind: 'tableMeld',
+        masaDizi: md.indeks,
+        ownerSeat: md.sahip,
+        isCift,
+        canDrop,
+      };
+      meldViewGroup.add(hitBox);
+      meldHitBoxes.push({
+        hitBox,
+        trayMesh,
+        masaDizi: md.indeks,
+        ownerSeat: md.sahip,
+        canDrop,
+        isCift,
+      });
+
+      // Dizi içindeki taşlar (orderTableMeldTiles sırası)
+      const tiles = md.ordered;
+      for (let ti = 0; ti < tiles.length; ti++) {
+        const { ft, rep } = normalizeMeldItem(tiles[ti]);
+        if (!ft) continue;
+        let mesh = meldTilePool.get(ft.id);
+        let isNew = false;
+        if (!mesh) {
+          mesh = tileRender.track(createTileMesh(ft, vm.okey, { rep, interactive: false }));
+          mesh.castShadow = true;
+          meldTilePool.set(ft.id, mesh);
+          isNew = true;
+        } else {
+          updateTileVisual(mesh, ft, vm.okey, { rep });
         }
 
-        // Dizi altlığı (beklemede nötr; el tutma / işlenebilir vurgu yok)
-        const trayGeo = new THREE.PlaneGeometry(w + 0.016, trayDepth);
-        meldTrayGeos.push(trayGeo);
-        const trayMesh = new THREE.Mesh(trayGeo, meldTrayNormalMat);
-        trayMesh.rotation.x = -Math.PI / 2;
-        trayMesh.position.set(centerX, 0.0025, z);
-        meldViewGroup.add(trayMesh);
-
-        // Dizi raycast isabet kutusu (eğik taşların yüksekliğini kapsar)
-        const hitH = MELD_LIFT * 2 * tileScale + 0.02;
-        const hitGeo = new THREE.BoxGeometry(w + 0.024, hitH, trayDepth + 0.016);
-        meldTrayGeos.push(hitGeo);
-        const hitBox = new THREE.Mesh(hitGeo, invisMat);
-        hitBox.visible = false; // yalnız raycast
-        hitBox.position.set(centerX, hitH * 0.5, z);
-        hitBox.userData = {
-          hitKind: 'tableMeld',
-          masaDizi: md.indeks,
-          ownerSeat: md.sahip,
-          isCift,
-          canDrop,
-        };
-        meldViewGroup.add(hitBox);
-        meldHitBoxes.push({
-          hitBox,
-          trayMesh,
-          masaDizi: md.indeks,
-          ownerSeat: md.sahip,
-          canDrop,
-          isCift,
-        });
-
-        // Dizi içindeki taşlar (orderTableMeldTiles sırası)
-        const tiles = md.ordered;
-        for (let ti = 0; ti < tiles.length; ti++) {
-          const { ft, rep } = normalizeMeldItem(tiles[ti]);
-          if (!ft) continue;
-          let mesh = meldTilePool.get(ft.id);
-          let isNew = false;
-          if (!mesh) {
-            mesh = tileRender.track(createTileMesh(ft, vm.okey, { rep, interactive: false }));
-            mesh.castShadow = true;
-            meldTilePool.set(ft.id, mesh);
-            isNew = true;
+        if (mesh.parent !== meldViewGroup) {
+          if (mesh.parent) {
+            meldViewGroup.attach(mesh);
           } else {
-            updateTileVisual(mesh, ft, vm.okey, { rep });
-          }
-
-          if (mesh.parent !== meldViewGroup) {
-            if (mesh.parent) {
-              meldViewGroup.attach(mesh);
-            } else {
-              meldViewGroup.add(mesh);
-            }
-          }
-
-          const tx = cursorX + (ti + 0.5) * pitch;
-          _tPos.set(tx, tileY, z);
-          if (isNew) {
-            // Yeni açılan/işlenen taş: ıstakamdan ya da sahibinin ıstakasından kademeli iner
-            let origin = findWorldPoseOf(ft.id);
-            if (!origin && prev.valid && ownerSeat !== vm.mySeat) {
-              origin = opponentRackPose(ownerSeat, _startM);
-            }
-            if (origin && prev.valid) {
-              setPoseFromWorld(mesh, origin);
-              const order = meldNewCount++;
-              motion.moveTo(mesh, _tPos, Q_MELD, tileScale, {
-                dur: T_MELD + 0.06,
-                delay: order * T_MELD_STAGGER,
-                arc: 0.06,
-                ease: easeInOutCubic,
-                rotEase: easeOutBack,
-                onDone: order === 0 ? onFirstMeldLanded : null,
-              });
-            } else {
-              motion.snap(mesh, _tPos, Q_MELD, tileScale);
-            }
-          } else {
-            motion.moveTo(mesh, _tPos, Q_MELD, tileScale, { dur: T_MELD, ease: easeOutCubic });
+            meldViewGroup.add(mesh);
           }
         }
 
-        cursorX += w + gap;
+        const tx = cursorX + (ti + 0.5) * pitch;
+        _tPos.set(tx, tileY, z);
+        if (isNew) {
+          // Yeni açılan/işlenen taş: ıstakamdan ya da sahibinin ıstakasından kademeli iner
+          let origin = findWorldPoseOf(ft.id);
+          if (!origin && prev.valid && ownerSeat !== vm.mySeat) {
+            origin = opponentRackPose(ownerSeat, _startM);
+          }
+          if (origin && prev.valid) {
+            setPoseFromWorld(mesh, origin);
+            const order = meldNewCount++;
+            motion.moveTo(mesh, _tPos, Q_MELD, tileScale, {
+              dur: T_MELD + 0.06,
+              delay: order * T_MELD_STAGGER,
+              arc: 0.06,
+              ease: easeInOutCubic,
+              rotEase: easeOutBack,
+              onDone: order === 0 ? onFirstMeldLanded : null,
+            });
+          } else {
+            motion.snap(mesh, _tPos, Q_MELD, tileScale);
+          }
+        } else {
+          motion.moveTo(mesh, _tPos, Q_MELD, tileScale, { dur: T_MELD, ease: easeOutCubic });
+        }
       }
     }
 

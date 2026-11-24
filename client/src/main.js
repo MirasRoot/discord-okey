@@ -167,10 +167,12 @@ renderer.domElement.addEventListener(
           const lim = Math.min(tbl.width, tbl.depth) * 0.5 - 0.1;
           seatZoomHit.x = clamp(seatZoomHit.x, tbl.x - lim, tbl.x + lim);
           seatZoomHit.z = clamp(seatZoomHit.z, tbl.z - lim, tbl.z + lim);
-          // İlk tıkta odağa atla, sonrakilerde yumuşakça kaydır
-          if (prevTarget <= 0.001) seatZoomFocus.copy(seatZoomHit);
-          else seatZoomFocus.lerp(seatZoomHit, 0.35);
+        } else {
+          seatZoomHit.set(tbl.x, TABLE_Y, tbl.z);
         }
+        // İlk tıkta odağa atla, sonrakilerde yumuşakça kaydır
+        if (prevTarget <= 0.001) seatZoomFocus.copy(seatZoomHit);
+        else seatZoomFocus.lerp(seatZoomHit, 0.35);
       }
       return;
     }
@@ -910,6 +912,13 @@ function updateInteractions(me) {
 function updateCamera(me, dt) {
   const damp = 1 - Math.exp(-8 * dt);
   let targetFov = 55;
+
+  const isTableSeated = Boolean(me && !(me.salon !== null && LOUNGE_SEATS[me.salon]) && me.seat !== null);
+  if (!isTableSeated) {
+    seatZoom = 0;
+    seatZoomTarget = 0;
+    seatZoomKey = '';
+  }
 
   if (!me) {
     // Giriş ekranı arkasında yavaş dönen manzara kamerası

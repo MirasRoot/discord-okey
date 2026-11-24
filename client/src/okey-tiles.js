@@ -40,9 +40,6 @@ export const PILE_SCALE = 1.3;
 
 export const DECK_POS = { x: 0.20, y: 0, z: 0.02 };
 export const GOSTERGE_POS = { x: -0.17, y: 0, z: 0.03 };
-// Açılmış dizilerin ilk sırası (sahibin önünde, ıstakanın hemen önü) ve azami genişlik
-export const MELD_BASE_Z = RACK_FRONT_Z - 0.30;
-export const MELD_MAX_W = 1.0;
 
 export const DRAFT_COLORS = [
   0x2ecc71,
