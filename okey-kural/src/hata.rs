@@ -30,6 +30,10 @@ pub enum KuralHatasi {
     SoldaTasYok,
     /// Soldan alınan taş bu turda bir dizide (veya açılışta) kullanılmadı.
     SoldanAlinanKullanilmadi(TasId),
+    /// Soldan alınan taş bu durumda geri bırakılamaz.
+    SoldanGeriBirakilamaz,
+    /// Geri bırakılan taş aynı turda tekrar soldan alınamaz; desteden çekilmelidir.
+    SoldanTekrarAlinamaz,
     /// Belirtilen taş oyuncunun elinde bulunmuyor.
     TasEldeYok(TasId),
     /// Aynı hamlede aynı fiziksel taş birden fazla kez verildi.
@@ -56,7 +60,7 @@ pub enum KuralHatasi {
     AtilacakTasKalmadi,
     /// Kurulumda tekrar eden taş kimliği var.
     GecersizKurulum(String),
-    /// Oyun el sayısı 0 olamaz.
+    /// Geçersiz oyun el sayısı (standart oyunlar için 3, 5, 7, 9 veya 11 olmalıdır).
     GecersizElSayisi(usize),
     /// Oyun tamamlandı, yeni el başlatılamaz.
     OyunBitti,
@@ -64,6 +68,8 @@ pub enum KuralHatasi {
     AktifElYok,
     /// Mevcut el henüz bitmedi.
     ElDevamEdiyor,
+    /// Bu el puan defterine zaten kaydedilmiş.
+    ElZatenKaydedildi,
 }
 
 impl fmt::Display for KuralHatasi {
@@ -84,6 +90,12 @@ impl fmt::Display for KuralHatasi {
             KuralHatasi::SoldaTasYok => write!(f, "soldaki oyuncunun alınabilecek taşı yok"),
             KuralHatasi::SoldanAlinanKullanilmadi(id) => {
                 write!(f, "soldan alınan taş ({:?}) bu turda kullanılmalıdır", id)
+            }
+            KuralHatasi::SoldanGeriBirakilamaz => {
+                write!(f, "soldan alınan taş geri bırakılamaz")
+            }
+            KuralHatasi::SoldanTekrarAlinamaz => {
+                write!(f, "geri bırakılan taş aynı turda tekrar soldan alınamaz")
             }
             KuralHatasi::TasEldeYok(id) => write!(f, "taş ({:?}) oyuncunun elinde yok", id),
             KuralHatasi::TekrarliTas(id) => {
@@ -110,10 +122,13 @@ impl fmt::Display for KuralHatasi {
                 write!(f, "tur taş atarak bitmeli, elde en az bir taş kalmalıdır")
             }
             KuralHatasi::GecersizKurulum(msg) => write!(f, "geçersiz el kurulumu: {}", msg),
-            KuralHatasi::GecersizElSayisi(n) => write!(f, "geçersiz el sayısı: {}", n),
+            KuralHatasi::GecersizElSayisi(n) => {
+                write!(f, "geçersiz el sayısı: {} (3, 5, 7, 9 veya 11 olmalı)", n)
+            }
             KuralHatasi::OyunBitti => write!(f, "oyun zaten tamamlandı"),
             KuralHatasi::AktifElYok => write!(f, "şu an aktif bir el yok"),
             KuralHatasi::ElDevamEdiyor => write!(f, "mevcut el bitmeden yeni el başlatılamaz"),
+            KuralHatasi::ElZatenKaydedildi => write!(f, "bu el puan defterine zaten kaydedildi"),
         }
     }
 }

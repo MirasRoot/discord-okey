@@ -1,6 +1,7 @@
 //! 101 Okey el durumu makinesi, hamleler ve olaylar.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -13,6 +14,12 @@ use crate::dizi::{
 use crate::gosterge::{gosterge_sec, okey_bul};
 use crate::hata::KuralHatasi;
 use crate::tas::{tam_set, FizikselTas, Renk, Tas, TasDegeri, TasId};
+
+static SONRAKI_EL_KIMLIGI: AtomicU64 = AtomicU64::new(1);
+
+fn yeni_el_kimligi() -> u64 {
+    SONRAKI_EL_KIMLIGI.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Masa üzerindeki sabit oyuncu sayısı.
 pub const OYUNCU_SAYISI: usize = 4;
@@ -152,6 +159,11 @@ pub enum Hamle {
     DestedenCek,
     /// Soldaki oyuncunun son attığı taşı al (aynı turda bir dizide kullanılmak zorunda).
     SoldanAl,
+    /// Bu turda soldan alınan ve henüz kullanılmamış taşı soldaki atığa geri bırak.
+    ///
+    /// Yalnız bu tur başka açma, yeni dizi veya işleme yapılmamışsa geçerlidir;
+    /// ardından oyuncu yalnızca `DestedenCek` yapabilir.
+    SoldanGeriBirak,
     /// İlk kez el aç (seri/per ile ≥101 veya ≥5 çift).
     Ac { diziler: Vec<Vec<TasId>> },
     /// Seri/per ile açmış oyuncunun yeni bir per veya seri indirmesi.
@@ -170,6 +182,10 @@ pub enum Olay {
         tas: TasId,
     },
     SoldanAlindi {
+        oyuncu: usize,
+        tas: TasId,
+    },
+    SoldanGeriBirakildi {
         oyuncu: usize,
         tas: TasId,
     },
@@ -212,6 +228,7 @@ pub struct ElKurulum {
 /// Tek bir 101 Okey elinin tam sunucu durumu.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct El {
+    kimlik: u64,
     dagitici: usize,
     sira: usize,
     tur_asama: TurAsamasi,
@@ -227,7 +244,9 @@ pub struct El {
     cezalar: Vec<Ceza>,
     soldan_alinan: Option<TasId>,
     soldan_alinan_kullanildi: bool,
+    soldan_geri_birakti: bool,
     bu_turda_acti: bool,
+    bu_turda_masaya_oynadi: bool,
 }
 
 impl El {
@@ -278,6 +297,7 @@ impl El {
             .collect();
 
         El {
+            kimlik: yeni_el_kimligi(),
             dagitici,
             sira: ilk_oyuncu,
             tur_asama: TurAsamasi::Oynama,
@@ -292,7 +312,9 @@ impl El {
             cezalar: Vec::new(),
             soldan_alinan: None,
             soldan_alinan_kullanildi: false,
+            soldan_geri_birakti: false,
             bu_turda_acti: false,
+            bu_turda_masaya_oynadi: false,
         }
     }
 
@@ -337,6 +359,7 @@ impl El {
 
         let ilk_oyuncu = sagdaki(kurulum.dagitici);
         Ok(El {
+            kimlik: yeni_el_kimligi(),
             dagitici: kurulum.dagitici,
             sira: ilk_oyuncu,
             tur_asama: TurAsamasi::Oynama,
@@ -351,8 +374,15 @@ impl El {
             cezalar: Vec::new(),
             soldan_alinan: None,
             soldan_alinan_kullanildi: false,
+            soldan_geri_birakti: false,
             bu_turda_acti: false,
+            bu_turda_masaya_oynadi: false,
         })
+    }
+
+    /// Bu elin benzersiz kimliği.
+    pub fn kimlik(&self) -> u64 {
+        self.kimlik
     }
 
     pub fn dagitici(&self) -> usize {
@@ -416,6 +446,25 @@ impl El {
         }
     }
 
+    /// Verilen oyuncu bu turda soldan taş almış ve o taşı bir dizide kullanmışsa `true` döndürür.
+    pub fn soldan_alinan_kullanildi_mi(&self, oyuncu: usize) -> bool {
+        oyuncu < OYUNCU_SAYISI
+            && self.sira == oyuncu
+            && self.soldan_alinan.is_some()
+            && self.soldan_alinan_kullanildi
+    }
+
+    /// Verilen oyuncu bu turda soldan aldığı taşı şu an geri bırakabilir mi?
+    pub fn soldan_geri_birakabilir_mi(&self, oyuncu: usize) -> bool {
+        !self.bitti_mi()
+            && oyuncu < OYUNCU_SAYISI
+            && self.sira == oyuncu
+            && self.tur_asama == TurAsamasi::Oynama
+            && self.soldan_alinan.is_some()
+            && !self.soldan_alinan_kullanildi
+            && !self.bu_turda_masaya_oynadi
+    }
+
     /// Verilen taş masadaki mevcut dizilerden en az birine işlenebilir mi?
     pub fn tas_masaya_islek_mi(&self, tas: Tas) -> bool {
         self.masa_dizileri
@@ -452,6 +501,7 @@ impl El {
         match hamle {
             Hamle::DestedenCek => self.desteden_cek(oyuncu),
             Hamle::SoldanAl => self.soldan_al(oyuncu),
+            Hamle::SoldanGeriBirak => self.soldan_geri_birak(oyuncu),
             Hamle::Ac { diziler } => self.ac(oyuncu, diziler),
             Hamle::YeniDizi { taslar } => self.yeni_dizi(oyuncu, taslar),
             Hamle::Isle { masa_dizi, tas } => self.isle(oyuncu, masa_dizi, tas),
@@ -477,7 +527,9 @@ impl El {
                 self.tur_asama = TurAsamasi::Oynama;
                 self.soldan_alinan = None;
                 self.soldan_alinan_kullanildi = false;
+                self.soldan_geri_birakti = false;
                 self.bu_turda_acti = false;
+                self.bu_turda_masaya_oynadi = false;
                 Ok(vec![Olay::DestedenCekildi { oyuncu, tas: id }])
             }
         }
@@ -487,6 +539,9 @@ impl El {
         if self.tur_asama != TurAsamasi::Cekme {
             return Err(KuralHatasi::ZatenCektin);
         }
+        if self.soldan_geri_birakti {
+            return Err(KuralHatasi::SoldanTekrarAlinamaz);
+        }
         let sol = soldaki(oyuncu);
         let ft = self.atiklar[sol].pop().ok_or(KuralHatasi::SoldaTasYok)?;
         let id = ft.id;
@@ -495,7 +550,34 @@ impl El {
         self.soldan_alinan = Some(id);
         self.soldan_alinan_kullanildi = false;
         self.bu_turda_acti = false;
+        self.bu_turda_masaya_oynadi = false;
         Ok(vec![Olay::SoldanAlindi { oyuncu, tas: id }])
+    }
+
+    fn soldan_geri_birak(&mut self, oyuncu: usize) -> Result<Vec<Olay>, KuralHatasi> {
+        if !self.soldan_geri_birakabilir_mi(oyuncu) {
+            return Err(KuralHatasi::SoldanGeriBirakilamaz);
+        }
+        let tas_id = self
+            .soldan_alinan
+            .ok_or(KuralHatasi::SoldanGeriBirakilamaz)?;
+        let ft = self
+            .elden_cikar(oyuncu, tas_id)
+            .ok_or(KuralHatasi::TasEldeYok(tas_id))?;
+
+        let sol = soldaki(oyuncu);
+        self.atiklar[sol].push(ft);
+        self.tur_asama = TurAsamasi::Cekme;
+        self.soldan_alinan = None;
+        self.soldan_alinan_kullanildi = false;
+        self.soldan_geri_birakti = true;
+        self.bu_turda_acti = false;
+        self.bu_turda_masaya_oynadi = false;
+
+        Ok(vec![Olay::SoldanGeriBirakildi {
+            oyuncu,
+            tas: tas_id,
+        }])
     }
 
     fn ac(&mut self, oyuncu: usize, diziler: Vec<Vec<TasId>>) -> Result<Vec<Olay>, KuralHatasi> {
@@ -598,6 +680,7 @@ impl El {
 
         self.acilislar[oyuncu] = acilis_turu;
         self.bu_turda_acti = true;
+        self.bu_turda_masaya_oynadi = true;
         if self.soldan_alinan.is_some() {
             self.soldan_alinan_kullanildi = true;
         }
@@ -662,6 +745,7 @@ impl El {
             dizi: dizi.clone(),
         });
 
+        self.bu_turda_masaya_oynadi = true;
         if let Some(alinan) = self.soldan_alinan {
             if kullanilan.contains(&alinan) {
                 self.soldan_alinan_kullanildi = true;
@@ -706,6 +790,7 @@ impl El {
         self.masa_dizileri[masa_dizi].taslar.push(ft);
         self.masa_dizileri[masa_dizi].dizi = yeni_dizi.clone();
 
+        self.bu_turda_masaya_oynadi = true;
         if self.soldan_alinan == Some(tas_id) {
             self.soldan_alinan_kullanildi = true;
         }
@@ -792,7 +877,9 @@ impl El {
         self.tur_asama = TurAsamasi::Cekme;
         self.soldan_alinan = None;
         self.soldan_alinan_kullanildi = false;
+        self.soldan_geri_birakti = false;
         self.bu_turda_acti = false;
+        self.bu_turda_masaya_oynadi = false;
 
         Ok(olaylar)
     }

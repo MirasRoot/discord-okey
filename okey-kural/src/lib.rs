@@ -27,5 +27,7 @@ pub use oyun::{
     sagdaki, soldaki, AcilisTuru, Bitis, BitisTuru, Ceza, CezaTuru, El, ElDurumu, ElKurulum,
     Hamle, MasaDizisi, Olay, TurAsamasi, ACILIS_BARAJI, CIFT_ACILIS_BARAJI, OYUNCU_SAYISI,
 };
-pub use puan::{el_kalan_puani, el_puanla, ElKaydi, Oyun, VARSAYILAN_EL_SAYISI};
+pub use puan::{
+    el_kalan_puani, el_puanla, ElKaydi, Oyun, GECERLI_EL_SAYILARI, VARSAYILAN_EL_SAYISI,
+};
 pub use tas::{tam_set, FizikselTas, Renk, Tas, TasDegeri, TasId, TOPLAM_TAS_SAYISI};

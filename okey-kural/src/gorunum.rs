@@ -45,6 +45,8 @@ pub struct OyuncuGorunumu {
     pub el: Vec<FizikselTas>,
     /// Oyuncunun sırasıysa ve bu turda soldan aldığı taş henüz kullanılmadıysa taş kimliği.
     pub soldan_alinan_bekleyen: Option<TasId>,
+    /// Oyuncu bu turda soldan aldığı taşı şu an geri bırakabilir mi?
+    pub soldan_geri_birakabilir: bool,
     pub masa: AcikMasaBilgisi,
 }
 
@@ -125,11 +127,13 @@ pub fn gorunum(el: &El, oyuncu: usize) -> Result<OyuncuGorunumu, KuralHatasi> {
     } else {
         None
     };
+    let soldan_geri_birakabilir = el.soldan_geri_birakabilir_mi(oyuncu);
 
     Ok(OyuncuGorunumu {
         oyuncu,
         el: el.eller()[oyuncu].clone(),
         soldan_alinan_bekleyen,
+        soldan_geri_birakabilir,
         masa: acik_masa_bilgisi(el),
     })
 }

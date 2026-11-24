@@ -14,6 +14,9 @@ use crate::tas::{FizikselTas, TasDegeri};
 /// Varsayılan oyun uzunluğu (el sayısı).
 pub const VARSAYILAN_EL_SAYISI: usize = 5;
 
+/// `Oyun::yeni` tarafından kabul edilen standart oyun uzunlukları (el sayıları).
+pub const GECERLI_EL_SAYILARI: [usize; 5] = [3, 5, 7, 9, 11];
+
 /// Bir oyuncunun elinde kalan taşların yüz değerleri toplamını hesaplar.
 ///
 /// Eldeki her gerçek okey 101, sahte okey ise okey taşının kendi sayısı olarak sayılır.
@@ -95,6 +98,8 @@ pub fn el_puanla(el: &El) -> [i32; OYUNCU_SAYISI] {
 pub struct ElKaydi {
     /// Kayıt sıra numarası (1'den başlar).
     pub kayit_no: usize,
+    /// Kaydedilen elin benzersiz kimliği.
+    pub el_kimligi: u64,
     pub dagitici: usize,
     pub bitis: Bitis,
     /// Cezalar hariç el puanları.
@@ -118,10 +123,10 @@ pub struct Oyun {
 }
 
 impl Oyun {
-    /// Belirtilen el sayısıyla yeni bir oyun başlatır; ilk dağıtıcı rastgele seçilir.
+    /// Belirtilen el sayısıyla (yalnız 3, 5, 7, 9 veya 11) yeni bir oyun başlatır; ilk dağıtıcı rastgele seçilir.
     pub fn yeni<R: Rng + ?Sized>(rng: &mut R, el_sayisi: usize) -> Result<Self, KuralHatasi> {
-        if el_sayisi == 0 {
-            return Err(KuralHatasi::GecersizElSayisi(0));
+        if !GECERLI_EL_SAYILARI.contains(&el_sayisi) {
+            return Err(KuralHatasi::GecersizElSayisi(el_sayisi));
         }
         let ilk_dagitici = rng.gen_range(0..OYUNCU_SAYISI);
         let ilk_el = El::yeni(rng, ilk_dagitici);
@@ -233,7 +238,16 @@ impl Oyun {
     }
 
     /// Dışarıda tamamlanmış bir eli puan defterine kaydeder.
+    ///
+    /// Aynı el ikinci kez kaydedilmeye çalışılırsa [`KuralHatasi::ElZatenKaydedildi`] döner.
     pub fn biten_el_kaydet(&mut self, biten_el: &El) -> Result<ElKaydi, KuralHatasi> {
+        if self
+            .el_gecmisi
+            .iter()
+            .any(|k| k.el_kimligi == biten_el.kimlik())
+        {
+            return Err(KuralHatasi::ElZatenKaydedildi);
+        }
         if self.bitti_mi() {
             return Err(KuralHatasi::OyunBitti);
         }
@@ -276,6 +290,7 @@ impl Oyun {
 
         let kayit = ElKaydi {
             kayit_no: self.el_gecmisi.len() + 1,
+            el_kimligi: biten_el.kimlik(),
             dagitici: biten_el.dagitici(),
             bitis,
             ham_puanlar,

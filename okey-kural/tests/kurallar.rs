@@ -1847,3 +1847,400 @@ fn test_gorunum_ve_serialize() {
     assert_eq!(gorunum(&el, 4), Err(KuralHatasi::GecersizOyuncu(4)));
     assert_eq!(yanci_gorunumu(&el, 4), Err(KuralHatasi::GecersizOyuncu(4)));
 }
+
+// ---------------------------------------------------------------------------
+// 12. Soldan alınan taşı geri bırakma
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_12_soldan_geri_birakma() {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let o1_at = h.al_normal(Renk::Kirmizi, 5);
+    let o1_kalan = h.al_normal(Renk::Siyah, 1);
+    let o2_tas1 = h.al_normal(Renk::Mavi, 3);
+    let o2_tas2 = h.al_normal(Renk::Siyah, 9);
+    let o0_tas = h.al_normal(Renk::Mavi, 4);
+    let o3_tas = h.al_normal(Renk::Mavi, 5);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![o0_tas],
+            vec![o1_at, o1_kalan],
+            vec![o2_tas1, o2_tas2],
+            vec![o3_tas],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    // Oyuncu 1 açmadan Kirmizi 5 atar.
+    el.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
+    assert_eq!(el.sira(), 2);
+
+    // Açmamış oyuncu 2 kullanamayacağı taşı soldan alır.
+    let al_olaylar = el.uygula(2, Hamle::SoldanAl).unwrap();
+    assert_eq!(
+        al_olaylar,
+        vec![Olay::SoldanAlindi {
+            oyuncu: 2,
+            tas: o1_at.id
+        }]
+    );
+    assert!(!el.soldan_alinan_kullanildi_mi(2));
+    assert!(el.soldan_geri_birakabilir_mi(2));
+    assert!(gorunum(&el, 2).unwrap().soldan_geri_birakabilir);
+
+    // Soldan alınan kullanılmadan At reddedilir.
+    assert_eq!(
+        el.uygula(2, Hamle::At { tas: o2_tas1.id }),
+        Err(KuralHatasi::SoldanAlinanKullanilmadi(o1_at.id))
+    );
+    assert_eq!(
+        el.uygula(2, Hamle::At { tas: o1_at.id }),
+        Err(KuralHatasi::SoldanAlinanKullanilmadi(o1_at.id))
+    );
+
+    // SoldanGeriBirak kabul edilir; taş soldaki oyuncunun son atığına geri döner, ceza yok.
+    let geri_olaylar = el.uygula(2, Hamle::SoldanGeriBirak).unwrap();
+    assert_eq!(
+        geri_olaylar,
+        vec![Olay::SoldanGeriBirakildi {
+            oyuncu: 2,
+            tas: o1_at.id
+        }]
+    );
+    assert_eq!(el.tur_asamasi(), TurAsamasi::Cekme);
+    assert_eq!(el.atiklar()[1].last().map(|ft| ft.id), Some(o1_at.id));
+    assert_eq!(el.soldan_alinan_bekleyen(), None);
+    assert!(!el.soldan_geri_birakabilir_mi(2));
+    assert!(!gorunum(&el, 2).unwrap().soldan_geri_birakabilir);
+    assert!(el.cezalar().is_empty());
+    tas_korunumu_dogrula(&el);
+
+    // Aynı turda tekrar SoldanAl ve At reddedilir.
+    assert_eq!(
+        el.uygula(2, Hamle::SoldanAl),
+        Err(KuralHatasi::SoldanTekrarAlinamaz)
+    );
+    assert_eq!(
+        el.uygula(2, Hamle::SoldanGeriBirak),
+        Err(KuralHatasi::SoldanGeriBirakilamaz)
+    );
+    assert_eq!(
+        el.uygula(2, Hamle::At { tas: o2_tas1.id }),
+        Err(KuralHatasi::OnceCekmelisin)
+    );
+
+    // DestedenCek ve ardından At kabul edilir.
+    let cek_olaylar = el.uygula(2, Hamle::DestedenCek).unwrap();
+    assert!(matches!(
+        cek_olaylar[0],
+        Olay::DestedenCekildi { oyuncu: 2, .. }
+    ));
+    el.uygula(2, Hamle::At { tas: o2_tas1.id }).unwrap();
+    assert_eq!(el.sira(), 3);
+    assert!(el.cezalar().is_empty());
+    tas_korunumu_dogrula(&el);
+}
+
+#[test]
+fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
+    // 1) Deste boşken geri bırakma -> yalnız DestedenCek yapılabilir ve o DesteBitti üretir.
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1);
+    let o1_at = h.al_normal(Renk::Kirmizi, 5);
+    let o1_kalan = h.al_normal(Renk::Siyah, 1);
+    let o2_kalan = h.al_normal(Renk::Mavi, 3);
+    let o3_kalan = h.al_normal(Renk::Mavi, 4);
+    let o0_kalan = h.al_normal(Renk::Mavi, 5);
+
+    let mut el_bos = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![o0_kalan],
+            vec![o1_at, o1_kalan],
+            vec![o2_kalan],
+            vec![o3_kalan],
+        ],
+        deste: Vec::new(),
+    })
+    .unwrap();
+
+    el_bos.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
+    el_bos.uygula(2, Hamle::SoldanAl).unwrap();
+    let geri_ol = el_bos.uygula(2, Hamle::SoldanGeriBirak).unwrap();
+    assert_eq!(
+        geri_ol,
+        vec![Olay::SoldanGeriBirakildi {
+            oyuncu: 2,
+            tas: o1_at.id
+        }]
+    );
+    assert!(!el_bos.bitti_mi());
+    assert_eq!(
+        el_bos.uygula(2, Hamle::SoldanAl),
+        Err(KuralHatasi::SoldanTekrarAlinamaz)
+    );
+    let bitis_ol = el_bos.uygula(2, Hamle::DestedenCek).unwrap();
+    assert_eq!(
+        bitis_ol,
+        vec![Olay::ElBitti {
+            bitis: Bitis::DesteBitti
+        }]
+    );
+    assert_eq!(el_bos.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
+
+    // 2) Bu turda başka bir işleme yapıldıysa SoldanGeriBirak reddedilir.
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1);
+    let p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let p12 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        h.al_normal(Renk::Siyah, 12),
+    ];
+    let s26 = vec![
+        h.al_normal(Renk::Kirmizi, 5),
+        h.al_normal(Renk::Kirmizi, 6),
+        h.al_normal(Renk::Kirmizi, 7),
+        h.al_normal(Renk::Kirmizi, 8),
+    ];
+    let o1_at = h.al_normal(Renk::Mavi, 1);
+    let o1_islek = h.al_normal(Renk::Kirmizi, 13);
+    let o1_kalan = h.al_normal(Renk::Siyah, 1);
+
+    let o2_at = h.al_normal(Renk::Mavi, 3);
+    let o2_kalan = h.al_normal(Renk::Mavi, 4);
+    let o3_at = h.al_normal(Renk::Mavi, 5);
+    let o3_kalan = h.al_normal(Renk::Mavi, 6);
+    let o0_at = h.al_normal(Renk::Kirmizi, 1);
+    let o0_kalan = h.al_normal(Renk::Mavi, 7);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&p13);
+    el1.extend_from_slice(&p12);
+    el1.extend_from_slice(&s26);
+    el1.push(o1_at);
+    el1.push(o1_islek);
+    el1.push(o1_kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![o0_at, o0_kalan],
+            el1,
+            vec![o2_at, o2_kalan],
+            vec![o3_at, o3_kalan],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p13), idleri(&p12), idleri(&s26)],
+        },
+    )
+    .unwrap();
+    el.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
+
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
+
+    el.uygula(3, Hamle::DestedenCek).unwrap();
+    el.uygula(3, Hamle::At { tas: o3_at.id }).unwrap();
+
+    el.uygula(0, Hamle::DestedenCek).unwrap();
+    el.uygula(0, Hamle::At { tas: o0_at.id }).unwrap();
+
+    // Oyuncu 1 soldan Kirmizi 1 alır, sonra başka bir taşı (Kirmizi 13) p13'e işler.
+    el.uygula(1, Hamle::SoldanAl).unwrap();
+    assert!(el.soldan_geri_birakabilir_mi(1));
+    el.uygula(
+        1,
+        Hamle::Isle {
+            masa_dizi: 0,
+            tas: o1_islek.id,
+        },
+    )
+    .unwrap();
+    assert!(!el.soldan_alinan_kullanildi_mi(1));
+    assert!(!el.soldan_geri_birakabilir_mi(1));
+    assert_eq!(
+        el.uygula(1, Hamle::SoldanGeriBirak),
+        Err(KuralHatasi::SoldanGeriBirakilamaz)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. Okeyli dizilerde işlek taş tespiti
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_13_islek_tespiti_okeyli_diziler() {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let okey_1 = h.al_normal(Renk::Sari, 2);
+    let okey_2 = h.al_normal(Renk::Sari, 2);
+
+    // 13x3 (39) + Mavi 10-11-[okey] (33) + Sari 10-Mavi 10-[okey] (30) = 102
+    let p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let s_okeyli = vec![
+        h.al_normal(Renk::Mavi, 10),
+        h.al_normal(Renk::Mavi, 11),
+        okey_1,
+    ];
+    let p10_okeyli = vec![
+        h.al_normal(Renk::Sari, 10),
+        h.al_normal(Renk::Mavi, 10),
+        okey_2,
+    ];
+    let o1_at = h.al_normal(Renk::Kirmizi, 1);
+    let o1_kalan = h.al_normal(Renk::Kirmizi, 2);
+
+    // Mavi 13: p13'te Mavi 13 zaten var, yalnız Mavi 10-11-[okey] serisine işlek!
+    let mavi_13 = h.al_normal(Renk::Mavi, 13);
+    let o2_kalan = h.al_normal(Renk::Kirmizi, 3);
+
+    // Kirmizi 10 ve Siyah 10: Sari 10-Mavi 10-[okey] üç renkli perine dördüncü renk olarak işlek!
+    let kirmizi_10 = h.al_normal(Renk::Kirmizi, 10);
+    let o3_kalan = h.al_normal(Renk::Kirmizi, 4);
+    let siyah_10 = h.al_normal(Renk::Siyah, 10);
+    let o0_kalan = h.al_normal(Renk::Kirmizi, 5);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&p13);
+    el1.extend_from_slice(&s_okeyli);
+    el1.extend_from_slice(&p10_okeyli);
+    el1.push(o1_at);
+    el1.push(o1_kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![siyah_10, o0_kalan],
+            el1,
+            vec![mavi_13, o2_kalan],
+            vec![kirmizi_10, o3_kalan],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    // Oyuncu 1 açar ve işlek olmayan Kirmizi 1 atar.
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p13), idleri(&s_okeyli), idleri(&p10_okeyli)],
+        },
+    )
+    .unwrap();
+    el.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
+    assert!(el.cezalar().is_empty());
+
+    // Masada 10-11-[okey] seri varken 13 atmak işlek (+101) sayılır.
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    let ol2 = el.uygula(2, Hamle::At { tas: mavi_13.id }).unwrap();
+    assert!(ol2.iter().any(|o| matches!(
+        o,
+        Olay::CezaKesildi(c) if c.oyuncu == 2 && c.tur == CezaTuru::IslekTasAtma && c.puan == 101
+    )));
+
+    // Masada okeyli üç renkli per (Sari 10, Mavi 10, [okey]) varken dördüncü renk (Kirmizi 10) işlek (+101) sayılır.
+    el.uygula(3, Hamle::DestedenCek).unwrap();
+    let ol3 = el.uygula(3, Hamle::At { tas: kirmizi_10.id }).unwrap();
+    assert!(ol3.iter().any(|o| matches!(
+        o,
+        Olay::CezaKesildi(c) if c.oyuncu == 3 && c.tur == CezaTuru::IslekTasAtma && c.puan == 101
+    )));
+
+    // Okeyin ilk temsil ettiği renk (Siyah 10) de işlek (+101) sayılır.
+    el.uygula(0, Hamle::DestedenCek).unwrap();
+    let ol0 = el.uygula(0, Hamle::At { tas: siyah_10.id }).unwrap();
+    assert!(ol0.iter().any(|o| matches!(
+        o,
+        Olay::CezaKesildi(c) if c.oyuncu == 0 && c.tur == CezaTuru::IslekTasAtma && c.puan == 101
+    )));
+
+    assert_eq!(el.cezalar().len(), 3);
+    tas_korunumu_dogrula(&el);
+}
+
+// ---------------------------------------------------------------------------
+// 14. biten_el_kaydet tekrar kaydı reddi ve Oyun::yeni el sayısı doğrulaması
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_14_biten_el_tekrar_ve_oyun_el_sayisi() {
+    let mut rng = ChaCha8Rng::seed_from_u64(1414);
+
+    // Oyun::yeni yalnız 3, 5, 7, 9, 11 kabul eder.
+    for gecersiz in [0, 1, 2, 4, 6, 8, 10, 12, 13] {
+        assert_eq!(
+            Oyun::yeni(&mut rng, gecersiz),
+            Err(KuralHatasi::GecersizElSayisi(gecersiz))
+        );
+    }
+    for gecerli in [3, 5, 7, 9, 11] {
+        let oyun = Oyun::yeni(&mut rng, gecerli).unwrap();
+        assert_eq!(oyun.el_sayisi(), gecerli);
+    }
+
+    // biten_el_kaydet aynı elle iki kez çağrılınca hata döndürür.
+    let mut oyun = Oyun::bos(5, 0).unwrap();
+    let el1 = kur_ve_oyna_elden(false);
+    let kayit = oyun.biten_el_kaydet(&el1).unwrap();
+    assert_eq!(kayit.el_kimligi, el1.kimlik());
+
+    assert_eq!(
+        oyun.biten_el_kaydet(&el1),
+        Err(KuralHatasi::ElZatenKaydedildi)
+    );
+    let el1_klon = el1.clone();
+    assert_eq!(
+        oyun.biten_el_kaydet(&el1_klon),
+        Err(KuralHatasi::ElZatenKaydedildi)
+    );
+    assert_eq!(oyun.el_gecmisi().len(), 1);
+    assert_eq!(oyun.tamamlanan_el_sayisi(), 1);
+    assert_eq!(oyun.toplamlar(), &[404, -202, 404, 404]);
+}
