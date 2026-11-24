@@ -1134,6 +1134,7 @@ impl World {
             NoOp,
             Updated,
             NextHandStarted,
+            StartFailed,
         }
 
         let timing = self.okey_timing;
@@ -1160,7 +1161,11 @@ impl World {
                             session.sira_bitis = Some(now + timing.turn_base);
                             HazirOutcome::NextHandStarted
                         }
-                        Err(_) => HazirOutcome::NoOp,
+                        Err(err) => {
+                            session.hazir = [false; OYUNCU_SAYISI];
+                            eprintln!("[okey] masa={masa} sonraki el başlatılamadı: {err}");
+                            HazirOutcome::StartFailed
+                        }
                     }
                 } else {
                     HazirOutcome::Updated
@@ -1179,6 +1184,26 @@ impl World {
                 deliveries
             }
             HazirOutcome::NextHandStarted => self.build_okey_state_deliveries(masa, now),
+            HazirOutcome::StartFailed => {
+                let mut deliveries = Vec::with_capacity(OYUNCU_SAYISI + 3);
+                if let Some(d) = self.build_okey_el_sonu_broadcast(masa) {
+                    deliveries.push(d);
+                }
+                deliveries.extend(self.build_okey_state_deliveries(masa, now));
+                if let Some(session) = self.tables.get(masa).and_then(|t| t.okey.as_ref()) {
+                    let hata_msg = OkeyHataMsg {
+                        t: "okey_hata",
+                        masa,
+                        mesaj: "Yeni el başlatılamadı.",
+                    };
+                    if let Some(d) =
+                        self.make_table_broadcast(masa, Some(&session.oyuncu_idleri), &hata_msg)
+                    {
+                        deliveries.push(d);
+                    }
+                }
+                deliveries
+            }
         }
     }
 
@@ -1257,33 +1282,40 @@ impl World {
                             seat,
                             remove_player: false,
                         }
-                    } else if session.oyun.hamle_uygula(seat, Hamle::ZamanAsimi).is_ok() {
-                        session.ardisik_zaman_asimi[seat] =
-                            session.ardisik_zaman_asimi[seat].saturating_add(1);
-                        if let Some(aktif) = session.oyun.aktif_el() {
-                            session.el = aktif.clone();
-                            session.sira_bitis = Some(now + timing.turn_base);
-                            TickAction::PostTimeoutMove {
-                                hand_ended: false,
-                                game_finished: false,
-                            }
-                        } else {
-                            let _ = session.el.uygula(seat, Hamle::ZamanAsimi);
-                            session.sira_bitis = None;
-                            session.hazir = [false; OYUNCU_SAYISI];
-                            let game_finished = session.oyun.bitti_mi();
-                            session.sonraki_el_bekliyor = !game_finished;
-                            TickAction::PostTimeoutMove {
-                                hand_ended: true,
-                                game_finished,
-                            }
-                        }
                     } else {
-                        session.sira_bitis = None;
-                        if dusmus_changed {
-                            TickAction::BroadcastState
-                        } else {
-                            TickAction::None
+                        match session.oyun.hamle_uygula(seat, Hamle::ZamanAsimi) {
+                            Ok(_) => {
+                                session.ardisik_zaman_asimi[seat] =
+                                    session.ardisik_zaman_asimi[seat].saturating_add(1);
+                                if let Some(aktif) = session.oyun.aktif_el() {
+                                    session.el = aktif.clone();
+                                    session.sira_bitis = Some(now + timing.turn_base);
+                                    TickAction::PostTimeoutMove {
+                                        hand_ended: false,
+                                        game_finished: false,
+                                    }
+                                } else {
+                                    let _ = session.el.uygula(seat, Hamle::ZamanAsimi);
+                                    session.sira_bitis = None;
+                                    session.hazir = [false; OYUNCU_SAYISI];
+                                    let game_finished = session.oyun.bitti_mi();
+                                    session.sonraki_el_bekliyor = !game_finished;
+                                    TickAction::PostTimeoutMove {
+                                        hand_ended: true,
+                                        game_finished,
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[okey] masa={masa} koltuk={seat} zaman aşımı hamlesi uygulanamadı: {err}"
+                                );
+                                TickAction::Abort {
+                                    neden: "sure_asimi",
+                                    seat,
+                                    remove_player: false,
+                                }
+                            }
                         }
                     }
                 } else if dusmus_changed {
@@ -3029,5 +3061,144 @@ mod tests {
         assert!(world.players.contains_key(&bystander_id));
         world.expire_disconnected(t3 + Duration::from_secs(120));
         assert!(!world.players.contains_key(&bystander_id));
+    }
+
+    #[test]
+    fn zaman_asimi_hamle_hatasinda_oyun_bozulur() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, _spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        let s0_name = {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            sess.oyuncu_adlari[sess.el.sira()].clone()
+        };
+
+        // oyun.aktif_el'i kaldırarak hamle_uygula(ZamanAsimi) hata yolunu tetikle
+        world.tables[0].okey.as_mut().unwrap().oyun =
+            Oyun::bos(VARSAYILAN_EL_SAYISI, 0).expect("boş oyun");
+
+        let t1 = t0 + Duration::from_secs(45);
+        let dels = world.tick_okey(t1);
+        dispatch_deliveries(dels);
+
+        assert!(world.tables[0].okey.is_none());
+        assert!(world.tables[0].occupants.iter().all(|o| o.is_none()));
+        for pid in &pids {
+            let p = world.players.get(pid).expect("oyuncu dünyada kalmalı");
+            assert!(p.seat.is_none());
+            assert_eq!(p.anim, "idle");
+        }
+        for rx in &mut rxs {
+            let msgs = drain_json(rx);
+            let boz = msgs
+                .iter()
+                .find(|m| m["t"] == "okey_bozuldu")
+                .expect("okey_bozuldu gelmeli");
+            assert_eq!(boz["masa"], 0);
+            assert_eq!(boz["neden"], "sure_asimi");
+            assert_eq!(boz["oyuncu_adi"], s0_name);
+            assert!(boz["defter"].is_object());
+            assert!(!msgs.iter().any(|m| m["t"] == "okey_iptal"));
+        }
+        let spec_msgs = drain_json(&mut spec_rx);
+        assert!(spec_msgs
+            .iter()
+            .any(|m| m["t"] == "okey_bozuldu" && m["masa"] == 0 && m["neden"] == "sure_asimi"));
+    }
+
+    #[test]
+    fn sonraki_el_baslat_hatasinda_hazir_sifirlanir_ve_hata_yayinlanir() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, _spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // oyun.aktif_el hâlâ Some iken sonraki_el_bekliyor=true yapıldığında
+        // sonraki_el_baslat ElDevamEdiyor hatası döndürür.
+        world.tables[0].okey.as_mut().unwrap().sonraki_el_bekliyor = true;
+
+        for (i, pid) in pids.iter().take(3).enumerate() {
+            dispatch_deliveries(world.handle_okey_hazir(
+                pid,
+                Some(0),
+                t0 + Duration::from_secs(i as u64 + 1),
+            ));
+        }
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().hazir,
+            [true, true, true, false]
+        );
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // 4. oyuncu hazır dediğinde sonraki_el_baslat hata verir:
+        // hazir sıfırlanmalı ve masaya okey_hata yayınlanmalı.
+        let t_fail = t0 + Duration::from_secs(4);
+        let fail_dels = world.handle_okey_hazir(&pids[3], Some(0), t_fail);
+        dispatch_deliveries(fail_dels);
+
+        {
+            let sess = world.tables[0].okey.as_ref().expect("oturum korunmalı");
+            assert!(sess.sonraki_el_bekliyor);
+            assert_eq!(sess.el_no, 1);
+            assert_eq!(sess.hazir, [false; OYUNCU_SAYISI]);
+        }
+
+        for rx in &mut rxs {
+            let msgs = drain_json(rx);
+            let hata = msgs
+                .iter()
+                .find(|m| m["t"] == "okey_hata")
+                .expect("okey_hata bekleniyordu");
+            assert_eq!(hata["masa"], 0);
+            assert_eq!(hata["mesaj"], "Yeni el başlatılamadı.");
+            let durum = msgs
+                .iter()
+                .find(|m| m["t"] == "okey_durum")
+                .expect("okey_durum bekleniyordu");
+            assert_eq!(
+                durum["hazir"],
+                serde_json::json!([false, false, false, false])
+            );
+        }
+        let spec_msgs = drain_json(&mut spec_rx);
+        assert!(spec_msgs
+            .iter()
+            .any(|m| m["t"] == "okey_hata" && m["masa"] == 0));
+
+        // Hazır bayrakları sıfırlandığı için oyuncular tekrar Hazırım diyebilmeli
+        let t_retry = t0 + Duration::from_secs(5);
+        let retry_dels = world.handle_okey_hazir(&pids[0], Some(0), t_retry);
+        assert!(!retry_dels.is_empty());
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().hazir,
+            [true, false, false, false]
+        );
+
+        // Oyun aktif_el olmadan (normal el sonu durumunda) kalan 3 oyuncu hazır deyince yeni el başlar
+        world.tables[0].okey.as_mut().unwrap().oyun =
+            Oyun::bos(VARSAYILAN_EL_SAYISI, 0).expect("boş oyun");
+        for (i, pid) in pids.iter().skip(1).enumerate() {
+            dispatch_deliveries(world.handle_okey_hazir(
+                pid,
+                Some(0),
+                t_retry + Duration::from_secs(i as u64 + 1),
+            ));
+        }
+        let sess = world.tables[0].okey.as_ref().unwrap();
+        assert!(!sess.sonraki_el_bekliyor);
+        assert_eq!(sess.el_no, 2);
     }
 }

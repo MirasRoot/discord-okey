@@ -2,13 +2,107 @@
 // Kullanım: node tests-okey.mjs <depo-kökü-mutlak-yol> [ws-url]
 import { createRequire } from 'module';
 import path from 'path';
-const require = createRequire(path.resolve(process.argv[2] || '.') + '/package.json');
+import { pathToFileURL } from 'url';
+const ROOT = path.resolve(process.argv[2] || '.');
+const require = createRequire(path.join(ROOT, 'package.json'));
 const WebSocket = require('ws');
+const { OKEY_TABLES, BOX_COLLIDERS, MAP_LIMIT, PLAYER_RADIUS } = await import(
+  pathToFileURL(path.join(ROOT, 'client/src/constants.js')).href
+);
 const URL = process.argv[3] || 'ws://127.0.0.1:3001/ws';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 const ok = (name, cond, extra = '') => results.push(`${cond ? 'GEÇTİ' : 'KALDI'}  ${name} ${extra}`);
 process.on('uncaughtException', (e) => { console.log(results.join('\n')); console.log('\nÇÖKTÜ:', e.message); process.exit(1); });
+
+const BLOCK_PAD = PLAYER_RADIUS + 0.12;
+const CORNER_PAD = PLAYER_RADIUS + 0.25;
+
+function segHitsBox(x1, z1, x2, z2, b, pad) {
+  const minX = b.x - b.halfW - pad;
+  const maxX = b.x + b.halfW + pad;
+  const minZ = b.z - b.halfD - pad;
+  const maxZ = b.z + b.halfD + pad;
+  const dx = x2 - x1;
+  const dz = z2 - z1;
+  let t0 = 0;
+  let t1 = 1;
+  if (Math.abs(dx) < 1e-9) {
+    if (x1 <= minX || x1 >= maxX) return false;
+  } else {
+    let tx0 = (minX - x1) / dx;
+    let tx1 = (maxX - x1) / dx;
+    if (tx0 > tx1) [tx0, tx1] = [tx1, tx0];
+    t0 = Math.max(t0, tx0);
+    t1 = Math.min(t1, tx1);
+    if (t0 >= t1) return false;
+  }
+  if (Math.abs(dz) < 1e-9) {
+    if (z1 <= minZ || z1 >= maxZ) return false;
+  } else {
+    let tz0 = (minZ - z1) / dz;
+    let tz1 = (maxZ - z1) / dz;
+    if (tz0 > tz1) [tz0, tz1] = [tz1, tz0];
+    t0 = Math.max(t0, tz0);
+    t1 = Math.min(t1, tz1);
+    if (t0 >= t1) return false;
+  }
+  return true;
+}
+
+function pointBlocked(x, z, pad = BLOCK_PAD) {
+  if (Math.abs(x) > MAP_LIMIT - 0.1 || Math.abs(z) > MAP_LIMIT - 0.1) return true;
+  return BOX_COLLIDERS.some((b) => Math.abs(x - b.x) < b.halfW + pad && Math.abs(z - b.z) < b.halfD + pad);
+}
+
+function lineClear(a, b, pad = BLOCK_PAD) {
+  return !BOX_COLLIDERS.some((box) => segHitsBox(a[0], a[1], b[0], b[1], box, pad));
+}
+
+function planPath(start, goal) {
+  if (lineClear(start, goal)) return [goal];
+  const nodes = [start, goal];
+  for (const b of BOX_COLLIDERS) {
+    const dx = b.halfW + CORNER_PAD;
+    const dz = b.halfD + CORNER_PAD;
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const px = b.x + sx * dx;
+        const pz = b.z + sz * dz;
+        if (!pointBlocked(px, pz)) nodes.push([px, pz]);
+      }
+    }
+  }
+  const n = nodes.length;
+  const dist = Array(n).fill(Infinity);
+  const prev = Array(n).fill(-1);
+  const seen = Array(n).fill(false);
+  dist[0] = 0;
+  for (let step = 0; step < n; step++) {
+    let u = -1;
+    for (let i = 0; i < n; i++) if (!seen[i] && (u === -1 || dist[i] < dist[u])) u = i;
+    if (u === -1 || dist[u] === Infinity || u === 1) break;
+    seen[u] = true;
+    for (let v = 0; v < n; v++) {
+      if (seen[v]) continue;
+      const w = Math.hypot(nodes[v][0] - nodes[u][0], nodes[v][1] - nodes[u][1]);
+      if (dist[u] + w < dist[v] && lineClear(nodes[u], nodes[v])) {
+        dist[v] = dist[u] + w;
+        prev[v] = u;
+      }
+    }
+  }
+  if (prev[1] === -1) return [goal];
+  const out = [];
+  for (let cur = 1; cur !== 0 && cur !== -1; cur = prev[cur]) out.push(nodes[cur]);
+  return out.reverse();
+}
+
+async function walkTo(c, goal) {
+  while (!c.me()) await sleep(70);
+  const m = c.me();
+  for (const [x, z] of planPath([m.x, m.z], goal)) await c.walk(x, z);
+}
 
 function client(name, resume) {
   const ws = new WebSocket(URL);
@@ -36,10 +130,14 @@ const P = [client('Ali'), client('Veli'), client('Ayse'), client('Can')];
 const izci = client('Izci');
 await Promise.all([...P, izci].map((c) => c.ready));
 await sleep(400);
-// Sunucudaki SEATS stand_x/stand_z (server-rs/src/world.rs); izleyici masanın yanında durur.
-// Masa kutusu düz yolu kestiği için yol noktalarıyla etrafından dolaşılır.
-const YOL = [[[-3.8, 1.5], [-3.8, -4.9], [0, -4.9]], [[-2.9, 1.5], [-2.9, -2.0]], [[0, 0.9]], [[2.9, 1.5], [2.9, -2.0]], [[1.5, 0.6]]];
-await Promise.all([...P, izci].map(async (c, i) => { for (const [x, z] of YOL[i]) await c.walk(x, z); }));
+// Sunucudaki SeatDef stand_x/stand_z (client/src/constants.js OKEY_TABLES / server-rs/src/world.rs);
+// engel kutularından kaçınan yol noktaları güncel konumdan hesaplanır.
+const masa0 = OKEY_TABLES[0];
+const izciHedef = [masa0.x + 1.5, masa0.z + 2.6];
+await Promise.all([
+  ...P.map((c, i) => walkTo(c, [masa0.seats[i].standX, masa0.seats[i].standZ])),
+  walkTo(izci, izciHedef),
+]);
 await sleep(200);
 
 // Oturmadan önce başlatma reddi
@@ -255,23 +353,13 @@ const izci2 = client('Izci2');
 await Promise.all([...M0, ...M1, izci2].map((c) => c.ready));
 await sleep(400);
 
-// Masa 0 (0, -2) ve Masa 1 (-8, -2) sandalyelerine yürüyüş yolları (çarpışma kutularından kaçınır)
-const YOL_M0 = [
-  [[-3.8, 1.5], [-3.8, -4.9], [0, -4.9]],
-  [[-2.9, 1.5], [-2.9, -2.0]],
-  [[0, 0.9]],
-  [[2.9, 1.5], [2.9, -2.0]],
-];
-const YOL_M1 = [
-  [[-5.0, 2.0], [-5.0, -4.9], [-8.0, -4.9]],
-  [[-8.0, 2.0], [-10.9, 2.0], [-10.9, -2.0]],
-  [[-8.0, 2.0], [-8.0, 0.9]],
-  [[-5.1, 2.0], [-5.1, -2.0]],
-];
+// Masa 0 ve Masa 1 sandalyelerine engel kutularından kaçınarak hesaplanan yol noktalarıyla yürü
+const masa1 = OKEY_TABLES[1];
+const izci2Hedef = [(masa0.x + masa1.x) / 2, Math.max(masa0.z, masa1.z) + 2.0];
 await Promise.all([
-  ...M0.map(async (c, i) => { for (const [x, z] of YOL_M0[i]) await c.walk(x, z); }),
-  ...M1.map(async (c, i) => { for (const [x, z] of YOL_M1[i]) await c.walk(x, z); }),
-  izci2.walk(-4.0, 2.0),
+  ...M0.map((c, i) => walkTo(c, [masa0.seats[i].standX, masa0.seats[i].standZ])),
+  ...M1.map((c, i) => walkTo(c, [masa1.seats[i].standX, masa1.seats[i].standZ])),
+  walkTo(izci2, izci2Hedef),
 ]);
 await sleep(200);
 
