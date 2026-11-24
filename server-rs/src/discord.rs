@@ -12,7 +12,7 @@ pub const DEFAULT_API_BASE: &str = "https://discord.com/api";
 pub const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 pub const INSTANCE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const NEG_TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
-pub const NEG_INSTANCE_CACHE_TTL: Duration = Duration::from_secs(30);
+pub const NEG_INSTANCE_CACHE_TTL: Duration = Duration::from_secs(5);
 pub const NEG_CODE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const MAX_CODE_LEN: usize = 512;
 pub const MAX_TOKEN_LEN: usize = 512;
@@ -240,6 +240,25 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
     }
 }
 
+fn is_global_rate_limit(headers: &reqwest::header::HeaderMap) -> bool {
+    let is_global_flag = headers
+        .get("x-ratelimit-global")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if is_global_flag {
+        return true;
+    }
+
+    headers
+        .get("x-ratelimit-scope")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v.eq_ignore_ascii_case("global") || v.eq_ignore_ascii_case("shared")
+        })
+}
+
 fn cache_contains_valid<K: Eq + Hash>(
     cache: &StdMutex<HashMap<K, Instant>>,
     key: &K,
@@ -323,6 +342,12 @@ impl DiscordClient {
         });
     }
 
+    fn handle_rate_limit(&self, headers: &reqwest::header::HeaderMap) {
+        if is_global_rate_limit(headers) {
+            self.trip_circuit(parse_retry_after(headers));
+        }
+    }
+
     /// Tüm giden Discord çağrıları için tek küresel koruyucu:
     /// devre kesici + token kovası (10/sn, patlama 20) + eşzamanlılık semaforu (≤ 8).
     async fn acquire_outbound_permit(&self) -> Result<SemaphorePermit<'_>, DiscordError> {
@@ -395,7 +420,7 @@ impl DiscordClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.trip_circuit(parse_retry_after(resp.headers()));
+            self.handle_rate_limit(resp.headers());
             return Err(DiscordError::Busy);
         }
         if !status.is_success() {
@@ -461,7 +486,7 @@ impl DiscordClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.trip_circuit(parse_retry_after(resp.headers()));
+            self.handle_rate_limit(resp.headers());
             return Err(DiscordError::Busy);
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -499,7 +524,7 @@ impl DiscordClient {
     }
 
     /// Kullanıcının belirtilen Discord Activity instance katılımcısı olduğunu Bot token ile doğrular.
-    /// Başarılı sonuçlar (instance_id, discord_id) anahtarıyla 60 sn, başarısızlar 30 sn önbelleğe alınır.
+    /// Başarılı sonuçlar (instance_id, discord_id) anahtarıyla 60 sn, başarısızlar 5 sn önbelleğe alınır.
     pub async fn verify_instance(
         &self,
         instance_id: &str,
@@ -548,7 +573,7 @@ impl DiscordClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.trip_circuit(parse_retry_after(resp.headers()));
+            self.handle_rate_limit(resp.headers());
             return Err(DiscordError::Busy);
         }
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -598,7 +623,7 @@ pub(crate) mod test_helpers {
 
     use axum::extract::{Path, State};
     use axum::http::{
-        header::{AUTHORIZATION, RETRY_AFTER},
+        header::{HeaderName, AUTHORIZATION, RETRY_AFTER},
         HeaderMap, HeaderValue, StatusCode,
     };
     use axum::response::{IntoResponse, Response};
@@ -648,11 +673,27 @@ pub(crate) mod test_helpers {
         pub verify_calls: Arc<AtomicUsize>,
     }
 
-    fn too_many_requests(retry_after: Option<&'static str>) -> Response {
+    fn too_many_requests(
+        retry_after: Option<&'static str>,
+        global: bool,
+        scope: Option<&'static str>,
+    ) -> Response {
         let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
         if let Some(val) = retry_after {
             resp.headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from_static(val));
+        }
+        if global {
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-ratelimit-global"),
+                HeaderValue::from_static("true"),
+            );
+        }
+        if let Some(sc) = scope {
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-ratelimit-scope"),
+                HeaderValue::from_static(sc),
+            );
         }
         resp
     }
@@ -668,10 +709,13 @@ pub(crate) mod test_helpers {
         let code = form.get("code").map(String::as_str);
 
         if code == Some("rate_limit_code") {
-            return too_many_requests(Some("60"));
+            return too_many_requests(Some("60"), true, Some("global"));
         }
         if code == Some("rate_limit_no_header") {
-            return too_many_requests(None);
+            return too_many_requests(None, true, None);
+        }
+        if code == Some("rate_limit_user_code") {
+            return too_many_requests(Some("60"), false, Some("user"));
         }
 
         if client_id == Some("test_app")
@@ -702,7 +746,15 @@ pub(crate) mod test_helpers {
         state.me_calls.fetch_add(1, Ordering::SeqCst);
         let auth = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
         match auth {
-            Some("Bearer tok_429") => too_many_requests(Some("60")),
+            Some("Bearer tok_429") => too_many_requests(Some("60"), true, None),
+            Some("Bearer tok_429_user") => too_many_requests(Some("60"), false, Some("user")),
+            Some("Bearer tok_429_plain") => too_many_requests(Some("60"), false, None),
+            Some("Bearer tok_429_scope_global") => {
+                too_many_requests(Some("60"), false, Some("global"))
+            }
+            Some("Bearer tok_429_scope_shared") => {
+                too_many_requests(Some("60"), false, Some("shared"))
+            }
             Some("Bearer tok_ok") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -753,7 +805,7 @@ pub(crate) mod test_helpers {
         }
 
         match instance_id.as_str() {
-            "inst-429" => too_many_requests(Some("60")),
+            "inst-429" => too_many_requests(Some("60"), true, None),
             "inst-1:abc" => (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -1062,7 +1114,7 @@ mod tests {
             "ikinci 401 denemesi API'ye gitmemeli"
         );
 
-        // verify_instance listede değil & 404 -> 30 sn negatif önbellek
+        // verify_instance listede değil & 404 -> 5 sn negatif önbellek
         assert_eq!(
             client.verify_instance("inst-1:abc", "555000111").await,
             Err(DiscordError::NotInInstance)
@@ -1144,5 +1196,113 @@ mod tests {
             reqwest::header::HeaderValue::from_static("invalid"),
         );
         assert_eq!(parse_retry_after(&hbad), DEFAULT_RETRY_AFTER);
+    }
+
+    #[tokio::test]
+    async fn kullanici_429_devreyi_acmiyor_global_ve_shared_aciyor() {
+        // 1) Kullanıcıya özel veya başlıksız 429 devreyi açmamalı
+        let (client, state) = client_from_mock_full().await;
+
+        assert_eq!(
+            client.fetch_me("tok_429_user").await,
+            Err(DiscordError::Busy)
+        );
+        assert!(
+            client.fetch_me("tok_ok").await.is_ok(),
+            "X-RateLimit-Scope: user devreyi açmamalı"
+        );
+
+        assert_eq!(
+            client.fetch_me("tok_429_plain").await,
+            Err(DiscordError::Busy)
+        );
+        assert!(
+            client.fetch_me("tok_ok").await.is_ok(),
+            "global/scope başlığı olmayan 429 devreyi açmamalı"
+        );
+
+        assert_eq!(
+            client.exchange_code("rate_limit_user_code").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(
+            client.exchange_code("good_code").await,
+            Ok("tok_ok".to_owned())
+        );
+        assert_eq!(state.me_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 2);
+
+        // 2) X-RateLimit-Global: true devreyi açmalı
+        let (c_global, s_global) = client_from_mock_full().await;
+        assert_eq!(c_global.fetch_me("tok_429").await, Err(DiscordError::Busy));
+        assert_eq!(c_global.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(s_global.me_calls.load(Ordering::SeqCst), 1);
+
+        // 3) X-RateLimit-Scope: global devreyi açmalı
+        let (c_scope_g, s_scope_g) = client_from_mock_full().await;
+        assert_eq!(
+            c_scope_g.fetch_me("tok_429_scope_global").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(c_scope_g.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(s_scope_g.me_calls.load(Ordering::SeqCst), 1);
+
+        // 4) X-RateLimit-Scope: shared devreyi açmalı
+        let (c_scope_s, s_scope_s) = client_from_mock_full().await;
+        assert_eq!(
+            c_scope_s.fetch_me("tok_429_scope_shared").await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(c_scope_s.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(s_scope_s.me_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_instance_404_negatif_onbellek_5_sn() {
+        assert_eq!(NEG_INSTANCE_CACHE_TTL, Duration::from_secs(5));
+
+        let (client, state) = client_from_mock_full().await;
+        let key = ("inst-missing".to_owned(), "111222333".to_owned());
+
+        assert_eq!(
+            client.verify_instance("inst-missing", "111222333").await,
+            Err(DiscordError::NotInInstance)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // Hemen ardından yapılan çağrı negatif önbellekten dönmeli
+        assert_eq!(
+            client.verify_instance("inst-missing", "111222333").await,
+            Err(DiscordError::NotInInstance)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        let cached_at = *client
+            .neg_instance_cache
+            .lock()
+            .expect("neg cache kilidi")
+            .get(&key)
+            .expect("404 kaydı negatif önbellekte olmalı");
+
+        // 4. saniyede hâlâ önbellekte, 5. saniyede süresi dolup temizlenmeli
+        assert!(cache_contains_valid(
+            &client.neg_instance_cache,
+            &key,
+            NEG_INSTANCE_CACHE_TTL,
+            cached_at + Duration::from_secs(4),
+        ));
+        assert!(!cache_contains_valid(
+            &client.neg_instance_cache,
+            &key,
+            NEG_INSTANCE_CACHE_TTL,
+            cached_at + Duration::from_secs(5),
+        ));
+
+        // Süresi dolunca yeniden Discord API'ye gidilebilmeli
+        assert_eq!(
+            client.verify_instance("inst-missing", "111222333").await,
+            Err(DiscordError::NotInInstance)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
     }
 }

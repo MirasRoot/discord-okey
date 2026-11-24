@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
+use axum::http::header::HeaderName;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -41,6 +42,8 @@ const TOKEN_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const IP_RATE_WINDOW: Duration = Duration::from_secs(60);
 const IP_RATE_LIMIT: usize = 20;
 const IP_RATE_MAX_ENTRIES: usize = 4096;
+const TOKEN_BAD_BODY_LIMIT: usize = 20;
+const CLIENT_IP_HEADER_ENV: &str = "KAHVEHANE_CLIENT_IP_HEADER";
 const JOIN_ERR_DISCORD: &str = "Discord doğrulaması başarısız.";
 
 struct RoomStore {
@@ -75,29 +78,60 @@ impl RoomStore {
 
 struct IpRateLimiter {
     entries: HashMap<IpAddr, VecDeque<Instant>>,
+    limit: usize,
+    max_entries: usize,
 }
 
 impl IpRateLimiter {
     fn new() -> Self {
+        Self::with_limits(IP_RATE_LIMIT, IP_RATE_MAX_ENTRIES)
+    }
+
+    fn with_limits(limit: usize, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            limit,
+            max_entries: max_entries.max(1),
         }
+    }
+
+    fn is_limited(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let (empty, limited) = {
+            let Some(times) = self.entries.get_mut(&ip) else {
+                return false;
+            };
+            prune_window(times, now);
+            (times.is_empty(), times.len() >= self.limit)
+        };
+        if empty {
+            self.entries.remove(&ip);
+            return false;
+        }
+        limited
     }
 
     fn check_and_record(&mut self, ip: IpAddr, now: Instant) -> bool {
         if let Some(times) = self.entries.get_mut(&ip) {
             prune_window(times, now);
-            if times.len() >= IP_RATE_LIMIT {
+            if times.len() >= self.limit {
                 return false;
             }
             times.push_back(now);
             return true;
         }
 
-        if self.entries.len() >= IP_RATE_MAX_ENTRIES {
+        if self.entries.len() >= self.max_entries {
             self.prune_expired(now);
-            if self.entries.len() >= IP_RATE_MAX_ENTRIES {
-                return false;
+            while self.entries.len() >= self.max_entries {
+                let oldest_ip = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .map(|(&k, _)| k);
+                let Some(evict) = oldest_ip else {
+                    break;
+                };
+                self.entries.remove(&evict);
             }
         }
 
@@ -125,13 +159,40 @@ fn prune_window(times: &mut VecDeque<Instant>, now: Instant) {
     }
 }
 
-fn extract_client_ip(headers: &HeaderMap, peer_addr: SocketAddr) -> IpAddr {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
+fn parse_client_ip_header(raw: &str) -> Option<HeaderName> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    HeaderName::from_bytes(trimmed.as_bytes()).ok()
+}
+
+fn client_ip_header_from_env() -> Option<HeaderName> {
+    let val = std::env::var(CLIENT_IP_HEADER_ENV).ok()?;
+    parse_client_ip_header(&val)
+}
+
+fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_addr: SocketAddr,
+    client_ip_header: Option<&HeaderName>,
+) -> IpAddr {
+    let Some(header_name) = client_ip_header else {
+        return peer_addr.ip();
+    };
+    let raw = headers
+        .get_all(header_name)
+        .iter()
+        .last()
+        .and_then(|v| v.to_str().ok());
+    let candidate = match raw {
+        Some(s) if header_name.as_str() == "x-forwarded-for" => s.rsplit(',').next(),
+        Some(s) => Some(s),
+        None => None,
+    };
+    candidate
         .map(str::trim)
-        .and_then(|first| first.parse::<IpAddr>().ok())
+        .and_then(|s| s.parse::<IpAddr>().ok())
         .unwrap_or_else(|| peer_addr.ip())
 }
 
@@ -140,6 +201,8 @@ struct AppState {
     rooms: Arc<Mutex<RoomStore>>,
     discord: Option<Arc<DiscordClient>>,
     ip_limiter: Arc<Mutex<IpRateLimiter>>,
+    token_bad_body_limiter: Arc<Mutex<IpRateLimiter>>,
+    client_ip_header: Option<HeaderName>,
     token_body_timeout: Duration,
 }
 
@@ -149,6 +212,11 @@ impl AppState {
             rooms,
             discord,
             ip_limiter: Arc::new(Mutex::new(IpRateLimiter::new())),
+            token_bad_body_limiter: Arc::new(Mutex::new(IpRateLimiter::with_limits(
+                TOKEN_BAD_BODY_LIMIT,
+                IP_RATE_MAX_ENTRIES,
+            ))),
+            client_ip_header: None,
             token_body_timeout: TOKEN_BODY_TIMEOUT,
         }
     }
@@ -181,11 +249,13 @@ async fn main() {
     }
 
     let rooms = Arc::new(Mutex::new(RoomStore::new()));
-    let state = AppState::new(Arc::clone(&rooms), discord);
+    let mut state = AppState::new(Arc::clone(&rooms), discord);
+    state.client_ip_header = client_ip_header_from_env();
 
     // 15 Hz durum yayını, away süre aşımı, boş Discord odalarını ve IP hız sınırlarını temizleme görevi
     let tick_rooms = Arc::clone(&rooms);
     let tick_ip_limiter = Arc::clone(&state.ip_limiter);
+    let tick_bad_body_limiter = Arc::clone(&state.token_bad_body_limiter);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -197,6 +267,7 @@ async fn main() {
                 deliver(d);
             }
             tick_ip_limiter.lock().await.prune_expired(now);
+            tick_bad_body_limiter.lock().await.prune_expired(now);
         }
     });
 
@@ -307,12 +378,12 @@ async fn token_handler(
     let Some(discord) = state.discord.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let client_ip = extract_client_ip(&headers, peer_addr);
-    if !state
+    let client_ip = extract_client_ip(&headers, peer_addr, state.client_ip_header.as_ref());
+    if state
         .ip_limiter
         .lock()
         .await
-        .check_and_record(client_ip, Instant::now())
+        .is_limited(client_ip, Instant::now())
     {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -322,10 +393,38 @@ async fn token_handler(
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
+        Ok(Ok(_)) | Ok(Err(_)) => {
+            if !state
+                .token_bad_body_limiter
+                .lock()
+                .await
+                .check_and_record(client_ip, Instant::now())
+            {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        Err(_) => {
+            if !state
+                .token_bad_body_limiter
+                .lock()
+                .await
+                .check_and_record(client_ip, Instant::now())
+            {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            return StatusCode::REQUEST_TIMEOUT.into_response();
+        }
     };
+    if !state
+        .ip_limiter
+        .lock()
+        .await
+        .check_and_record(client_ip, Instant::now())
+    {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let Ok(req) = serde_json::from_slice::<TokenReq>(&bytes) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -346,7 +445,7 @@ async fn ws_handler(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let client_ip = extract_client_ip(&headers, peer_addr);
+    let client_ip = extract_client_ip(&headers, peer_addr, state.client_ip_header.as_ref());
     // Aşırı büyük paketlere karşı koruma; >1 KB mesajlar aşağıda sessizce yok sayılır
     ws.max_message_size(MAX_PAYLOAD_BYTES)
         .max_frame_size(MAX_PAYLOAD_BYTES)
@@ -1012,23 +1111,34 @@ mod tests {
 
     #[tokio::test]
     async fn ip_siniri_discord_join_ve_api_token_toplam_20() {
-        // X-Forwarded-For ayrıştırma ve soket adresine geri dönüş
+        // X-Forwarded-For etkinleştirildiğinde en sağdaki değer ve geçersizde soket adresine dönüş
         let peer: SocketAddr = "127.0.0.1:50000".parse().expect("peer");
+        let xff = HeaderName::from_static("x-forwarded-for");
         let mut h = HeaderMap::new();
-        assert_eq!(extract_client_ip(&h, peer), "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            extract_client_ip(&h, peer, Some(&xff)),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
         h.insert(
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
         );
-        assert_eq!(extract_client_ip(&h, peer), "203.0.113.10".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            extract_client_ip(&h, peer, Some(&xff)),
+            "10.0.0.1".parse::<IpAddr>().unwrap()
+        );
         h.insert(
             "x-forwarded-for",
             axum::http::HeaderValue::from_static("not-an-ip"),
         );
-        assert_eq!(extract_client_ip(&h, peer), "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            extract_client_ip(&h, peer, Some(&xff)),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
 
         let (discord, mock_state) = mock_discord_client_full().await;
-        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        state.client_ip_header = Some(xff);
         let ip_limiter = Arc::clone(&state.ip_limiter);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1048,7 +1158,7 @@ mod tests {
         for _ in 0..15 {
             let r = http
                 .post(format!("http://{addr}/api/token"))
-                .header("x-forwarded-for", "198.51.100.5, 10.0.0.1")
+                .header("x-forwarded-for", "203.0.113.99, 198.51.100.5")
                 .json(&serde_json::json!({ "code": "bad_code" }))
                 .send()
                 .await
@@ -1098,6 +1208,238 @@ mod tests {
             assert!(limiter.entries.is_empty());
             assert!(limiter.check_and_record(test_ip, after_window));
         }
+    }
+
+    #[tokio::test]
+    async fn client_ip_baslik_env_yokken_xff_yok_sayilir() {
+        {
+            let _lock = env_lock().lock().await;
+            let _guard = EnvGuard::set(&[(CLIENT_IP_HEADER_ENV, None)]);
+            assert!(client_ip_header_from_env().is_none());
+            let _guard_empty = EnvGuard::set(&[(CLIENT_IP_HEADER_ENV, Some("   "))]);
+            assert!(client_ip_header_from_env().is_none());
+        }
+
+        let peer: SocketAddr = "127.0.0.1:50000".parse().expect("peer");
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.10"),
+        );
+        h.insert(
+            "cf-connecting-ip",
+            axum::http::HeaderValue::from_static("203.0.113.11"),
+        );
+        assert_eq!(
+            extract_client_ip(&h, peer, None),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+
+        // Uçtan uca: env yokken sahte XFF ile IP sınırı aşılamamalı
+        let (discord, _mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        let ip_limiter = Arc::clone(&state.ip_limiter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        for i in 1..=IP_RATE_LIMIT {
+            let spoofed = format!("198.51.100.{i}");
+            let r = http
+                .post(format!("http://{addr}/api/token"))
+                .header("x-forwarded-for", spoofed)
+                .json(&serde_json::json!({ "code": "bad_code" }))
+                .send()
+                .await
+                .expect("istek");
+            assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
+        }
+
+        let blocked = http
+            .post(format!("http://{addr}/api/token"))
+            .header("x-forwarded-for", "198.51.100.99")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("engellenen istek");
+        assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        let limiter = ip_limiter.lock().await;
+        assert_eq!(limiter.entries.len(), 1);
+        assert!(limiter
+            .entries
+            .contains_key(&"127.0.0.1".parse::<IpAddr>().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn client_ip_xff_en_sagdaki_ve_ozel_baslik() {
+        let xff = {
+            let _lock = env_lock().lock().await;
+            let _guard = EnvGuard::set(&[(CLIENT_IP_HEADER_ENV, Some(" X-Forwarded-For "))]);
+            client_ip_header_from_env().expect("x-forwarded-for başlığı")
+        };
+        assert_eq!(xff.as_str(), "x-forwarded-for");
+
+        let peer: SocketAddr = "127.0.0.1:50000".parse().expect("peer");
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.10, 198.51.100.7, 10.0.0.5"),
+        );
+        assert_eq!(
+            extract_client_ip(&h, peer, Some(&xff)),
+            "10.0.0.5".parse::<IpAddr>().unwrap()
+        );
+
+        // Birden fazla X-Forwarded-For başlığı varsa son başlıktaki en sağdaki değer alınır
+        h.append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("192.0.2.1, 192.0.2.42"),
+        );
+        assert_eq!(
+            extract_client_ip(&h, peer, Some(&xff)),
+            "192.0.2.42".parse::<IpAddr>().unwrap()
+        );
+
+        // En sağdaki değer geçersizse soldaki sahte IP'ye değil soket adresine dönülür
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.10, not-an-ip"),
+        );
+        assert_eq!(
+            extract_client_ip(&h_bad, peer, Some(&xff)),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+
+        // Özel tekil başlık (cf-connecting-ip): yalnız o başlık okunur
+        let cf = {
+            let _lock = env_lock().lock().await;
+            let _guard = EnvGuard::set(&[(CLIENT_IP_HEADER_ENV, Some("cf-connecting-ip"))]);
+            client_ip_header_from_env().expect("cf-connecting-ip başlığı")
+        };
+        let mut h_cf = HeaderMap::new();
+        h_cf.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_static("203.0.113.10"),
+        );
+        assert_eq!(
+            extract_client_ip(&h_cf, peer, Some(&cf)),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        h_cf.insert(
+            "cf-connecting-ip",
+            axum::http::HeaderValue::from_static("198.51.100.9"),
+        );
+        assert_eq!(
+            extract_client_ip(&h_cf, peer, Some(&cf)),
+            "198.51.100.9".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn ip_tablosu_dolunca_en_eski_kayit_duser() {
+        let t0 = Instant::now();
+
+        // Küçük tabloda LRU/en eski son dokunuş zaman damgası düşürme
+        let mut small = IpRateLimiter::with_limits(IP_RATE_LIMIT, 3);
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        let ip3: IpAddr = "198.51.100.3".parse().unwrap();
+        let ip4: IpAddr = "198.51.100.4".parse().unwrap();
+
+        assert!(small.check_and_record(ip1, t0));
+        assert!(small.check_and_record(ip2, t0 + Duration::from_secs(1)));
+        assert!(small.check_and_record(ip3, t0 + Duration::from_secs(2)));
+        // ip1 güncellenince en eski son etkinlik ip2 olur
+        assert!(small.check_and_record(ip1, t0 + Duration::from_secs(3)));
+
+        assert!(small.check_and_record(ip4, t0 + Duration::from_secs(4)));
+        assert_eq!(small.entries.len(), 3);
+        assert!(!small.entries.contains_key(&ip2));
+        assert!(small.entries.contains_key(&ip1));
+        assert!(small.entries.contains_key(&ip3));
+        assert!(small.entries.contains_key(&ip4));
+
+        // Varsayılan 4096'lık tabloda 4097. IP reddedilmez, en eski kayıt düşer
+        let mut full = IpRateLimiter::new();
+        let oldest = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        for i in 0..IP_RATE_MAX_ENTRIES {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                0,
+                (i / 256) as u8,
+                (i % 256) as u8,
+            ));
+            assert!(full.check_and_record(ip, t0 + Duration::from_millis(i as u64)));
+        }
+        assert_eq!(full.entries.len(), IP_RATE_MAX_ENTRIES);
+
+        let newcomer = IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 0, 1));
+        assert!(full.check_and_record(
+            newcomer,
+            t0 + Duration::from_millis(IP_RATE_MAX_ENTRIES as u64)
+        ));
+        assert_eq!(full.entries.len(), IP_RATE_MAX_ENTRIES);
+        assert!(!full.entries.contains_key(&oldest));
+        assert!(full.entries.contains_key(&newcomer));
+    }
+
+    #[tokio::test]
+    async fn api_token_bos_govde_ana_sayaci_sisirmiyor() {
+        let (discord, _mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        let ip_limiter = Arc::clone(&state.ip_limiter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        for _ in 0..TOKEN_BAD_BODY_LIMIT {
+            let r = http
+                .post(format!("http://{addr}/api/token"))
+                .send()
+                .await
+                .expect("boş gövde isteği");
+            assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        assert!(
+            ip_limiter.lock().await.entries.is_empty(),
+            "boş gövdeli istekler ana IP sayacını şişirmemeli"
+        );
+
+        // Ayrı bozuk-gövde sayacı dolunca 429 dönmeli
+        let r_bad_429 = http
+            .post(format!("http://{addr}/api/token"))
+            .send()
+            .await
+            .expect("boş gövde 429");
+        assert_eq!(r_bad_429.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        // Geçerli gövdeli istek hâlâ kabul edilip ana IP sayacına yazılmalı
+        let r_ok = http
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("geçerli istek");
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(ip_limiter.lock().await.entries.len(), 1);
     }
 
     #[tokio::test]
