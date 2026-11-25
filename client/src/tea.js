@@ -142,3 +142,110 @@ export function createTeaFlightManager(scene) {
 
   return { spawn, update };
 }
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+// Menü ikonu için basit inline SVG ince belli çay bardağı (dış dosya yok, innerHTML yok)
+export function createTeaIconSvg({ size = 18 } = {}) {
+  const svg = svgEl('svg', {
+    viewBox: '0 0 24 24',
+    width: size,
+    height: size,
+    fill: 'none',
+    'aria-hidden': 'true',
+  });
+
+  // Buhar kıvrımları
+  svg.appendChild(
+    svgEl('path', {
+      d: 'M10 4.6C9.5 3.6 10.6 2.9 10.2 1.8',
+      stroke: '#ffe4b5',
+      'stroke-width': 1.2,
+      'stroke-linecap': 'round',
+      opacity: 0.78,
+    })
+  );
+  svg.appendChild(
+    svgEl('path', {
+      d: 'M14 4.8C13.6 3.7 14.7 3.0 14.2 1.9',
+      stroke: '#ffe4b5',
+      'stroke-width': 1.2,
+      'stroke-linecap': 'round',
+      opacity: 0.78,
+    })
+  );
+
+  // Çay tabağı
+  svg.appendChild(
+    svgEl('ellipse', {
+      cx: 12,
+      cy: 20.4,
+      rx: 7.4,
+      ry: 1.9,
+      fill: '#d93829',
+      stroke: '#ff9e8a',
+      'stroke-width': 0.8,
+    })
+  );
+
+  // Demli çay sıvısı (ince belli profil)
+  svg.appendChild(
+    svgEl('path', {
+      d: 'M8.5 9.8C8.9 11.4 9.5 12.6 9.1 14.3C8.5 16.4 8.3 18.0 9.4 19.3H14.6C15.7 18.0 15.5 16.4 14.9 14.3C14.5 12.6 15.1 11.4 15.5 9.8Z',
+      fill: '#b83214',
+    })
+  );
+
+  // İnce belli cam bardak dış çizgisi
+  svg.appendChild(
+    svgEl('path', {
+      d: 'M7.4 6.6C7.8 9.2 9.1 11.4 8.7 13.8C8.1 16.3 7.9 18.3 9.2 19.8H14.8C16.1 18.3 15.9 16.3 15.3 13.8C14.9 11.4 16.2 9.2 16.6 6.6Z',
+      fill: 'rgba(238, 248, 255, 0.16)',
+      stroke: '#ffe7c2',
+      'stroke-width': 1.35,
+      'stroke-linejoin': 'round',
+    })
+  );
+
+  // Bardak üst ağzı ve sıvı parıltısı
+  svg.appendChild(
+    svgEl('ellipse', {
+      cx: 12,
+      cy: 6.6,
+      rx: 4.6,
+      ry: 1.0,
+      fill: 'rgba(255, 245, 230, 0.14)',
+      stroke: '#ffe7c2',
+      'stroke-width': 1.1,
+    })
+  );
+  svg.appendChild(
+    svgEl('path', {
+      d: 'M10.1 15.2C10.0 16.4 10.1 17.4 10.6 18.2',
+      stroke: '#ffd59e',
+      'stroke-width': 1.0,
+      'stroke-linecap': 'round',
+      opacity: 0.72,
+    })
+  );
+
+  return svg;
+}
+
+// Çay ikram türü tanımı (ikram.js kayıt defterinde kullanılır)
+export const CAY_IKRAM = {
+  id: 'cay',
+  label: 'Çay ikram et',
+  createIcon: createTeaIconSvg,
+  formatToast(fromName, toName) {
+    return `${fromName}, ${toName}'ye çay ısmarladı 🍵`;
+  },
+};

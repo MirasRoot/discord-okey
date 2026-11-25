@@ -2,6 +2,14 @@ use okey_kural::Hamle;
 use serde::Serialize;
 use serde_json::Value;
 
+/// Desteklenen ikram türleri (oyundan bağımsız; ileride yeni türler eklenebilir)
+pub const IKRAM_TURLERI: [&str; 1] = ["cay"];
+
+/// Verilen ikram türünü kayıtlı sabit listesinde doğrular
+pub fn gecerli_ikram_turu(tur: &str) -> Option<&'static str> {
+    IKRAM_TURLERI.iter().copied().find(|&t| t == tur)
+}
+
 /// İstemciden gelen doğrulanmış mesaj türleri
 pub enum ClientMsg {
     Join {
@@ -128,6 +136,7 @@ pub struct TeaMsg<'a> {
     pub t: &'static str,
     pub from: &'a str,
     pub to: &'a str,
+    pub tur: &'static str,
 }
 
 #[derive(Serialize)]
@@ -198,6 +207,12 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
         "tea" => {
             let target = obj.get("target").and_then(Value::as_str)?.to_owned();
             Some(ClientMsg::Tea { target })
+        }
+        "ikram" => {
+            let tur = obj.get("tur").and_then(Value::as_str)?;
+            gecerli_ikram_turu(tur)?;
+            let hedef = obj.get("hedef").and_then(Value::as_str)?.to_owned();
+            Some(ClientMsg::Tea { target: hedef })
         }
         "sit" => {
             if let Some(v) = obj.get("salon").filter(|v| !v.is_null()) {
@@ -365,5 +380,29 @@ mod tests {
             parse_client_msg(r#"{"t":"katilimci_degisti","users":["sahte"]}"#, 4, 2),
             Some(ClientMsg::KatilimciDegisti)
         ));
+    }
+
+    #[test]
+    fn ikram_mesaji_ayristirilir_ve_bilinmeyen_tur_reddedilir() {
+        assert_eq!(IKRAM_TURLERI, ["cay"]);
+        assert_eq!(gecerli_ikram_turu("cay"), Some("cay"));
+        assert_eq!(gecerli_ikram_turu("kahve"), None);
+
+        match parse_client_msg(r#"{"t":"ikram","hedef":"p2","tur":"cay"}"#, 4, 2) {
+            Some(ClientMsg::Tea { target }) => assert_eq!(target, "p2"),
+            _ => panic!("geçerli ikram mesajı ayrıştırılmalıydı"),
+        }
+
+        // Geriye uyumlu eski tea mesajı
+        match parse_client_msg(r#"{"t":"tea","target":"p3"}"#, 4, 2) {
+            Some(ClientMsg::Tea { target }) => assert_eq!(target, "p3"),
+            _ => panic!("eski tea mesajı geriye uyumlu ayrıştırılmalıydı"),
+        }
+
+        // Bilinmeyen tür veya eksik alanlar reddedilir
+        assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2","tur":"kahve"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2","tur":""}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ikram","tur":"cay"}"#, 4, 2).is_none());
     }
 }

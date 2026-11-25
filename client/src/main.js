@@ -3,6 +3,7 @@ import { createAvatar } from './avatar.js';
 import { createCameraControls } from './camera-controls.js';
 import { INTERACT, LOUNGE_SEATS, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
+import { createIkram } from './ikram.js';
 import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
 import { TABLE_Y, getSeatedCameraPose } from './okey-tiles.js';
@@ -73,7 +74,6 @@ let joined = false;
 let seatedCount = 0;
 
 let lastPunchSentAt = 0;
-let lastTeaSentAt = 0;
 let moveSendAccum = 0;
 
 // Mevcut etkileşim hedefleri (her karede güncellenir)
@@ -443,6 +443,77 @@ tables3d = OKEY_TABLES.map((table) => {
   return t3d;
 });
 
+const ikram = createIkram({
+  camera,
+  domElement: renderer.domElement,
+  getMe: () => (myId ? players.get(myId) : null),
+  getPlayers: () => players.values(),
+  getPlayerById: (id) => players.get(id) || null,
+  isJoined: () => joined,
+  isSameTable: (me, target) =>
+    me.tableId !== null &&
+    me.seat !== null &&
+    target.seat !== null &&
+    me.tableId === target.tableId,
+  isStanding: (me) => Boolean(me && me.seat === null && me.salon === null && !okeyUI.isSpectating()),
+  isBlockedByGame: (x, y) => tables3d.some((t) => t.pick(x, y) !== null),
+  getExtraPickTargets() {
+    const out = [];
+    for (let ti = 0; ti < tables3d.length; ti++) {
+      const t3d = tables3d[ti];
+      if (!t3d || !t3d.group || !t3d.group.visible) continue;
+      const occ = tableSeatsOccupied[ti];
+      if (!occ) continue;
+      let seatIdx = 0;
+      for (let i = 0; i < t3d.group.children.length && seatIdx < 4; i++) {
+        const grp = t3d.group.children[i];
+        if (!grp || !grp.isGroup) continue;
+        let nameSprite = null;
+        for (let ci = 0; ci < grp.children.length; ci++) {
+          const ch = grp.children[ci];
+          if (ch && ch.isSprite && ch.position.z > 0.5) {
+            nameSprite = ch;
+            break;
+          }
+        }
+        if (!nameSprite) continue;
+        const pid = occ[seatIdx];
+        seatIdx += 1;
+        if (!pid || pid === myId || !nameSprite.visible) continue;
+        const p = players.get(pid);
+        if (p && !p.away) {
+          out.push({ object: nameSprite, playerId: pid });
+        }
+      }
+    }
+    return out;
+  },
+  resolveDomTarget(el) {
+    const me = myId ? players.get(myId) : null;
+    if (!me || me.tableId === null) return null;
+    const seatCard = el.closest('.okey-lobby-seat');
+    if (!seatCard || seatCard.classList.contains('empty') || seatCard.classList.contains('me')) {
+      return null;
+    }
+    const parent = seatCard.parentElement;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.children, seatCard);
+    const occ = tableSeatsOccupied[me.tableId];
+    const pid = occ && idx >= 0 && idx < occ.length ? occ[idx] : null;
+    return pid && pid !== myId ? players.get(pid) || null : null;
+  },
+  send: (payload) => net.send(payload),
+  onEffect(tur, msg, _giver, receiver) {
+    if (tur === 'cay') {
+      teaFlights.spawn(
+        msg.to,
+        receiver ? { x: receiver.x, y: 1.0, z: receiver.z } : null
+      );
+    }
+  },
+  showToast: (message, variant) => ui.showToast(message, variant),
+});
+
 // Masa lambaları (gölgeli SpotLight): oyun yokken intensity 0 olsa da gölge haritası her kare
 // çizilir ve her malzemede ışık/gölge maliyeti ödenir; söndüğünde görünmez yapılır (animate).
 scene.traverse((o) => {
@@ -622,6 +693,7 @@ function handleServerMessage(msg) {
   }
 
   if (msg.t === 'left') {
+    ikram.closeIfTarget(msg.id);
     removePlayer(msg.id);
     for (let t = 0; t < tableSeatsOccupied.length; t++) {
       for (let i = 0; i < tableSeatsOccupied[t].length; i++) {
@@ -678,18 +750,8 @@ function handleServerMessage(msg) {
     return;
   }
 
-  if (msg.t === 'tea') {
-    const giver = players.get(msg.from);
-    const receiver = players.get(msg.to);
-
-    teaFlights.spawn(
-      msg.to,
-      receiver ? { x: receiver.x, y: 1.0, z: receiver.z } : null
-    );
-
-    const fromName = giver ? giver.name : 'Bir oyuncu';
-    const toName = receiver ? receiver.name : 'arkadaşına';
-    ui.showToast(`${fromName}, ${toName}'ye çay ısmarladı 🍵`);
+  if (msg.t === 'tea' || msg.t === 'ikram') {
+    ikram.handleServerEvent(msg);
   }
 }
 
@@ -725,6 +787,9 @@ window.addEventListener('keydown', (e) => {
   const now = performance.now();
 
   if (e.code === 'Escape') {
+    if (ikram.close()) {
+      return;
+    }
     if (okeyUI.closeModal()) {
       return;
     }
@@ -773,10 +838,7 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (nearestPlayer && nearestPlayerDist <= INTERACT.TEA_RANGE) {
-      if (now - lastTeaSentAt >= INTERACT.TEA_COOLDOWN_MS) {
-        lastTeaSentAt = now;
-        net.send({ t: 'tea', target: nearestPlayer.id });
-      }
+      ikram.sendIkram(nearestPlayer.id, 'cay');
     }
     return;
   }
@@ -1200,6 +1262,7 @@ function animate(now) {
   }
 
   teaFlights.update(dt, getAvatarById);
+  ikram.update(now);
   updateCamera(me, dt);
   updateLocalAvatarVisibility(me);
 

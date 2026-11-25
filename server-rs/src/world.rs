@@ -16,8 +16,8 @@ use crate::okey::{
     OkeyDurumOyuncuMsg, OkeyElSonuMsg, OkeyHataMsg, OkeyIptalMsg, OkeySession, OkeyTiming,
 };
 use crate::protocol::{
-    JoinHataMsg, LeftMsg, PlayerSnapshot, PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg,
-    WelcomeMsg,
+    gecerli_ikram_turu, JoinHataMsg, LeftMsg, PlayerSnapshot, PunchedMsg, ReplacedMsg, SeatRef,
+    StateMsg, TeaMsg, WelcomeMsg,
 };
 
 pub const MAP_LIMIT: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_LIMIT)
@@ -884,38 +884,45 @@ impl World {
         self.make_broadcast(&msg)
     }
 
-    pub fn handle_tea(
+    pub fn handle_ikram(
         &mut self,
         player_id: &str,
-        target_id: &str,
+        hedef_id: &str,
+        tur: &str,
         now: Instant,
     ) -> Option<Delivery> {
-        if target_id == player_id {
+        let valid_tur = gecerli_ikram_turu(tur)?;
+        if hedef_id == player_id {
             return None;
         }
 
-        // Oturan oyuncu da çay ısmarlayabilir; oturan oyuncuya da çay ısmarlanabilir
-        let (px, pz) = {
+        // Oturan oyuncu da ikram edebilir; oturan oyuncuya da ikram edilebilir
+        let (px, pz, p_seat) = {
             let player = self.players.get(player_id)?;
             if let Some(last) = player.last_tea_at {
-                if now.duration_since(last) < TEA_COOLDOWN {
+                if now.saturating_duration_since(last) < TEA_COOLDOWN {
                     return None;
                 }
             }
-            (player.x, player.z)
+            (player.x, player.z, player.seat)
         };
 
-        let (tx, tz) = {
-            let target = self.players.get(target_id)?;
+        let (tx, tz, t_seat) = {
+            let target = self.players.get(hedef_id)?;
             if target.disconnected_at.is_some() {
                 return None;
             }
-            (target.x, target.z)
+            (target.x, target.z, target.seat)
         };
 
-        let dist = (tx - px).hypot(tz - pz);
-        if dist > TEA_RANGE {
-            return None;
+        // İkisi aynı okey masasında oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
+        let same_okey_table =
+            matches!((p_seat, t_seat), (Some((pm, _)), Some((tm, _))) if pm == tm);
+        if !same_okey_table {
+            let dist = (tx - px).hypot(tz - pz);
+            if dist > TEA_RANGE {
+                return None;
+            }
         }
 
         if let Some(player) = self.players.get_mut(player_id) {
@@ -926,9 +933,19 @@ impl World {
         let msg = TeaMsg {
             t: "tea",
             from: player_id,
-            to: target_id,
+            to: hedef_id,
+            tur: valid_tur,
         };
         self.make_broadcast(&msg)
+    }
+
+    pub fn handle_tea(
+        &mut self,
+        player_id: &str,
+        target_id: &str,
+        now: Instant,
+    ) -> Option<Delivery> {
+        self.handle_ikram(player_id, target_id, "cay", now)
     }
 
     pub fn handle_sit(&mut self, player_id: &str, masa: usize, seat_idx: usize) -> Option<Delivery> {
@@ -4068,5 +4085,106 @@ mod tests {
             assert!(world.tables[0].okey.is_some());
             assert_eq!(world.discord_not_in_instance_since, Some(t_over));
         }
+    }
+
+    #[test]
+    fn ikram_ayni_masada_menzilsiz_ve_geriye_uyumlu() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        // Karşılıklı koltuklar (0 ve 2) arasındaki mesafe 4.0 > TEA_RANGE (3.0)
+        let (a, _rxa, _ka) = join_and_sit(&mut world, "Ali", 0, 0, t0);
+        let (b, _rxb, _kb) = join_and_sit(&mut world, "Veli", 0, 2, t0);
+
+        let dist = (world.players[&b].x - world.players[&a].x)
+            .hypot(world.players[&b].z - world.players[&a].z);
+        assert!(dist > TEA_RANGE, "karşılıklı koltuklar TEA_RANGE dışında olmalı");
+
+        let d = world
+            .handle_ikram(&a, &b, "cay", t0)
+            .expect("aynı okey masasında menzil sınırı olmadan ikram yapılabilmeli");
+        let v: Value = serde_json::from_str(&d.payload).expect("tea JSON");
+        assert_eq!(v["t"], "tea");
+        assert_eq!(v["from"], a);
+        assert_eq!(v["to"], b);
+        assert_eq!(v["tur"], "cay");
+        assert_eq!(world.players[&a].tea_given, 1);
+
+        // Cooldown korunur
+        assert!(world
+            .handle_ikram(&a, &b, "cay", t0 + Duration::from_secs(1))
+            .is_none());
+        assert_eq!(world.players[&a].tea_given, 1);
+
+        // Cooldown sonrası eski handle_tea yolu geriye uyumlu olarak ikram{cay}'a yönlenir
+        let d2 = world
+            .handle_tea(&a, &b, t0 + TEA_COOLDOWN)
+            .expect("cooldown sonrası handle_tea çalışmalı");
+        let v2: Value = serde_json::from_str(&d2.payload).expect("tea JSON 2");
+        assert_eq!(v2["t"], "tea");
+        assert_eq!(v2["from"], a);
+        assert_eq!(v2["to"], b);
+        assert_eq!(v2["tur"], "cay");
+        assert_eq!(world.players[&a].tea_given, 2);
+    }
+
+    #[test]
+    fn ikram_masa_disinda_menzil_kontrolu() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+
+        // Ayaktaki iki oyuncu: menzil dışı reddedilir, menzil içi kabul edilir
+        let (a, _rxa) = join_plain(&mut world, "AyaktaA", t0);
+        let (b, _rxb) = join_plain(&mut world, "AyaktaB", t0);
+        place(&mut world, &a, 0.0, 8.0);
+        place(&mut world, &b, 0.0, 8.0 + TEA_RANGE + 0.5);
+        assert!(world.handle_ikram(&a, &b, "cay", t0).is_none());
+        assert_eq!(world.players[&a].tea_given, 0);
+
+        place(&mut world, &b, 0.0, 8.0 + TEA_RANGE - 0.5);
+        let d = world
+            .handle_ikram(&a, &b, "cay", t0)
+            .expect("menzil içinde ikram başarılı olmalı");
+        let v: Value = serde_json::from_str(&d.payload).expect("tea JSON");
+        assert_eq!(v["t"], "tea");
+        assert_eq!(v["tur"], "cay");
+        assert_eq!(world.players[&a].tea_given, 1);
+
+        // Farklı okey masalarında oturan iki oyuncu (mesafe 7.2 > TEA_RANGE): reddedilir
+        let (m0, _rx0, _k0) = join_and_sit(&mut world, "Masa0", 0, 0, t0);
+        let (m1, _rx1, _k1) = join_and_sit(&mut world, "Masa1", 1, 0, t0);
+        assert!(world.handle_ikram(&m0, &m1, "cay", t0).is_none());
+
+        // Biri masada, biri ayakta: menzil dışı reddedilir, menzil içi kabul edilir
+        let (c, _rxc) = join_plain(&mut world, "Gezgin", t0);
+        place(&mut world, &c, 0.0, 10.0);
+        assert!(world.handle_ikram(&m0, &c, "cay", t0).is_none());
+        let m0_pos = (world.players[&m0].x, world.players[&m0].z);
+        place(&mut world, &c, m0_pos.0, m0_pos.1 - 1.5);
+        assert!(world.handle_ikram(&m0, &c, "cay", t0).is_some());
+    }
+
+    #[test]
+    fn ikram_bilinmeyen_tur_ve_kendine_ikram_reddi() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (a, _rxa) = join_plain(&mut world, "Ali", t0);
+        let (b, _rxb) = join_plain(&mut world, "Veli", t0);
+        place(&mut world, &a, 0.0, 8.0);
+        place(&mut world, &b, 1.0, 8.0);
+
+        // Bilinmeyen tür reddedilir ve sayacı/cooldown'ı etkilemez
+        assert!(world.handle_ikram(&a, &b, "kahve", t0).is_none());
+        assert!(world.handle_ikram(&a, &b, "", t0).is_none());
+        assert!(world.handle_ikram(&a, &b, "CAY", t0).is_none());
+        assert_eq!(world.players[&a].tea_given, 0);
+
+        // Kendine ikram reddedilir (hem ayakta hem masada)
+        assert!(world.handle_ikram(&a, &a, "cay", t0).is_none());
+        assert!(world.handle_tea(&a, &a, t0).is_none());
+        assert_eq!(world.players[&a].tea_given, 0);
+
+        // Reddedilen çağrılar cooldown tüketmediği için hemen geçerli ikram yapılabilir
+        assert!(world.handle_ikram(&a, &b, "cay", t0).is_some());
+        assert_eq!(world.players[&a].tea_given, 1);
     }
 }
