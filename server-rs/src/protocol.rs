@@ -73,6 +73,10 @@ pub enum ClientMsg {
     OkeyInvalid,
     /// Discord katılımcı değişikliği ipucu (`{ t: "katilimci_degisti" }`); içerik taşınmaz
     KatilimciDegisti,
+    /// İstemci RTT ölçümü için hafif ping (`{ t: "ping", id?: u32 }`)
+    Ping {
+        id: u32,
+    },
 }
 
 #[derive(Serialize)]
@@ -163,6 +167,12 @@ pub struct TeaMsg<'a> {
 pub struct LeftMsg<'a> {
     pub t: &'static str,
     pub id: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct PongMsg {
+    pub t: &'static str,
+    pub id: u32,
 }
 
 /// JSON metnini güvenli biçimde ayrıştırır; geçersiz/bilinmeyen paketlerde None döner.
@@ -306,9 +316,29 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             }
         }
         "katilimci_degisti" => Some(ClientMsg::KatilimciDegisti),
+        "ping" => {
+            let id = match obj.get("id") {
+                None | Some(Value::Null) => 0,
+                Some(v) => parse_u32(v)?,
+            };
+            Some(ClientMsg::Ping { id })
+        }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
     }
+}
+
+/// Negatif olmayan 32-bit tam sayı doğrulaması (ping kimliği vb.)
+fn parse_u32(val: &Value) -> Option<u32> {
+    if let Some(i) = val.as_u64() {
+        return u32::try_from(i).ok();
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= u32::MAX as f64 {
+            return Some(f as u32);
+        }
+    }
+    None
 }
 
 /// JS Number.isInteger ile uyumlu masa/sandalye dizini doğrulaması
@@ -492,5 +522,35 @@ mod tests {
         assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":5,"kapali":"evet"}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":-1,"kapali":true}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":300,"kapali":true}"#, 4, 2).is_none());
+    }
+
+    #[test]
+    fn ping_mesaji_ayristirilir_ve_sinirlanir() {
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"ping"}"#, 4, 2),
+            Some(ClientMsg::Ping { id: 0 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"ping","id":null}"#, 4, 2),
+            Some(ClientMsg::Ping { id: 0 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"ping","id":42}"#, 4, 2),
+            Some(ClientMsg::Ping { id: 42 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"ping","id":4294967295}"#, 4, 2),
+            Some(ClientMsg::Ping { id: u32::MAX })
+        ));
+        // Sınır dışı veya geçersiz türler reddedilir
+        assert!(parse_client_msg(r#"{"t":"ping","id":-1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ping","id":1.5}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ping","id":4294967296}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ping","id":"42"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ping","id":true}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"ping","id":{}}"#, 4, 2).is_none());
+
+        let pong = serde_json::to_value(&PongMsg { t: "pong", id: 7 }).expect("pong JSON");
+        assert_eq!(pong, serde_json::json!({ "t": "pong", "id": 7 }));
     }
 }

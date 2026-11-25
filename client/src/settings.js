@@ -219,6 +219,18 @@ function ensurePanelStyles() {
       flex: 1 1 0;
       text-align: center;
     }
+    .settings-ping-val {
+      min-width: 64px;
+    }
+    .settings-ping-val.ping-good {
+      color: #8ef0a8;
+    }
+    .settings-ping-val.ping-warn {
+      color: #ffd97d;
+    }
+    .settings-ping-val.ping-bad {
+      color: #ff8c7a;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -227,6 +239,7 @@ function ensurePanelStyles() {
 export function createSettingsPanel({
   store = settings,
   getPerfStatus = null,
+  getPingMs = null,
   onOpenChange = null,
   onVolumeInput = null,
   onPerfFallback = null,
@@ -391,6 +404,19 @@ export function createSettingsPanel({
   perfRow.appendChild(perfBtn);
   list.appendChild(perfRow);
 
+  // 6) Bağlantı gecikmesi (Ping)
+  const pingRow = document.createElement('div');
+  pingRow.className = 'settings-row';
+  const pingLabel = document.createElement('span');
+  pingLabel.className = 'settings-label';
+  pingLabel.textContent = 'Bağlantı gecikmesi (Ping)';
+  const pingVal = document.createElement('span');
+  pingVal.className = 'settings-val settings-ping-val';
+  pingVal.textContent = '—';
+  pingRow.appendChild(pingLabel);
+  pingRow.appendChild(pingVal);
+  list.appendChild(pingRow);
+
   card.appendChild(list);
 
   const actions = document.createElement('div');
@@ -450,6 +476,21 @@ export function createSettingsPanel({
     perfBtn.textContent = perfOn ? 'Açık' : 'Kapalı';
     perfBtn.className = perfOn ? 'okey-btn okey-btn-gold' : 'okey-btn';
     perfBtn.setAttribute('aria-pressed', perfOn ? 'true' : 'false');
+
+    const pingMs = typeof getPingMs === 'function' ? getPingMs() : null;
+    if (typeof pingMs === 'number' && Number.isFinite(pingMs) && pingMs >= 0) {
+      const rounded = Math.round(pingMs);
+      pingVal.textContent = `${rounded} ms`;
+      pingVal.className =
+        rounded < 80
+          ? 'settings-val settings-ping-val ping-good'
+          : rounded < 160
+            ? 'settings-val settings-ping-val ping-warn'
+            : 'settings-val settings-ping-val ping-bad';
+    } else {
+      pingVal.textContent = '—';
+      pingVal.className = 'settings-val settings-ping-val';
+    }
   }
 
   store.onChange(() => sync());

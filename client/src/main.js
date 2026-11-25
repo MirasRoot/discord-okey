@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
 import { createCameraControls } from './camera-controls.js';
-import { INTERACT, LOUNGE_SEATS, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
+import { INTERACT, LOUNGE_SEATS, MAP_LIMIT, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createIkram } from './ikram.js';
+import { createRemoteInterp, lerpAngle } from './interp.js';
 import { createNetClient } from './net.js';
 import { createOkeyTable3D } from './okey-table3d.js';
 import { TABLE_Y, getSeatedCameraPose, getYanciCameraPose } from './okey-tiles.js';
@@ -22,13 +23,6 @@ function clamp(v, min, max) {
 
 function round3(n) {
   return Math.round(n * 1000) / 1000;
-}
-
-function lerpAngle(a, b, t) {
-  let diff = (b - a) % (Math.PI * 2);
-  if (diff > Math.PI) diff -= Math.PI * 2;
-  if (diff < -Math.PI) diff += Math.PI * 2;
-  return a + diff * t;
 }
 
 // --- Sahne ve Renderer ---
@@ -70,12 +64,100 @@ const loungeOccupied = LOUNGE_SEATS.map(() => null);
 const LOUNGE_TARGETS = LOUNGE_SEATS.map((s) => ({ kind: 'salon', index: s.index, x: s.x, z: s.z }));
 const seenIds = new Set();
 
+const MOVE_SEND_INTERVAL_MS = 41; // ~24-25 Hz (30/sn sınırında ikram/okey/ping için pay bırakır)
+const BG_FRAME_GAP_MS = 300; // arka plandan dönünce uzak oyuncu tamponlarını snap et
+const LOCAL_TEA_DEDUP_MS = 2500;
+const PING_INTERVAL_OPEN_MS = 2000;
+const PING_INTERVAL_IDLE_MS = 5000;
+const PING_TIMEOUT_MS = 5000;
+
 let myId = null;
 let joined = false;
 let seatedCount = 0;
 
 let lastPunchSentAt = 0;
-let moveSendAccum = 0;
+let lastMoveSentAt = -Infinity;
+let lastSentMoveX = null;
+let lastSentMoveZ = null;
+let lastSentMoveRy = null;
+let lastSentMoveAnim = null;
+
+const pendingLocalTeas = [];
+
+let pingSeq = 0;
+let pendingPingId = null;
+let pendingPingSentAt = 0;
+let lastPingSentAt = -Infinity;
+let currentPingMs = null;
+
+function resetLastSentMove() {
+  lastSentMoveX = null;
+  lastSentMoveZ = null;
+  lastSentMoveRy = null;
+  lastSentMoveAnim = null;
+}
+
+function prunePendingLocalTeas(now) {
+  for (let i = pendingLocalTeas.length - 1; i >= 0; i--) {
+    if (now - pendingLocalTeas[i].sentAt > LOCAL_TEA_DEDUP_MS) {
+      pendingLocalTeas.splice(i, 1);
+    }
+  }
+}
+
+function recordLocalTeaFlight(targetId, now) {
+  prunePendingLocalTeas(now);
+  pendingLocalTeas.push({ targetId, sentAt: now });
+}
+
+function consumeLocalTeaFlight(targetId, now) {
+  prunePendingLocalTeas(now);
+  for (let i = 0; i < pendingLocalTeas.length; i++) {
+    if (pendingLocalTeas[i].targetId === targetId) {
+      pendingLocalTeas.splice(i, 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+function snapAllRemotePlayers(now = performance.now()) {
+  for (const p of players.values()) {
+    if (p.id === myId || !p.interp) continue;
+    const snapped = p.interp.snapToLatest(now);
+    if (snapped) {
+      p.x = snapped.x;
+      p.z = snapped.z;
+      p.ry = snapped.ry;
+      p.anim = snapped.anim;
+      p.speed = 0;
+    }
+  }
+}
+
+function sendPingNow(now = performance.now()) {
+  if (!joined || !myId) return;
+  if (pendingPingId !== null) return;
+  if (now - lastPingSentAt < 600) return;
+  pingSeq = (pingSeq + 1) >>> 0;
+  if (pingSeq === 0) pingSeq = 1;
+  pendingPingId = pingSeq;
+  pendingPingSentAt = now;
+  lastPingSentAt = now;
+  net.send({ t: 'ping', id: pingSeq });
+}
+
+function updatePingLoop(now) {
+  if (!joined || !myId || document.visibilityState !== 'visible') return;
+  if (pendingPingId !== null && now - pendingPingSentAt > PING_TIMEOUT_MS) {
+    pendingPingId = null;
+  }
+  const interval =
+    settingsPanel && settingsPanel.isOpen() ? PING_INTERVAL_OPEN_MS : PING_INTERVAL_IDLE_MS;
+  if (pendingPingId === null && now - lastPingSentAt >= interval) {
+    sendPingNow(now);
+  }
+}
 
 // Mevcut etkileşim hedefleri (her karede güncellenir)
 let nearestPlayer = null;
@@ -323,10 +405,18 @@ function addPlayer(data) {
     x: data.x,
     z: data.z,
     ry: data.ry || 0,
-    targetX: data.x,
-    targetZ: data.z,
-    targetRy: data.ry || 0,
     speed: 0,
+    interp:
+      data.id !== myId
+        ? createRemoteInterp({
+            x: data.x,
+            z: data.z,
+            ry: data.ry || 0,
+            anim: data.anim || 'idle',
+            t: performance.now(),
+            mapLimit: MAP_LIMIT,
+          })
+        : null,
     avatar,
   };
   players.set(data.id, record);
@@ -364,11 +454,19 @@ const net = createNetClient({
     ui.setReconnecting(false);
   },
   onDisconnected() {
+    pendingPingId = null;
+    currentPingMs = null;
+    pendingLocalTeas.length = 0;
+    if (settingsPanel && settingsPanel.isOpen()) settingsPanel.sync();
     if (joined) {
       ui.setReconnecting(true);
     }
   },
   onReplaced() {
+    pendingPingId = null;
+    currentPingMs = null;
+    pendingLocalTeas.length = 0;
+    if (settingsPanel && settingsPanel.isOpen()) settingsPanel.sync();
     ui.setReplaced(true);
   },
   onJoinError(mesaj, info) {
@@ -446,11 +544,13 @@ settingsPanel = createSettingsPanel({
     isSoftware: perf.isSoftwareRenderer(),
     perfVisible: perf.isPerfVisible(),
   }),
+  getPingMs: () => currentPingMs,
   onOpenChange(open) {
     if (open) {
       keys.clear();
       if (ikram) ikram.close();
       if (document.exitPointerLock) document.exitPointerLock();
+      sendPingNow(performance.now());
     }
     syncCameraSuspension();
   },
@@ -537,9 +637,26 @@ ikram = createIkram({
     const pid = occ && idx >= 0 && idx < occ.length ? occ[idx] : null;
     return pid && pid !== myId ? players.get(pid) || null : null;
   },
-  send: (payload) => net.send(payload),
+  send: (payload) => {
+    if (payload && (payload.t === 'ikram' || payload.t === 'tea')) {
+      const tur = payload.tur || 'cay';
+      const targetId = payload.hedef || payload.target;
+      if (tur === 'cay' && targetId) {
+        const receiver = players.get(targetId) || null;
+        teaFlights.spawn(
+          targetId,
+          receiver ? { x: receiver.x, y: 1.0, z: receiver.z } : null
+        );
+        recordLocalTeaFlight(targetId, performance.now());
+      }
+    }
+    net.send(payload);
+  },
   onEffect(tur, msg, _giver, receiver) {
     if (tur === 'cay') {
+      if (msg.from === myId && consumeLocalTeaFlight(msg.to, performance.now())) {
+        return;
+      }
       teaFlights.spawn(
         msg.to,
         receiver ? { x: receiver.x, y: 1.0, z: receiver.z } : null
@@ -560,8 +677,14 @@ window.addEventListener('focus', () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && joined) {
-    okeyUI.requestSync();
+  if (document.visibilityState === 'visible') {
+    const now = performance.now();
+    lastTime = now;
+    pendingPingId = null;
+    snapAllRemotePlayers(now);
+    if (joined) {
+      okeyUI.requestSync();
+    }
   }
 });
 
@@ -586,8 +709,22 @@ function syncOkeySeats() {
 }
 
 function handleServerMessage(msg) {
+  if (msg.t === 'pong') {
+    if (pendingPingId !== null && msg.id === pendingPingId) {
+      currentPingMs = Math.max(0, Math.round(performance.now() - pendingPingSentAt));
+      pendingPingId = null;
+      if (settingsPanel && settingsPanel.isOpen()) {
+        settingsPanel.sync();
+      }
+    }
+    return;
+  }
+
   if (msg.t === 'welcome') {
     const isResume = msg.resumed === true;
+    resetLastSentMove();
+    pendingPingId = null;
+    lastPingSentAt = -Infinity;
     if (isResume) {
       // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle
       myId = msg.id;
@@ -618,10 +755,13 @@ function handleServerMessage(msg) {
         }
         me.avatar.setLabel(me.name, me.teaGiven, false, false);
       }
+      sendPingNow(performance.now());
       return;
     }
 
     clearAllPlayers();
+    pendingLocalTeas.length = 0;
+    currentPingMs = null;
     okeyUI.resetOnDisconnect();
     myId = msg.id;
     const me = addPlayer({
@@ -639,10 +779,13 @@ function handleServerMessage(msg) {
     camTarget.set(me.x, 1.3, me.z);
     ui.setPlayerCount(players.size);
     syncOkeySeats();
+    sendPingNow(performance.now());
     return;
   }
 
   if (msg.t === 'state' && Array.isArray(msg.players)) {
+    const recvNow = performance.now();
+    const isHidden = document.visibilityState === 'hidden';
     seenIds.clear();
     for (let t = 0; t < tableSeatsOccupied.length; t++) {
       tableSeatsOccupied[t].fill(null);
@@ -705,6 +848,7 @@ function handleServerMessage(msg) {
             me.anim = 'sit';
           } else {
             me.anim = 'idle';
+            resetLastSentMove();
           }
         }
         me.avatar.setLabel(me.name, me.teaGiven, false, me.away);
@@ -723,18 +867,35 @@ function handleServerMessage(msg) {
         remote.yanci = yanciInfo.seat;
         remote.salon = salon;
         remote.away = Boolean(sp.away);
-        remote.anim = sp.anim || 'idle';
 
-        // Büyük sıçramalarda doğrudan konumlandır, küçük farklarda yumuşat
-        const jumpDist = Math.hypot(sp.x - remote.x, sp.z - remote.z);
-        if (jumpDist > 6.0) {
+        const remoteAnim = sp.anim || 'idle';
+        if (!remote.interp) {
+          remote.interp = createRemoteInterp({
+            x: remote.x,
+            z: remote.z,
+            ry: remote.ry,
+            anim: remote.anim,
+            t: recvNow,
+            mapLimit: MAP_LIMIT,
+          });
+        }
+        if (isHidden) {
+          remote.interp.reset(recvNow, sp.x, sp.z, sp.ry, remoteAnim);
           remote.x = sp.x;
           remote.z = sp.z;
           remote.ry = sp.ry;
+          remote.anim = remoteAnim;
+          remote.speed = 0;
+        } else {
+          const snapped = remote.interp.push(recvNow, sp.x, sp.z, sp.ry, remoteAnim);
+          if (snapped) {
+            remote.x = sp.x;
+            remote.z = sp.z;
+            remote.ry = sp.ry;
+            remote.anim = remoteAnim;
+            remote.speed = 0;
+          }
         }
-        remote.targetX = sp.x;
-        remote.targetZ = sp.z;
-        remote.targetRy = sp.ry;
       }
     }
 
@@ -791,8 +952,9 @@ function handleServerMessage(msg) {
   if (msg.t === 'punched') {
     const attacker = players.get(msg.from);
     const victim = players.get(msg.to);
+    const recvNow = performance.now();
 
-    if (attacker && attacker.id !== myId) {
+    if (attacker && (attacker.id !== myId || recvNow - lastPunchSentAt > 1500)) {
       attacker.avatar.triggerPunch();
     }
     if (victim) {
@@ -802,9 +964,13 @@ function handleServerMessage(msg) {
         victim.x = msg.x;
         victim.z = msg.z;
         resolvePlayerCollisions(victim);
+        lastSentMoveX = round3(victim.x);
+        lastSentMoveZ = round3(victim.z);
+      } else if (victim.interp) {
+        victim.interp.push(recvNow, msg.x, msg.z, victim.ry, victim.anim);
       } else {
-        victim.targetX = msg.x;
-        victim.targetZ = msg.z;
+        victim.x = msg.x;
+        victim.z = msg.z;
       }
     }
     return;
@@ -955,7 +1121,7 @@ window.addEventListener('keyup', (e) => {
 // --- Ana Oyun Döngüsü ---
 let lastTime = performance.now();
 
-function updateLocalMovement(me, dt) {
+function updateLocalMovement(me, dt, now) {
   if (me.seat !== null || me.salon !== null || me.yanci !== null) {
     me.anim = 'sit';
     me.speed = 0;
@@ -1007,15 +1173,27 @@ function updateLocalMovement(me, dt) {
     me.speed = 0;
   }
 
-  // ~15 Hz konum bildirimi
-  moveSendAccum += dt;
-  if (moveSendAccum >= 1 / 15) {
-    moveSendAccum = 0;
+  // ~24-25 Hz konum bildirimi (hareketsizken gereksiz tekrar göndermez, 30/sn sınırında pay bırakır)
+  const rx = round3(me.x);
+  const rz = round3(me.z);
+  const rry = round3(me.ry);
+  const changed =
+    rx !== lastSentMoveX ||
+    rz !== lastSentMoveZ ||
+    rry !== lastSentMoveRy ||
+    me.anim !== lastSentMoveAnim;
+
+  if (changed && now - lastMoveSentAt >= MOVE_SEND_INTERVAL_MS) {
+    lastMoveSentAt = now;
+    lastSentMoveX = rx;
+    lastSentMoveZ = rz;
+    lastSentMoveRy = rry;
+    lastSentMoveAnim = me.anim;
     net.send({
       t: 'move',
-      x: round3(me.x),
-      z: round3(me.z),
-      ry: round3(me.ry),
+      x: rx,
+      z: rz,
+      ry: rry,
       anim: me.anim,
     });
   }
@@ -1360,8 +1538,16 @@ function updateCamera(me, dt) {
 
 function animate(now) {
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  const rawDtMs = now - lastTime;
+  const dt = Math.min(0.05, Math.max(0, rawDtMs / 1000));
   lastTime = now;
+
+  if (rawDtMs > BG_FRAME_GAP_MS) {
+    pendingPingId = null;
+    snapAllRemotePlayers(now);
+  }
+
+  updatePingLoop(now);
 
   const me = myId ? players.get(myId) : null;
   const isStanding = Boolean(
@@ -1371,19 +1557,20 @@ function animate(now) {
   syncCameraSuspension();
 
   if (me) {
-    updateLocalMovement(me, dt);
+    updateLocalMovement(me, dt, now);
   }
 
-  // Tüm oyuncuların konum, interpolasyon ve prosedürel animasyonlarını güncelle
-  const remoteAlpha = 1 - Math.exp(-14 * dt);
+  // Tüm oyuncuların konum, zaman damgalı ara değerleme ve prosedürel animasyonlarını güncelle
   for (const p of players.values()) {
-    if (p.id !== myId) {
-      const prevX = p.x;
-      const prevZ = p.z;
-      p.x += (p.targetX - p.x) * remoteAlpha;
-      p.z += (p.targetZ - p.z) * remoteAlpha;
-      p.ry = lerpAngle(p.ry, p.targetRy, remoteAlpha);
-      p.speed = dt > 0 ? Math.hypot(p.x - prevX, p.z - prevZ) / dt : 0;
+    if (p.id !== myId && p.interp) {
+      const pose = p.interp.sample(now);
+      if (pose) {
+        p.x = pose.x;
+        p.z = pose.z;
+        p.ry = pose.ry;
+        p.anim = pose.anim;
+        p.speed = pose.speed;
+      }
     }
 
     p.avatar.group.position.set(p.x, 0, p.z);

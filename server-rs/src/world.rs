@@ -22,7 +22,7 @@ use crate::protocol::{
 };
 
 pub const MAP_LIMIT: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_LIMIT)
-pub const TICK_MS: u64 = 67; // Math.round(1000 / 15) ≈ 15 Hz
+pub const TICK_MS: u64 = 40; // 1000 / 25 = 25 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
 pub const MAX_PLAYERS: usize = 64;
@@ -5177,5 +5177,15 @@ mod tests {
             .find(|m| m["t"] == "okey_durum" && m["masa"] == 1)
             .expect("remove_player sonrası kaldırılan yancıya izleyici teslimatı gelmeli");
         assert_eq!(spec_t1["rol"], "izleyici");
+    }
+
+    #[test]
+    fn tick_ve_mesaj_siniri_tutarli() {
+        assert_eq!(TICK_MS, 40);
+        let tick_hz = 1000 / TICK_MS as usize;
+        assert_eq!(tick_hz, 25);
+        // 25 Hz hareket bildirimi MAX_MSG_PER_SEC içinde ikram/okey/ping mesajlarına yer bırakmalı
+        assert!(tick_hz < MAX_MSG_PER_SEC);
+        assert!(MAX_MSG_PER_SEC - tick_hz >= 5);
     }
 }

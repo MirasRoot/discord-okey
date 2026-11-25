@@ -25,7 +25,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::discord::{DiscordClient, DiscordConfig, DiscordError, ParticipantsFetch};
 use crate::okey::OkeyTiming;
-use crate::protocol::{parse_client_msg, ClientMsg, JoinHataMsg};
+use crate::protocol::{parse_client_msg, ClientMsg, JoinHataMsg, PongMsg};
 use crate::world::{
     Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, PARTICIPANT_MISSING_CONFIRM, SEAT_COUNT,
     TABLE_COUNT, TICK_MS,
@@ -37,6 +37,7 @@ const CLIENT_CHANNEL_CAP: usize = 256;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
+const CLIENT_PING_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 const WEB_ROOM_KEY: &str = "web";
 const MAX_ROOMS: usize = 64;
@@ -268,6 +269,7 @@ struct AppState {
     participant_missing_confirm: Duration,
     client_ip_header: Option<HeaderName>,
     token_body_timeout: Duration,
+    client_ping_min_interval: Duration,
     web_mode: bool,
 }
 
@@ -286,6 +288,7 @@ impl AppState {
             participant_missing_confirm: PARTICIPANT_MISSING_CONFIRM,
             client_ip_header: None,
             token_body_timeout: TOKEN_BODY_TIMEOUT,
+            client_ping_min_interval: CLIENT_PING_MIN_INTERVAL,
             web_mode: true,
         }
     }
@@ -331,7 +334,7 @@ async fn main() {
     state.client_ip_header = client_ip_header_from_env();
     state.web_mode = web_mode;
 
-    // 15 Hz durum yayını, away süre aşımı, boş Discord odalarını ve IP hız sınırlarını temizleme görevi
+    // 25 Hz durum yayını, away süre aşımı, boş Discord odalarını ve IP hız sınırlarını temizleme görevi
     let tick_rooms = Arc::clone(&rooms);
     let tick_ip_limiter = Arc::clone(&state.ip_limiter);
     let tick_bad_body_limiter = Arc::clone(&state.token_bad_body_limiter);
@@ -340,6 +343,7 @@ async fn main() {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(TICK_MS));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut prune_ticks: u32 = 0;
         loop {
             ticker.tick().await;
             let now = Instant::now();
@@ -347,11 +351,14 @@ async fn main() {
             for d in deliveries {
                 deliver(d);
             }
-            tick_ip_limiter.lock().await.prune_expired(now);
-            tick_bad_body_limiter.lock().await.prune_expired(now);
-            {
-                let mut checks = tick_participant_checks.lock().await;
-                prune_participant_checks(&mut checks, now, tick_participant_interval);
+            prune_ticks = prune_ticks.wrapping_add(1);
+            if prune_ticks % 25 == 0 {
+                tick_ip_limiter.lock().await.prune_expired(now);
+                tick_bad_body_limiter.lock().await.prune_expired(now);
+                {
+                    let mut checks = tick_participant_checks.lock().await;
+                    prune_participant_checks(&mut checks, now, tick_participant_interval);
+                }
             }
         }
     });
@@ -649,6 +656,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     let mut player_id: Option<String> = None;
     let mut flush_writer = false;
     let mut msg_times: VecDeque<Instant> = VecDeque::with_capacity(MAX_MSG_PER_SEC);
+    let mut last_client_ping_at: Option<Instant> = None;
     // Bağlantıdan sonra 10 sn içinde join gelmezse soket kapatılır
     let join_deadline = tokio::time::Instant::now() + JOIN_TIMEOUT;
     // 30 sn boyunca hiç mesaj gelmezse okuma zaman aşımıyla kapatılır
@@ -847,6 +855,20 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                             deliver(d);
                         }
                     }
+                    ClientMsg::Ping { id } => {
+                        if player_id.is_none() {
+                            continue;
+                        }
+                        let allowed = last_client_ping_at.map_or(true, |prev| {
+                            now.saturating_duration_since(prev) >= state.client_ping_min_interval
+                        });
+                        if allowed {
+                            last_client_ping_at = Some(now);
+                            if let Ok(raw) = serde_json::to_string(&PongMsg { t: "pong", id }) {
+                                let _ = tx.try_send(raw);
+                            }
+                        }
+                    }
                     other => {
                         let (Some(world_arc), Some(pid)) =
                             (room_world.as_ref(), player_id.as_deref())
@@ -859,7 +881,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                 (false, false, Vec::new())
                             } else {
                                 match other {
-                                    ClientMsg::Join { .. } => unreachable!(),
+                                    ClientMsg::Join { .. } | ClientMsg::Ping { .. } => {
+                                        unreachable!()
+                                    }
                                     ClientMsg::Move { x, z, ry, anim } => {
                                         world.handle_move(pid, x, z, ry, anim, now);
                                         (true, false, Vec::new())
@@ -3101,5 +3125,105 @@ mod tests {
             let (_s5, _b5, pid5) = join_ws_discord(addr, "tok_u5", "inst-join-ok").await;
             assert!(!pid5.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn ws_ping_pong_hiz_siniri_ve_join_sarti() {
+        assert_eq!(CLIENT_PING_MIN_INTERVAL, Duration::from_millis(500));
+
+        let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), None);
+        state.client_ping_min_interval = Duration::from_millis(100);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (mut stream, mut buf) = ws_connect(addr).await;
+
+        // Join öncesi ping yok sayılır (pong dönmez)
+        ws_send_text(&mut stream, r#"{"t":"ping","id":1}"#).await;
+        ws_send_text(&mut stream, r#"{"t":"join","name":"Pinger"}"#).await;
+        let (opcode, raw) = ws_read_frame(&mut stream, &mut buf)
+            .await
+            .expect("ilk yanıt welcome bekleniyordu");
+        assert_eq!(opcode, 0x1);
+        let first: Value = serde_json::from_slice(&raw).expect("welcome JSON");
+        assert_eq!(first["t"], "welcome");
+
+        // Join sonrası geçerli ping -> aynı id ile pong
+        ws_send_text(&mut stream, r#"{"t":"ping","id":42}"#).await;
+        let pong1 = ws_read_until_type(&mut stream, &mut buf, "pong").await;
+        assert_eq!(pong1["id"], 42);
+
+        // Aralık dolmadan ikinci ping yok sayılır; aralık sonrası yeni ping kabul edilir
+        ws_send_text(&mut stream, r#"{"t":"ping","id":43}"#).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        ws_send_text(&mut stream, r#"{"t":"ping","id":44}"#).await;
+        let pong2 = ws_read_until_type(&mut stream, &mut buf, "pong").await;
+        assert_eq!(pong2["id"], 44);
+    }
+
+    #[tokio::test]
+    async fn ws_25hz_move_ve_eylem_mesajlari_limiti_asmaz() {
+        assert_eq!(TICK_MS, 40);
+        assert_eq!(MAX_MSG_PER_SEC, 30);
+
+        let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), None);
+        state.client_ping_min_interval = Duration::from_millis(80);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let (mut stream, mut buf) = ws_connect(addr).await;
+        ws_send_text(&mut stream, r#"{"t":"join","name":"Kosucu"}"#).await;
+        let _welcome = ws_read_until_type(&mut stream, &mut buf, "welcome").await;
+        let _state = ws_read_until_type(&mut stream, &mut buf, "state").await;
+
+        // 1 join + 25 move + 1 ping = 27 <= MAX_MSG_PER_SEC (30): ping hâlâ yanıtlanmalı
+        for i in 0..25 {
+            let x = (i as f64) * 0.05;
+            ws_send_text(
+                &mut stream,
+                &format!(r#"{{"t":"move","x":{x:.3},"z":9.0,"ry":0.0,"anim":"walk"}}"#),
+            )
+            .await;
+        }
+        ws_send_text(&mut stream, r#"{"t":"ping","id":99}"#).await;
+        let pong = ws_read_until_type(&mut stream, &mut buf, "pong").await;
+        assert_eq!(pong["id"], 99);
+
+        // 3 move daha -> toplam 30/sn sınırına ulaşılır; sonraki ping (31.) hız sınırından düşer
+        for i in 0..3 {
+            let x = 1.5 + (i as f64) * 0.05;
+            ws_send_text(
+                &mut stream,
+                &format!(r#"{{"t":"move","x":{x:.3},"z":9.0,"ry":0.0,"anim":"walk"}}"#),
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ws_send_text(&mut stream, r#"{"t":"ping","id":100}"#).await;
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(120),
+            ws_read_until_type(&mut stream, &mut buf, "pong"),
+        )
+        .await;
+        assert!(
+            dropped.is_err(),
+            "MAX_MSG_PER_SEC aşıldığında ek ping yok sayılmalıydı"
+        );
     }
 }
