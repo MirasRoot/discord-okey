@@ -1677,7 +1677,8 @@ impl World {
     }
 
     /// Oyuncunun kendi ıstakasındaki bir taşı ters çevirmesi / geri çevirmesi (yüzü kapalı).
-    /// Yalnız o oyuncunun elindeki taş için kabul edilir; kural etkisi yoktur, yalnız yancıya yansır.
+    /// Yalnız o oyuncunun elindeki taş için kabul edilir; kural etkisi yoktur.
+    /// Kapalı taş durumu yalnız çeviren oyuncuya (onay) ve o oyuncuyu izleyen yancıya gider.
     pub fn handle_tas_cevir(
         &mut self,
         player_id: &str,
@@ -1718,27 +1719,54 @@ impl World {
             seat
         };
 
-        let Some((izlenen, ref yanci_pid)) = self.tables[masa].yanci else {
-            return Vec::new();
-        };
-        if izlenen != seat {
-            return Vec::new();
-        }
-        let Some(yanci_tx) = self
-            .players
-            .get(yanci_pid)
-            .and_then(|p| p.tx.as_ref().cloned())
-        else {
-            return Vec::new();
-        };
         let Some(session) = self.tables[masa].okey.as_ref() else {
             return Vec::new();
         };
         let defter = session.build_defter();
         let sunucu_ms = current_unix_ms();
-        Self::build_yanci_okey_delivery(masa, session, izlenen, &defter, now, sunucu_ms, yanci_tx)
-            .into_iter()
-            .collect()
+        let mut deliveries = Vec::with_capacity(2);
+
+        if let Some(player_tx) = self
+            .players
+            .get(player_id)
+            .and_then(|p| p.tx.as_ref().cloned())
+        {
+            if let Some(d) = Self::build_player_okey_delivery(
+                masa,
+                session,
+                seat,
+                &defter,
+                now,
+                sunucu_ms,
+                player_tx,
+            ) {
+                deliveries.push(d);
+            }
+        }
+
+        if let Some((izlenen, ref yanci_pid)) = self.tables[masa].yanci {
+            if izlenen == seat {
+                if let Some(yanci_tx) = self
+                    .players
+                    .get(yanci_pid)
+                    .and_then(|p| p.tx.as_ref().cloned())
+                {
+                    if let Some(d) = Self::build_yanci_okey_delivery(
+                        masa,
+                        session,
+                        izlenen,
+                        &defter,
+                        now,
+                        sunucu_ms,
+                        yanci_tx,
+                    ) {
+                        deliveries.push(d);
+                    }
+                }
+            }
+        }
+
+        deliveries
     }
 
     pub fn handle_okey_hazir(
@@ -4825,17 +4853,23 @@ mod tests {
             drain_json(rx);
         }
 
-        // İlk sıradaki oyuncunun (22 taşlı) yanına yancı otursun
+        // İlk sıradaki oyuncunun (22 taşlı) yanına yancı otursun; ayrıca ayakta bir izleyici olsun
         let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
         let diger_koltuk = (sira + 1) % OYUNCU_SAYISI;
         let kendi_tas = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][0].id;
         let baska_tas = world.tables[0].okey.as_ref().unwrap().el.eller()[diger_koltuk][0].id;
 
+        let (_izleyici_id, mut izleyici_rx) = join_plain(&mut world, "IzleyiciT", now);
         let (yanci_id, mut yanci_rx) = join_plain(&mut world, "YanciT", now);
         let y_def = world.tables[0].yanci_seats[sira];
         place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
         dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, sira, now));
+        // handle_yanci_otur tüm oyunculara state yayını yaptığı için kanalları temizle
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
         drain_json(&mut yanci_rx);
+        drain_json(&mut izleyici_rx);
 
         // Başka oyuncunun taşını çevirme reddedilir
         let bad = world.handle_tas_cevir(&pids[sira], Some(0), baska_tas, true, now);
@@ -4846,29 +4880,82 @@ mod tests {
         let y_bad = world.handle_tas_cevir(&yanci_id, Some(0), kendi_tas, true, now);
         assert!(y_bad.is_empty());
 
-        // Oyuncu kendi taşını ters çevirir -> yalnız yancıya kapali_taslar yansır
+        // Oyuncu kendi taşını ters çevirir -> yalnız kendisine (onay) ve onu izleyen yancıya gider
         let flip_on = world.handle_tas_cevir(&pids[sira], Some(0), kendi_tas, true, now);
-        assert_eq!(flip_on.len(), 1);
+        assert_eq!(flip_on.len(), 2);
         dispatch_deliveries(flip_on);
-        for rx in &mut rxs {
-            assert!(drain_json(rx).is_empty(), "diğer oyunculara bilgi gitmemeli");
+        for (seat, rx) in rxs.iter_mut().enumerate() {
+            let msgs = drain_json(rx);
+            if seat == sira {
+                assert_eq!(msgs.len(), 1, "çeviren oyuncuya onay gitmeli");
+                assert_eq!(msgs[0]["t"], "okey_durum");
+                assert_eq!(msgs[0]["rol"], "oyuncu");
+                assert_eq!(msgs[0]["kapali_taslar"], serde_json::json!([kendi_tas.0]));
+            } else {
+                assert!(msgs.is_empty(), "diğer oyunculara bilgi gitmemeli");
+            }
         }
+        assert!(
+            drain_json(&mut izleyici_rx).is_empty(),
+            "izleyicilere bilgi gitmemeli"
+        );
         let y_msgs = drain_json(&mut yanci_rx);
         assert_eq!(y_msgs.len(), 1);
+        assert_eq!(y_msgs[0]["t"], "okey_durum");
         assert_eq!(y_msgs[0]["rol"], "yanci");
-        assert_eq!(y_msgs[0]["gorunum"]["kapali_taslar"], serde_json::json!([kendi_tas.0]));
+        assert_eq!(
+            y_msgs[0]["gorunum"]["kapali_taslar"],
+            serde_json::json!([kendi_tas.0])
+        );
 
-        // Geri çevirir -> kapali_taslar boşalır
+        // Geri çevirir -> çeviren oyuncu ve yancıda kapali_taslar boşalır; diğerlerine gitmez
         let flip_off = world.handle_tas_cevir(&pids[sira], Some(0), kendi_tas, false, now);
+        assert_eq!(flip_off.len(), 2);
         dispatch_deliveries(flip_off);
+        for (seat, rx) in rxs.iter_mut().enumerate() {
+            let msgs = drain_json(rx);
+            if seat == sira {
+                assert_eq!(msgs.len(), 1);
+                assert_eq!(msgs[0]["kapali_taslar"], serde_json::json!([]));
+            } else {
+                assert!(msgs.is_empty(), "diğer oyunculara bilgi gitmemeli");
+            }
+        }
+        assert!(drain_json(&mut izleyici_rx).is_empty());
         let y_msgs2 = drain_json(&mut yanci_rx);
+        assert_eq!(y_msgs2.len(), 1);
         assert_eq!(y_msgs2[0]["gorunum"]["kapali_taslar"], serde_json::json!([]));
+
+        // Yancısı olmayan başka bir oyuncu kendi taşını çevirir -> yalnız kendisine onay gider
+        let other_flip = world.handle_tas_cevir(&pids[diger_koltuk], Some(0), baska_tas, true, now);
+        assert_eq!(other_flip.len(), 1);
+        dispatch_deliveries(other_flip);
+        for (seat, rx) in rxs.iter_mut().enumerate() {
+            let msgs = drain_json(rx);
+            if seat == diger_koltuk {
+                assert_eq!(msgs.len(), 1);
+                assert_eq!(msgs[0]["kapali_taslar"], serde_json::json!([baska_tas.0]));
+            } else {
+                assert!(msgs.is_empty(), "diğer oyunculara bilgi gitmemeli");
+            }
+        }
+        assert!(
+            drain_json(&mut yanci_rx).is_empty(),
+            "başka oyuncuyu izleyen yancıya bilgi gitmemeli"
+        );
+        assert!(drain_json(&mut izleyici_rx).is_empty());
 
         // Ters çevrilmiş taş normal hamleyle atılabilir (kural etkisi yok) ve kümeden silinir
         dispatch_deliveries(world.handle_tas_cevir(&pids[sira], Some(0), kendi_tas, true, now));
+        drain_json(&mut rxs[sira]);
         drain_json(&mut yanci_rx);
         dispatch_deliveries(world.handle_okey_hamle(&pids[sira], Hamle::At { tas: kendi_tas }, now));
         assert!(world.tables[0].okey.as_ref().unwrap().kapali_taslar[sira].is_empty());
+        let after_at_player = drain_json(&mut rxs[sira]);
+        assert_eq!(
+            after_at_player.last().expect("güncel oyuncu durumu")["kapali_taslar"],
+            serde_json::json!([])
+        );
         let after_at = drain_json(&mut yanci_rx);
         assert_eq!(
             after_at.last().expect("güncel yancı durumu")["gorunum"]["kapali_taslar"],

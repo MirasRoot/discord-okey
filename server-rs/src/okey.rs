@@ -179,7 +179,6 @@ pub struct OkeyDurumOyuncuMsg<'a> {
     pub takimli: bool,
     pub rol: &'static str,
     pub gorunum: OyuncuGorunumu,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kapali_taslar: Vec<TasId>,
     pub defter: &'a DefterSnapshot,
     pub sira_bitis_ms: Option<u64>,
