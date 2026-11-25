@@ -1004,6 +1004,32 @@
       #hint-bar.hidden {
         display: none;
       }
+    
+      /* Gemini dokulari: pirinc dugmeler + cini seritler (11-25) */
+      .okey-btn:not(.okey-btn-primary):not(.okey-btn-danger):not(.okey-btn-gold) {
+        background:
+          linear-gradient(180deg, rgba(70, 44, 20, 0.72), rgba(38, 24, 12, 0.82)),
+          url('./src/assets/ui/brass.webp') center / 160px repeat,
+          linear-gradient(180deg, #5b3a22, #3a2414);
+      }
+      .okey-hud-top::after,
+      .okey-modal-card::before,
+      .okey-roundend-card::before {
+        content: '';
+        position: absolute;
+        left: 10px;
+        right: 10px;
+        height: 6px;
+        background: url('./src/assets/ui/cini.webp') center / 28px repeat-x;
+        border-radius: 3px;
+        opacity: 0.9;
+        pointer-events: none;
+      }
+      .okey-hud-top::after { bottom: -4px; }
+      .okey-modal-card::before,
+      .okey-roundend-card::before { top: 4px; }
+      .okey-modal-card,
+      .okey-roundend-card { position: relative; }
     </style>
   </head>
   <body>
