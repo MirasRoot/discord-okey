@@ -27,7 +27,7 @@ export function createUI({ onJoin, discordMode = false }) {
   } else {
     // Kayıtlı ismi localStorage'dan oku (try/catch ile güvenli)
     try {
-      const saved = localStorage.getItem(NAME_STORAGE_KEY);
+      const saved = sessionStorage.getItem(NAME_STORAGE_KEY);
       if (saved) nameInput.value = saved.slice(0, 20);
     } catch {
       // Depolama engelliyse sessizce devam et
@@ -44,7 +44,7 @@ export function createUI({ onJoin, discordMode = false }) {
     e.preventDefault();
     const rawName = nameInput.value.trim().slice(0, 20);
     try {
-      localStorage.setItem(NAME_STORAGE_KEY, rawName);
+      sessionStorage.setItem(NAME_STORAGE_KEY, rawName);
     } catch {
       // Depolama yazılamazsa yok say
     }

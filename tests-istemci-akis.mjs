@@ -38,6 +38,8 @@ import {
   loadSettings,
   sanitizeSettings,
 } from './client/src/settings.js';
+import { LOUNGE_SEATS, OKEY_TABLES } from './client/src/constants.js';
+import { intersectRayOrientedBox, pickCrosshairTarget } from './client/src/hedef.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -632,6 +634,274 @@ test('satır sonu blok değer hesabında da blokları böler', () => {
     blocks: [],
     total: 0,
   });
+});
+
+// --- 9) Crosshair hedef seçimi (ray -> hedef) ---
+test('crosshair ışını menzildeki oyuncuyu yumruk ve ikram bayraklarıyla seçer', () => {
+  const me = { id: 'p1', x: 0, z: 0 };
+  const closeStanding = { id: 'p2', x: 0, z: -1.5, seat: null, salon: null, yanci: null, away: false };
+  const midStanding = { id: 'p3', x: 0, z: -2.6, seat: null, salon: null, yanci: null, away: false };
+  const seated = { id: 'p4', x: 0, z: -1.6, seat: 0, salon: null, yanci: null, away: false };
+  const awayPlayer = { id: 'p5', x: 0, z: -1.2, seat: null, salon: null, yanci: null, away: true };
+
+  // 1.5 m ayakta -> hem çay hem yumruk
+  const hitClose = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.2, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, closeStanding],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hitClose?.kind, 'player');
+  assert.equal(hitClose.player.id, 'p2');
+  assert.equal(hitClose.canTea, true);
+  assert.equal(hitClose.canPunch, true);
+
+  // 2.6 m ayakta -> TEA_RANGE (3.0) içi, PUNCH_RANGE (2.0) dışı
+  const hitMid = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.2, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, midStanding],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hitMid?.kind, 'player');
+  assert.equal(hitMid.player.id, 'p3');
+  assert.equal(hitMid.canTea, true);
+  assert.equal(hitMid.canPunch, false);
+
+  // Oturan oyuncuya çay verilebilir ama yumruk atılamaz
+  const hitSeated = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.0, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, seated],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hitSeated?.kind, 'player');
+  assert.equal(hitSeated.canTea, true);
+  assert.equal(hitSeated.canPunch, false);
+
+  // Uzakta (away) oyuncu hedef alınmaz
+  const hitAway = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.2, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, awayPlayer],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hitAway, null);
+});
+
+test('menzil dışındaki hedefe veya boşluğa bakınca en yakına düşmez', () => {
+  const me = { id: 'p1', x: 0, z: 0 };
+  const nearbyLeft = { id: 'p2', x: -1.1, z: 0, seat: null, salon: null, yanci: null, away: false };
+  const farAhead = { id: 'p3', x: 0, z: -4.5, seat: null, salon: null, yanci: null, away: false };
+
+  // Uzak oyuncuya bakarken yandaki yakın oyuncuya düşmemeli
+  const resFarPlayer = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.2, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, nearbyLeft, farAhead],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(resFarPlayer, null);
+
+  // Boşluğa bakarken yakındaki oyuncu veya koltuk seçilmemeli
+  const nearSeat = { id: 0, x: 2.0, z: 0, seats: [{ tableId: 0, index: 0, x: 1.0, z: 0, ry: 0 }] };
+  const resEmpty = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.2, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, nearbyLeft],
+    tables: [nearSeat],
+    tableSeatsOccupied: [[null]],
+    loungeSeats: [],
+  });
+  assert.equal(resEmpty, null);
+
+  // Uzaktaki sandalyeye bakarken yakındaki diğer sandalyeye düşmemeli
+  const tables = [
+    {
+      id: 0,
+      x: 0,
+      z: -6,
+      seats: [
+        { tableId: 0, index: 0, x: -1.0, z: 0, ry: 0 },
+        { tableId: 0, index: 1, x: 0, z: -4.0, ry: 0 },
+      ],
+    },
+  ];
+  const resFarSeat = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 0.6, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me],
+    tables,
+    tableSeatsOccupied: [[null, null]],
+    loungeSeats: [],
+  });
+  assert.equal(resFarSeat, null);
+});
+
+test('ışın hattında ilk isabet eden hedef kazanır (oyuncu vs sandalye)', () => {
+  const me = { id: 'p1', x: 0, z: 0 };
+  const tables = [
+    {
+      id: 0,
+      x: 0,
+      z: -4,
+      seats: [{ tableId: 0, index: 0, x: 0, z: -2.0, ry: 0 }],
+    },
+  ];
+
+  // Oyuncu sandalyenin önündeyse oyuncu seçilir
+  const playerFront = { id: 'p2', x: 0, z: -1.1, seat: null, salon: null, yanci: null, away: false };
+  const hit1 = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 0.7, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, playerFront],
+    tables,
+    tableSeatsOccupied: [[null]],
+    loungeSeats: [],
+  });
+  assert.equal(hit1?.kind, 'player');
+  assert.equal(hit1.player.id, 'p2');
+
+  // Sandalye oyuncunun önündeyse sandalye seçilir
+  const playerBehind = { id: 'p3', x: 0, z: -2.8, seat: null, salon: null, yanci: null, away: false };
+  const hit2 = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 0.7, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, playerBehind],
+    tables,
+    tableSeatsOccupied: [[null]],
+    loungeSeats: [],
+  });
+  assert.equal(hit2?.kind, 'seat');
+  assert.equal(hit2.tableId, 0);
+  assert.equal(hit2.index, 0);
+  assert.equal(hit2.canSit, true);
+});
+
+test('okey koltuğu, yancı taburesi, açılı salon koltuğu ve aktif masa doğru seçilir', () => {
+  const tbl0 = OKEY_TABLES[0];
+  const s0 = tbl0.seats[0];
+  const occ = [[null, null, null, null], [null, null, null, null]];
+
+  // Boş okey koltuğu
+  const meNearSeat = { id: 'p1', x: s0.x, z: s0.z - 1.5 };
+  const hitSeat = pickCrosshairTarget({
+    rayOrigin: { x: meNearSeat.x, y: 0.7, z: meNearSeat.z },
+    rayDir: { x: 0, y: 0, z: 1 },
+    me: meNearSeat,
+    players: [meNearSeat],
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: occ,
+    tableYanciOccupied: [null, null],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: new Array(LOUNGE_SEATS.length).fill(null),
+  });
+  assert.equal(hitSeat?.kind, 'seat');
+  assert.equal(hitSeat.tableId, 0);
+  assert.equal(hitSeat.index, 0);
+
+  // Dolu okey koltuğu seçilmez; yanındaki yancı taburesi seçilir
+  const ys0 = tbl0.yanciSeats[0];
+  const meNearYanci = { id: 'p1', x: ys0.x, z: ys0.z - 1.2 };
+  const hitYanci = pickCrosshairTarget({
+    rayOrigin: { x: meNearYanci.x, y: 0.35, z: meNearYanci.z },
+    rayDir: { x: 0, y: 0, z: 1 },
+    me: meNearYanci,
+    players: [meNearYanci],
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [['p2', null, null, null], [null, null, null, null]],
+    tableYanciOccupied: [null, null],
+    loungeSeats: [],
+  });
+  assert.equal(hitYanci?.kind, 'yanci');
+  assert.equal(hitYanci.tableId, 0);
+  assert.equal(hitYanci.index, 0);
+  assert.equal(hitYanci.canSit, true);
+
+  // Açılı TV kanepesi salon koltuğu (LOUNGE_SEATS[4], ry = 2.79)
+  const tvSeat = LOUNGE_SEATS[4];
+  const meNearTv = { id: 'p1', x: tvSeat.standX, z: tvSeat.standZ };
+  const toSeat = { x: tvSeat.x - meNearTv.x, y: 0.5 - 1.2, z: tvSeat.z - meNearTv.z };
+  const hitSalon = pickCrosshairTarget({
+    rayOrigin: { x: meNearTv.x, y: 1.2, z: meNearTv.z },
+    rayDir: toSeat,
+    me: meNearTv,
+    players: [meNearTv],
+    tables: [],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: new Array(LOUNGE_SEATS.length).fill(null),
+  });
+  assert.equal(hitSalon?.kind, 'salon');
+  assert.equal(hitSalon.index, 4);
+  assert.equal(hitSalon.canSit, true);
+
+  // Dolu salon koltuğu seçilmez
+  const loungeOcc = new Array(LOUNGE_SEATS.length).fill(null);
+  loungeOcc[4] = 'p9';
+  const hitSalonOcc = pickCrosshairTarget({
+    rayOrigin: { x: meNearTv.x, y: 1.2, z: meNearTv.z },
+    rayDir: toSeat,
+    me: meNearTv,
+    players: [meNearTv],
+    tables: [],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: loungeOcc,
+  });
+  assert.equal(hitSalonOcc, null);
+
+  // Aktif okey masası izleme hedefi (WATCH_RANGE = 4.2)
+  const meNearTbl = { id: 'p1', x: tbl0.x, z: tbl0.z - 3.2 };
+  const hitWatch = pickCrosshairTarget({
+    rayOrigin: { x: meNearTbl.x, y: 1.4, z: meNearTbl.z },
+    rayDir: { x: 0, y: -0.25, z: 1 },
+    me: meNearTbl,
+    players: [meNearTbl],
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [['p2', 'p3', 'p4', 'p5'], [null, null, null, null]],
+    tableYanciOccupied: [{ id: 'p6', seat: 0 }, null],
+    loungeSeats: [],
+    hasActiveGame: (ti) => ti === 0,
+  });
+  assert.equal(hitWatch?.kind, 'watch');
+  assert.equal(hitWatch.tableId, 0);
+  assert.equal(hitWatch.canWatch, true);
+});
+
+test('omuz kamerası gerideyken oyuncunun arkasındaki hedefleri yok sayar', () => {
+  const me = { id: 'p1', x: 0, z: 0 };
+  const behindMe = { id: 'p2', x: 0.45, z: 3.0, seat: null, salon: null, yanci: null, away: false };
+  const aheadOfMe = { id: 'p3', x: 0.45, z: -1.8, seat: null, salon: null, yanci: null, away: false };
+
+  // Kamera oyuncunun 6 m arkasında ve +0.45 m sağ omzunda, -Z yönüne bakıyor
+  const hit = pickCrosshairTarget({
+    rayOrigin: { x: 0.45, y: 1.5, z: 6.0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me,
+    players: [me, behindMe, aheadOfMe],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hit?.kind, 'player');
+  assert.equal(hit.player.id, 'p3');
+
+  // Dönmüş OBB doğrudan testi (45° dönmüş dar kutu)
+  const rotBox = { x: 0, z: -2, ry: Math.PI / 4, halfW: 0.5, halfD: 0.1, minY: 0, maxY: 1 };
+  const tHit = intersectRayOrientedBox({ x: 0, y: 0.5, z: 0 }, { x: 0, y: 0, z: -1 }, rotBox, 0);
+  assert.ok(tHit !== null && tHit > 1.8 && tHit < 2.0);
 });
 
 console.log(`OK (${passed} test geçti)`);

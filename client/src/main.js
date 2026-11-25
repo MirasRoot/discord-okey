@@ -4,6 +4,7 @@ import { createAvatar } from './avatar.js';
 import { createCameraControls } from './camera-controls.js';
 import { INTERACT, LOUNGE_SEATS, MAP_LIMIT, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
+import { createTargetHighlight, pickCrosshairTarget } from './hedef.js';
 import { createIkram } from './ikram.js';
 import { createRemoteInterp, lerpAngle } from './interp.js';
 import { createNetClient } from './net.js';
@@ -61,8 +62,6 @@ const tableSeatsOccupied = OKEY_TABLES.map(() => [null, null, null, null]);
 const tableYanciOccupied = OKEY_TABLES.map(() => null); // masa başına en fazla 1 yancı: { id, seat, name } | null
 // Salon oturma yerleri (okey dışı): dizin -> oyuncu id
 const loungeOccupied = LOUNGE_SEATS.map(() => null);
-// En yakın boş yer aramasında her karede nesne üretmemek için hazır hedefler
-const LOUNGE_TARGETS = LOUNGE_SEATS.map((s) => ({ kind: 'salon', index: s.index, x: s.x, z: s.z }));
 const seenIds = new Set();
 
 const MOVE_SEND_INTERVAL_MS = 40; // 25 Hz birikimli konum gönderimi (30/sn sınırında ikram/okey/ping için pay bırakır)
@@ -171,14 +170,10 @@ function updatePingLoop(now) {
   }
 }
 
-// Mevcut etkileşim hedefleri (her karede güncellenir)
-let nearestPlayer = null;
-let nearestPlayerDist = Infinity;
-let nearestEmptySeat = null;
-let nearestSeatDist = Infinity;
-let nearestWatchTableId = null;
-let ePrefersSit = false;
-let ePrefersWatch = false;
+// Mevcut crosshair etkileşim hedefi (ayaktayken her karede güncellenir)
+let aimedTarget = null;
+const aimRayDir = new THREE.Vector3();
+const targetHighlight = createTargetHighlight(scene);
 
 // --- Kamera ve Giriş Kontrolleri ---
 const inDiscord = isInDiscord();
@@ -220,13 +215,31 @@ let adminPanel = null;
 let settingsPanel = null;
 let ikram = null;
 
+const POINTER_UNLOCK_ESC_GUARD_MS = 50;
+let wasPointerLocked = document.pointerLockElement === renderer.domElement;
+let ignoreNextPointerUnlock = false;
+let settingsOpenedByUnlockAt = -Infinity;
+
+function isPlayerStanding(me) {
+  return Boolean(
+    joined &&
+      me &&
+      me.seat === null &&
+      me.salon === null &&
+      me.yanci === null &&
+      !okeyUI.isSpectating()
+  );
+}
+
 function syncCameraSuspension() {
   const uiOpen = Boolean(
     (settingsPanel && settingsPanel.isOpen()) || (ikram && ikram.isOpen())
   );
+  if (uiOpen && document.pointerLockElement === renderer.domElement) {
+    ignoreNextPointerUnlock = true;
+  }
   cameraControls.setSuspended(uiOpen);
 }
-
 
 const cameraControls = createCameraControls({
   domElement: renderer.domElement,
@@ -240,6 +253,41 @@ const cameraControls = createCameraControls({
     parallaxX = px;
     parallaxY = py;
   },
+});
+
+// Tek ESC: fare kilidi kullanıcı tarafından (ESC) bırakıldığında ayarlar panelini otomatik aç.
+// Kodun kendisi kilidi bıraktığında (oturma, menü açma) veya pencere odak kaybettiğinde açılmaz.
+document.addEventListener('pointerlockchange', () => {
+  const nowLocked = document.pointerLockElement === renderer.domElement;
+  const unlockedByTransition = wasPointerLocked && !nowLocked;
+  wasPointerLocked = nowLocked;
+
+  if (nowLocked) {
+    ignoreNextPointerUnlock = false;
+    return;
+  }
+
+  if (!unlockedByTransition) return;
+
+  if (ignoreNextPointerUnlock) {
+    ignoreNextPointerUnlock = false;
+    return;
+  }
+
+  const me = myId ? players.get(myId) : null;
+  const uiOpen = Boolean(
+    (settingsPanel && settingsPanel.isOpen()) ||
+      (ikram && ikram.isOpen()) ||
+      okeyUI.hasOpenModal()
+  );
+  const windowActive =
+    document.visibilityState === 'visible' &&
+    (typeof document.hasFocus !== 'function' || document.hasFocus());
+
+  if (windowActive && !uiOpen && isPlayerStanding(me) && settingsPanel) {
+    settingsOpenedByUnlockAt = performance.now();
+    settingsPanel.open();
+  }
 });
 
 renderer.domElement.addEventListener(
@@ -331,6 +379,8 @@ function getPlayerTableId(p) {
 
 // Kamera dış duvarların içinde kalır: origin -> pos doğrusu duvar düzlemini geçiyorsa pos öne çekilir
 const CAM_WALL_LIMIT = WALL_INNER - 0.3;
+const CAM_SHOULDER_RIGHT = 0.45;
+const CAM_SHOULDER_UP = 0.25;
 const HEAD_CENTER_STAND = 1.56;
 const HEAD_TOP_STAND = 1.79;
 const HEAD_CENTER_SIT = 1.39;
@@ -581,7 +631,10 @@ settingsPanel = createSettingsPanel({
     if (open) {
       keys.clear();
       if (ikram) ikram.close();
-      if (document.exitPointerLock) document.exitPointerLock();
+      if (document.pointerLockElement === renderer.domElement && document.exitPointerLock) {
+        ignoreNextPointerUnlock = true;
+        document.exitPointerLock();
+      }
       sendPingNow(performance.now());
     }
     syncCameraSuspension();
@@ -620,8 +673,8 @@ ikram = createIkram({
     const myTbl = getPlayerTableId(me);
     return myTbl !== null && myTbl === getPlayerTableId(target);
   },
-  isStanding: (me) =>
-    Boolean(me && me.seat === null && me.salon === null && me.yanci === null && !okeyUI.isSpectating()),
+  isStanding: (me) => isPlayerStanding(me),
+  isAimLocked: () => cameraControls.isLocked() || cameraControls.isFreeLook(),
   isBlockedByGame: (x, y) => tables3d.some((t) => t.pick(x, y) !== null),
   onOpenChange: () => syncCameraSuspension(),
   getExtraPickTargets() {
@@ -1083,7 +1136,9 @@ window.addEventListener('keydown', (e) => {
 
   if (settingsPanel && settingsPanel.isOpen()) {
     if (e.code === 'Escape' && !e.repeat) {
-      settingsPanel.close();
+      if (performance.now() - settingsOpenedByUnlockAt >= POINTER_UNLOCK_ESC_GUARD_MS) {
+        settingsPanel.close();
+      }
     }
     return;
   }
@@ -1142,57 +1197,46 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyE') {
-    if (
-      me.seat === null &&
-      me.salon === null &&
-      me.yanci === null &&
-      ePrefersWatch &&
-      nearestWatchTableId !== null
-    ) {
-      okeyUI.setSpectating(true, nearestWatchTableId);
+    // Okey masasında (oyuncu/yancı), salon koltuğunda veya izlerken E hiçbir şey yapmaz
+    if (!isPlayerStanding(me) || !aimedTarget) {
       return;
     }
-    if (
-      me.seat === null &&
-      me.salon === null &&
-      me.yanci === null &&
-      ePrefersSit &&
-      nearestEmptySeat
-    ) {
-      if (nearestEmptySeat.kind === 'salon') {
-        net.send({ t: 'sit', salon: nearestEmptySeat.index });
-      } else if (nearestEmptySeat.kind === 'yanci') {
+    if (aimedTarget.kind === 'watch' && aimedTarget.canWatch) {
+      okeyUI.setSpectating(true, aimedTarget.tableId);
+      return;
+    }
+    if (aimedTarget.canSit) {
+      if (aimedTarget.kind === 'salon') {
+        net.send({ t: 'sit', salon: aimedTarget.index });
+      } else if (aimedTarget.kind === 'yanci') {
         net.send({
           t: 'yanci_otur',
-          masa: nearestEmptySeat.tableId,
-          koltuk: nearestEmptySeat.index,
+          masa: aimedTarget.tableId,
+          koltuk: aimedTarget.index,
         });
-      } else {
-        net.send({ t: 'sit', masa: nearestEmptySeat.tableId, seat: nearestEmptySeat.index });
+      } else if (aimedTarget.kind === 'seat') {
+        net.send({ t: 'sit', masa: aimedTarget.tableId, seat: aimedTarget.index });
       }
       return;
     }
-    if (nearestPlayer && nearestPlayerDist <= INTERACT.TEA_RANGE) {
-      ikram.sendIkram(nearestPlayer.id, 'cay');
+    if (aimedTarget.kind === 'player' && aimedTarget.canTea && aimedTarget.player) {
+      ikram.sendIkram(aimedTarget.player.id, 'cay');
     }
     return;
   }
 
   if (e.code === 'KeyF') {
     if (
-      me.seat === null &&
-      me.salon === null &&
-      me.yanci === null &&
-      nearestPlayer &&
-      nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
-      nearestPlayer.seat === null &&
-      nearestPlayer.salon === null &&
-      nearestPlayer.yanci === null
+      isPlayerStanding(me) &&
+      aimedTarget &&
+      aimedTarget.kind === 'player' &&
+      aimedTarget.canPunch &&
+      aimedTarget.player
     ) {
       if (now - lastPunchSentAt >= INTERACT.PUNCH_COOLDOWN_MS) {
         lastPunchSentAt = now;
         me.avatar.triggerPunch();
-        net.send({ t: 'punch', target: nearestPlayer.id });
+        net.send({ t: 'punch', target: aimedTarget.player.id });
       }
     }
   }
@@ -1304,70 +1348,16 @@ function updateLocalMovement(me, dt, now) {
 }
 
 function updateInteractions(me) {
-  nearestPlayer = null;
-  nearestPlayerDist = Infinity;
-  nearestEmptySeat = null;
-  nearestSeatDist = Infinity;
-  nearestWatchTableId = null;
-  ePrefersSit = false;
-  ePrefersWatch = false;
+  aimedTarget = null;
 
   if (!me) {
+    targetHighlight.update(null);
     ui.setOkeyPanel(false, 0);
     ui.setHint('');
     return;
   }
 
-  // En yakın oyuncuyu bul (<= 3 birim; away oyuncular hedef alınmaz)
-  for (const p of players.values()) {
-    if (p.id === myId || p.away) continue;
-    const d = Math.hypot(p.x - me.x, p.z - me.z);
-    if (d <= INTERACT.HIGHLIGHT_RANGE && d < nearestPlayerDist) {
-      nearestPlayerDist = d;
-      nearestPlayer = p;
-    }
-  }
-
-  // Vurgulama etiketlerini güncelle
-  for (const p of players.values()) {
-    if (p.id === myId) continue;
-    p.avatar.setLabel(
-      p.name,
-      p.teaGiven,
-      nearestPlayer !== null && p.id === nearestPlayer.id,
-      p.away
-    );
-  }
-
   ui.setOkeyPanel(false, seatedCount);
-
-  if (me.seat !== null) {
-    // 2D Okey masası alt yarıda açıkken alt ipucu çubuğu çakışmaması için gizlenir
-    ui.setHint('');
-    return;
-  }
-
-  if (me.yanci !== null) {
-    ePrefersSit = false;
-    ePrefersWatch = false;
-    nearestEmptySeat = null;
-    nearestWatchTableId = null;
-    if (okeyUI.hasActiveGame(me.yanciTableId)) {
-      ui.setHint('');
-    } else {
-      ui.setHint(nearestPlayer ? 'Q: Kalk  E: Çay ısmarla' : 'Q: Kalk (Yancı)', false);
-    }
-    return;
-  }
-
-  if (me.salon !== null) {
-    ePrefersSit = false;
-    ePrefersWatch = false;
-    nearestEmptySeat = null;
-    nearestWatchTableId = null;
-    ui.setHint(nearestPlayer ? 'Q: Kalk  E: Çay ısmarla' : 'Q: Kalk', false);
-    return;
-  }
 
   // İzleyici izlediği masadan uzaklaşırsa izleme ekranı otomatik kapanır
   if (okeyUI.isSpectating()) {
@@ -1376,87 +1366,84 @@ function updateInteractions(me) {
     const specDist = specTable ? Math.hypot(specTable.x - me.x, specTable.z - me.z) : Infinity;
     if (!specTable || !okeyUI.hasActiveGame(specTableId) || specDist > INTERACT.WATCH_RANGE + 1.5) {
       okeyUI.setSpectating(false);
-    } else {
+    }
+  }
+
+  const standing = isPlayerStanding(me);
+  const settingsOpen = Boolean(settingsPanel && settingsPanel.isOpen());
+  if (standing && !settingsOpen) {
+    camera.getWorldDirection(aimRayDir);
+    aimedTarget = pickCrosshairTarget({
+      rayOrigin: camera.position,
+      rayDir: aimRayDir,
+      me,
+      players: players.values(),
+      tables: OKEY_TABLES,
+      tableSeatsOccupied,
+      tableYanciOccupied,
+      loungeSeats: LOUNGE_SEATS,
+      loungeOccupied,
+      hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
+      isGameFinished: (ti) => okeyUI.isGameFinished(ti),
+    });
+  }
+
+  const aimedPlayerId =
+    aimedTarget && aimedTarget.kind === 'player' && aimedTarget.player
+      ? aimedTarget.player.id
+      : null;
+
+  // Vurgulama etiketlerini yalnız crosshair hedefi için güncelle
+  for (const p of players.values()) {
+    if (p.id === myId) continue;
+    p.avatar.setLabel(
+      p.name,
+      p.teaGiven,
+      aimedPlayerId !== null && p.id === aimedPlayerId,
+      p.away
+    );
+  }
+
+  // Sandalye / yancı taburesi / salon koltuğu / aktif masa kenar vurgusu
+  targetHighlight.update(aimedTarget && aimedTarget.kind !== 'player' ? aimedTarget : null);
+
+  if (me.seat !== null) {
+    // 2D Okey masası alt yarıda açıkken alt ipucu çubuğu çakışmaması için gizlenir
+    ui.setHint('');
+    return;
+  }
+
+  if (me.yanci !== null) {
+    if (okeyUI.hasActiveGame(me.yanciTableId)) {
       ui.setHint('');
-      return;
+    } else {
+      ui.setHint('Q: Kalk (Yancı)', false);
     }
+    return;
   }
 
-  // Tüm masalardaki en yakın boş sandalyeyi bul (<= 2.5 birim)
-  for (let ti = 0; ti < OKEY_TABLES.length; ti++) {
-    const tbl = OKEY_TABLES[ti];
-    const occ = tableSeatsOccupied[ti];
-    for (let si = 0; si < tbl.seats.length; si++) {
-      if (occ[si] !== null) continue;
-      const s = tbl.seats[si];
-      const d = Math.hypot(s.x - me.x, s.z - me.z);
-      if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
-        nearestSeatDist = d;
-        nearestEmptySeat = s;
-      }
-    }
-    if (
-      tableYanciOccupied[ti] === null &&
-      !okeyUI.isGameFinished(ti) &&
-      Array.isArray(tbl.yanciSeats)
-    ) {
-      for (let si = 0; si < tbl.yanciSeats.length; si++) {
-        if (occ[si] === null) continue;
-        const ys = tbl.yanciSeats[si];
-        const d = Math.hypot(ys.x - me.x, ys.z - me.z);
-        if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
-          nearestSeatDist = d;
-          nearestEmptySeat = ys;
-        }
-      }
-    }
+  if (me.salon !== null) {
+    ui.setHint('Q: Kalk', false);
+    return;
   }
 
-  // Salon oturma yerleri (divan, TV kanepeleri): okey koltuğuyla birlikte en yakını seçilir
-  for (let i = 0; i < LOUNGE_TARGETS.length; i++) {
-    if (loungeOccupied[i] !== null) continue;
-    const s = LOUNGE_TARGETS[i];
-    const d = Math.hypot(s.x - me.x, s.z - me.z);
-    if (d <= INTERACT.SIT_RANGE && d < nearestSeatDist) {
-      nearestSeatDist = d;
-      nearestEmptySeat = s;
-    }
+  if (okeyUI.isSpectating()) {
+    ui.setHint('');
+    return;
   }
 
-  // İzlenebilir en yakın aktif masayı bul
-  let nearestWatchDist = Infinity;
-  for (let ti = 0; ti < OKEY_TABLES.length; ti++) {
-    if (!okeyUI.hasActiveGame(ti)) continue;
-    const tbl = OKEY_TABLES[ti];
-    const d = Math.hypot(tbl.x - me.x, tbl.z - me.z);
-    if (d <= INTERACT.WATCH_RANGE && d < nearestWatchDist) {
-      nearestWatchDist = d;
-      nearestWatchTableId = ti;
+  if (aimedTarget) {
+    if (aimedTarget.kind === 'watch') {
+      ui.setHint('E: İzle', false);
+    } else if (aimedTarget.kind === 'yanci') {
+      ui.setHint('E: Yancı otur', false);
+    } else if (aimedTarget.kind === 'seat' || aimedTarget.kind === 'salon') {
+      ui.setHint('E: Otur', false);
+    } else if (aimedTarget.kind === 'player') {
+      ui.setHint(aimedTarget.canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);
+    } else {
+      ui.setHint(cameraControls.getStandingHint(), true);
     }
-  }
-
-  const canWatch = nearestWatchTableId !== null;
-  ePrefersWatch = canWatch && nearestEmptySeat === null;
-  ePrefersSit =
-    !ePrefersWatch &&
-    nearestEmptySeat !== null &&
-    (nearestPlayer === null || nearestSeatDist <= nearestPlayerDist);
-
-  const canPunch =
-    nearestPlayer !== null &&
-    nearestPlayerDist <= INTERACT.PUNCH_RANGE &&
-    nearestPlayer.seat === null &&
-    nearestPlayer.salon === null &&
-    nearestPlayer.yanci === null;
-
-  if (ePrefersWatch) {
-    ui.setHint(canPunch ? 'F: Yumruk  E: İzle' : 'E: İzle', false);
-  } else if (ePrefersSit) {
-    const sitLabel =
-      nearestEmptySeat && nearestEmptySeat.kind === 'yanci' ? 'E: Yancı otur' : 'E: Otur';
-    ui.setHint(canPunch ? `F: Yumruk  ${sitLabel}` : sitLabel, false);
-  } else if (nearestPlayer) {
-    ui.setHint(canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);
   } else {
     ui.setHint(cameraControls.getStandingHint(), true);
   }
@@ -1585,17 +1572,24 @@ function updateCamera(me, dt) {
     constrainCameraToRoom(camTarget, desiredCamPos);
     camera.position.lerp(desiredCamPos, damp);
   } else {
-    // Ayakta yürürken normal takip kamerası
-    desiredLookAt.set(me.x, 1.35, me.z);
+    // Ayakta yürürken sağ omuz üstü takip kamerası (crosshair kendi kafanın üstüne düşmez)
+    const rightX = Math.cos(camYaw);
+    const rightZ = -Math.sin(camYaw);
+    desiredLookAt.set(
+      me.x + rightX * CAM_SHOULDER_RIGHT,
+      1.35 + CAM_SHOULDER_UP,
+      me.z + rightZ * CAM_SHOULDER_RIGHT
+    );
+    clampCameraXZToRoom(desiredLookAt);
     activeCamDist += (camDistance - activeCamDist) * damp;
 
     const horizDist = Math.cos(camPitch) * activeCamDist;
     desiredCamPos.set(
-      me.x + Math.sin(camYaw) * horizDist,
-      1.35 + Math.sin(camPitch) * activeCamDist,
-      me.z + Math.cos(camYaw) * horizDist
+      desiredLookAt.x + Math.sin(camYaw) * horizDist,
+      desiredLookAt.y + Math.sin(camPitch) * activeCamDist,
+      desiredLookAt.z + Math.cos(camYaw) * horizDist
     );
-    // Kamera çarpışması: dış duvarın gerisine geçmez, oyuncuya doğru yaklaşır (lerp yumuşatır)
+    // Kamera çarpışması: dış duvarın gerisine geçmez, hedefe doğru yaklaşır (lerp yumuşatır)
     constrainCameraToRoom(desiredLookAt, desiredCamPos);
 
     // Duvara yaslanınca kamera kafa içine girmesin: yakın mesafede baş hizasının ~0.4 m üstüne çıkar
@@ -1654,9 +1648,10 @@ function animate(now) {
   updatePingLoop(now);
 
   const me = myId ? players.get(myId) : null;
-  const isStanding = Boolean(
-    joined && me && me.seat === null && me.salon === null && me.yanci === null && !okeyUI.isSpectating()
-  );
+  const isStanding = isPlayerStanding(me);
+  if (!isStanding && document.pointerLockElement === renderer.domElement) {
+    ignoreNextPointerUnlock = true;
+  }
   cameraControls.setStanding(isStanding);
   syncCameraSuspension();
 
@@ -1685,6 +1680,9 @@ function animate(now) {
     p.avatar.update(dt, p.anim, p.speed);
   }
 
+  updateCamera(me, dt);
+  camera.updateMatrixWorld();
+  updateLocalAvatarVisibility(me);
   updateInteractions(me);
 
   for (let i = 0; i < OKEY_TABLES.length; i++) {
@@ -1703,8 +1701,6 @@ function animate(now) {
 
   teaFlights.update(dt, getAvatarById);
   ikram.update(now);
-  updateCamera(me, dt);
-  updateLocalAvatarVisibility(me);
 
   perf.beginRender();
   renderer.render(scene, camera);

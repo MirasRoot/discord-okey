@@ -164,6 +164,7 @@ export function createIkram({
   isJoined,
   isSameTable,
   isStanding,
+  isAimLocked = null,
   isBlockedByGame,
   getExtraPickTargets,
   resolveDomTarget,
@@ -324,18 +325,15 @@ export function createIkram({
     }
   }
 
+  function isAimLockActive() {
+    if (typeof isAimLocked === 'function') return Boolean(isAimLocked());
+    return document.pointerLockElement === domElement;
+  }
+
   function openForPlayer(target, clientX, clientY) {
     const me = getMe?.();
     if (!isJoined?.() || !me || !target || target.id === me.id || target.away) {
       return false;
-    }
-
-    if (document.pointerLockElement && typeof document.exitPointerLock === 'function') {
-      try {
-        document.exitPointerLock();
-      } catch {
-        // Kilit zaten bırakılmış olabilir
-      }
     }
 
     const wasOpen = openTargetId !== null;
@@ -348,11 +346,22 @@ export function createIkram({
     if (!wasOpen) {
       onOpenChange?.(true);
     }
+
+    if (document.pointerLockElement && typeof document.exitPointerLock === 'function') {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // Kilit zaten bırakılmış olabilir
+      }
+    }
     return true;
   }
 
   // Verilen NDC noktasında 3D avatar, 3D isim plakası veya ek masa paneli seçimi
-  function pickPlayerAtNdc(targetNdc, { includeExtras = true, maxDistance = Infinity } = {}) {
+  function pickPlayerAtNdc(
+    targetNdc,
+    { includeExtras = true, maxDistance = Infinity, excludeBehindMe = false } = {}
+  ) {
     const me = getMe?.();
     if (!me || !camera) return null;
 
@@ -387,10 +396,23 @@ export function createIkram({
     if (pickRoots.length === 0) return null;
 
     raycaster.setFromCamera(targetNdc, camera);
+    let minHitDist = 0;
+    let maxHitDist = maxDistance;
+    if (excludeBehindMe) {
+      const ro = raycaster.ray.origin;
+      const rd = raycaster.ray.direction;
+      const meAlong = (me.x - ro.x) * rd.x + (1.35 - ro.y) * rd.y + (me.z - ro.z) * rd.z;
+      minHitDist = Math.max(0, meAlong - 0.55);
+      if (Number.isFinite(maxDistance)) {
+        maxHitDist = Math.max(0, meAlong) + maxDistance;
+      }
+    }
+
     const hits = raycaster.intersectObjects(pickRoots, true);
     for (let i = 0; i < hits.length; i++) {
       const hit = hits[i];
-      if (hit.distance > maxDistance) break;
+      if (hit.distance < minHitDist) continue;
+      if (hit.distance > maxHitDist) break;
       if (!isVisibleInHierarchy(hit.object)) continue;
       let cur = hit.object;
       while (cur) {
@@ -417,6 +439,7 @@ export function createIkram({
     return pickPlayerAtNdc(centerNdc, {
       includeExtras: false,
       maxDistance: crosshairMaxDist,
+      excludeBehindMe: true,
     });
   }
 
@@ -449,6 +472,7 @@ export function createIkram({
       x: e.clientX,
       y: e.clientY,
       closedTargetId: closedTargetOnDown,
+      wasAimLocked: isAimLockActive(),
     };
   }
 
@@ -459,8 +483,7 @@ export function createIkram({
     closedTargetOnDown = null;
 
     if (!isJoined?.()) return;
-    const isLocked = document.pointerLockElement === domElement;
-    if (!isLocked) {
+    if (!down.wasAimLocked) {
       const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
       if (moved > DRAG_THRESHOLD_PX) return;
       if (isBlockedByGame?.(e.clientX, e.clientY)) return;
@@ -469,11 +492,11 @@ export function createIkram({
       if (direct) {
         if (down.closedTargetId === direct.id) return;
         openForPlayer(direct, e.clientX, e.clientY);
-        return;
       }
+      return;
     }
 
-    // Ayaktayken crosshair ile nişanlanan oyuncu (açık menüyü kapatma tıkında yeniden açma)
+    // Ayaktayken fare kilitli (veya serbest bakış) iken crosshair ile nişanlanan oyuncu
     if (down.closedTargetId === null) {
       const aimed = pickCrosshairPlayer();
       if (aimed) {
@@ -486,15 +509,14 @@ export function createIkram({
     closedTargetOnDown = null;
     if (!isJoined?.()) return;
 
-    const isLocked = document.pointerLockElement === domElement;
+    const aimLocked = isAimLockActive();
     let target = null;
     let menuX = e.clientX;
     let menuY = e.clientY;
-    if (!isLocked) {
+    if (!aimLocked) {
       if (isBlockedByGame?.(e.clientX, e.clientY)) return;
       target = pickPlayerAtClient(e.clientX, e.clientY);
-    }
-    if (!target) {
+    } else {
       target = pickCrosshairPlayer();
       if (target) {
         menuX = window.innerWidth * 0.5;
