@@ -353,7 +353,7 @@ export function createCameraControls({
 
   function getStandingHint() {
     if (isPointerLocked) {
-      return 'WASD: Yürü · Shift: Koş · ESC: Fareyi bırak';
+      return 'WASD: Yürü · Shift: Koş · ESC: Ayarlar';
     }
     if (freeLookActive) {
       return 'WASD: Yürü · Shift: Koş · Alt: Fareyi serbest bırak';
