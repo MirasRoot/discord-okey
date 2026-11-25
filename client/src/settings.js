@@ -1,5 +1,6 @@
 // İstemci ayarlar deposu (localStorage, try/catch, değişim olayı) + ESC ayarlar paneli.
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
+import { isSoundMuted, onSoundMuteChange, toggleSoundMuted } from './okey-sound.js';
 
 export const SETTINGS_STORAGE_KEY = 'kahvehane.ayarlar';
 export const QUALITY_OPTIONS = Object.freeze(['otomatik', 'dusuk', 'orta', 'yuksek']);
@@ -157,34 +158,70 @@ function ensurePanelStyles() {
       display: none;
     }
     .settings-card {
-      width: min(430px, 92vw);
-      max-height: 86vh;
+      width: min(440px, 92vw);
+      max-height: 88vh;
       overflow-y: auto;
       text-align: left;
-      gap: 12px;
+      gap: 8px;
+      padding: 14px 18px 12px;
     }
     .settings-card .okey-modal-title {
       text-align: center;
+      padding-bottom: 8px;
+      border-bottom: 1px solid rgba(201, 162, 74, 0.4);
     }
     .settings-list {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 4px;
+    }
+    .settings-group {
+      margin: 6px 2px 1px;
+      font-family: var(--kh-serif, Georgia, serif);
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 1.4px;
+      text-transform: uppercase;
+      color: var(--kh-brass, #c9a24a);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .settings-group::after {
+      content: '';
+      flex: 1 1 auto;
+      height: 1px;
+      background: linear-gradient(90deg, rgba(201, 162, 74, 0.45), transparent);
+    }
+    .settings-group:first-child {
+      margin-top: 2px;
     }
     .settings-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 8px 10px;
-      border-radius: 9px;
-      background: rgba(20, 12, 8, 0.52);
-      border: 1px solid rgba(255, 214, 155, 0.2);
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(10, 5, 2, 0.32);
+      border: 1px solid rgba(201, 162, 74, 0.16);
+    }
+    .settings-toggle {
+      min-width: 70px;
+      padding-top: 3px;
+      padding-bottom: 3px;
+      border-radius: 999px;
+      text-align: center;
+    }
+    .settings-toggle.on {
+      background: linear-gradient(180deg, var(--kh-felt-hi, #2f7d52), var(--kh-felt, #1f5a3a));
+      border-color: var(--kh-brass, #c9a24a);
+      color: #f6fff2;
     }
     .settings-row-col {
       flex-direction: column;
       align-items: stretch;
-      gap: 8px;
+      gap: 3px;
     }
     .settings-row-head {
       display: flex;
@@ -207,12 +244,47 @@ function ensurePanelStyles() {
     }
     .settings-range {
       width: 100%;
-      accent-color: #d98c1f;
+      height: 18px;
+      background: transparent;
       cursor: pointer;
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    .settings-range::-webkit-slider-runnable-track {
+      height: 4px;
+      border-radius: 2px;
+      background: linear-gradient(180deg, #120a05, #3a2414);
+      box-shadow: 0 1px 0 rgba(255, 226, 170, 0.15);
+    }
+    .settings-range::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 16px;
+      height: 16px;
+      margin-top: -6px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #f0d78c, #a87e2c 70%);
+      border: 1px solid #5a3a12;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+    }
+    .settings-range::-moz-range-track {
+      height: 4px;
+      border-radius: 2px;
+      background: #2a180d;
+    }
+    .settings-range::-moz-range-thumb {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #c9a24a;
+      border: 1px solid #5a3a12;
+    }
+    .settings-range:focus-visible {
+      outline: 2px solid var(--kh-cini-hi, #5fb3e6);
+      outline-offset: 2px;
     }
     .settings-sub {
       font-size: 0.74rem;
-      color: #d9edd9;
+      color: var(--kh-muted, #d8c4a0);
     }
     .settings-quality-btns {
       justify-content: space-between;
@@ -237,7 +309,7 @@ function ensurePanelStyles() {
   document.head.appendChild(style);
 }
 
-// Sade, işlevsel ESC ayarlar paneli (mevcut HUD stillerini kullanır)
+// ESC ayarlar paneli: HUD'la aynı ahşap/pirinç dil, başlıklı gruplar
 export function createSettingsPanel({
   store = settings,
   getPerfStatus = null,
@@ -278,6 +350,15 @@ export function createSettingsPanel({
   const list = document.createElement('div');
   list.className = 'settings-list';
 
+  function addGroup(text) {
+    const g = document.createElement('div');
+    g.className = 'settings-group';
+    g.textContent = text;
+    list.appendChild(g);
+  }
+
+  addGroup('Oyun');
+
   // 1) Puan göstergesi
   const puanRow = document.createElement('div');
   puanRow.className = 'settings-row';
@@ -286,7 +367,7 @@ export function createSettingsPanel({
   puanLabel.textContent = 'Istaka puan göstergesi';
   const puanBtn = document.createElement('button');
   puanBtn.type = 'button';
-  puanBtn.className = 'okey-btn';
+  puanBtn.className = 'okey-btn settings-toggle';
   puanBtn.addEventListener('click', () => {
     store.set('puanGostergesi', !store.getKey('puanGostergesi'));
   });
@@ -295,6 +376,7 @@ export function createSettingsPanel({
   list.appendChild(puanRow);
 
   // 2) Ses seviyesi
+  addGroup('Ses');
   const sesRow = document.createElement('div');
   sesRow.className = 'settings-row settings-row-col';
   const sesHead = document.createElement('div');
@@ -323,7 +405,25 @@ export function createSettingsPanel({
   sesRow.appendChild(sesRange);
   list.appendChild(sesRow);
 
+  // 2b) Taş sesleri aç/kapa (üst levhadaki hoparlör ikonuyla aynı tercih)
+  const muteRow = document.createElement('div');
+  muteRow.className = 'settings-row';
+  const muteLabel = document.createElement('span');
+  muteLabel.className = 'settings-label';
+  muteLabel.textContent = 'Taş sesleri';
+  const muteBtn = document.createElement('button');
+  muteBtn.type = 'button';
+  muteBtn.className = 'okey-btn settings-toggle';
+  muteBtn.addEventListener('click', () => {
+    toggleSoundMuted();
+    sync();
+  });
+  muteRow.appendChild(muteLabel);
+  muteRow.appendChild(muteBtn);
+  list.appendChild(muteRow);
+
   // 3) Fare hassasiyeti
+  addGroup('Kontrol');
   const fareRow = document.createElement('div');
   fareRow.className = 'settings-row settings-row-col';
   const fareHead = document.createElement('div');
@@ -352,6 +452,7 @@ export function createSettingsPanel({
   list.appendChild(fareRow);
 
   // 4) Kalite seçimi
+  addGroup('Görüntü');
   const qualRow = document.createElement('div');
   qualRow.className = 'settings-row settings-row-col';
   const qualHead = document.createElement('div');
@@ -391,7 +492,7 @@ export function createSettingsPanel({
   perfLabel.textContent = 'FPS / Performans katmanı (F3)';
   const perfBtn = document.createElement('button');
   perfBtn.type = 'button';
-  perfBtn.className = 'okey-btn';
+  perfBtn.className = 'okey-btn settings-toggle';
   perfBtn.addEventListener('click', () => {
     const perfInfo = typeof getPerfStatus === 'function' ? getPerfStatus() : null;
     const currentlyOn =
@@ -409,6 +510,7 @@ export function createSettingsPanel({
   list.appendChild(perfRow);
 
   // 6) Bağlantı gecikmesi (Ping)
+  addGroup('Bağlantı');
   const pingRow = document.createElement('div');
   pingRow.className = 'settings-row';
   const pingLabel = document.createElement('span');
@@ -449,8 +551,13 @@ export function createSettingsPanel({
     const cur = store.get();
 
     puanBtn.textContent = cur.puanGostergesi ? 'Açık' : 'Kapalı';
-    puanBtn.className = cur.puanGostergesi ? 'okey-btn okey-btn-gold' : 'okey-btn';
+    puanBtn.className = cur.puanGostergesi ? 'okey-btn settings-toggle on' : 'okey-btn settings-toggle';
     puanBtn.setAttribute('aria-pressed', cur.puanGostergesi ? 'true' : 'false');
+
+    const muted = isSoundMuted();
+    muteBtn.textContent = muted ? 'Kapalı' : 'Açık';
+    muteBtn.className = muted ? 'okey-btn settings-toggle' : 'okey-btn settings-toggle on';
+    muteBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
 
     const pct = Math.round(cur.sesSeviyesi * 100);
     sesRange.value = String(pct);
@@ -482,7 +589,7 @@ export function createSettingsPanel({
         ? perfInfo.perfVisible
         : cur.perfKatmani;
     perfBtn.textContent = perfOn ? 'Açık' : 'Kapalı';
-    perfBtn.className = perfOn ? 'okey-btn okey-btn-gold' : 'okey-btn';
+    perfBtn.className = perfOn ? 'okey-btn settings-toggle on' : 'okey-btn settings-toggle';
     perfBtn.setAttribute('aria-pressed', perfOn ? 'true' : 'false');
 
     const pingMs = typeof getPingMs === 'function' ? getPingMs() : null;
@@ -504,6 +611,7 @@ export function createSettingsPanel({
   }
 
   store.onChange(() => sync());
+  onSoundMuteChange(() => sync());
   sync();
 
   function open() {

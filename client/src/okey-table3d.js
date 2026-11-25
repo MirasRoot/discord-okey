@@ -278,6 +278,8 @@ const UNDERSTACK_OFFSETS = Array.from({ length: MAX_DISCARD_UNDERSTACK }, (_, i)
   ry: Math.sin(i * 3.1) * 0.09,
 }));
 
+// Küçük isim plakası (oyuncunun başı üstünde): "Ad · N" tek satır, ahşap zemin, pirinç kenar.
+// Sıradaki oyuncu ince pirinç çerçeve + çini mavisi nokta; taş sayısı soluk ve küçük.
 function drawSeatNameplate(canvas, ctx, seat) {
   const w = canvas.width;
   const h = canvas.height;
@@ -286,63 +288,74 @@ function drawSeatNameplate(canvas, ctx, seat) {
 
   const isDisconnected = Boolean(seat.dusmus);
   const teamTag = seat.team ? ` (${seat.team})` : '';
-  const baseName = seat.isMine ? `${seat.name}${teamTag} (Sen)` : `${seat.name}${teamTag}`;
-  const awayTag = !isDisconnected && seat.away ? ' (uzakta)' : '';
-  const openTag =
-    seat.openType === 'Cift' ? ' · Çift' : seat.openType === 'SeriVeyaPer' ? ' · Açık' : '';
-  const dealerTag = seat.isDealer ? ' [D]' : '';
-  const line1 = `${baseName}${awayTag}${dealerTag}`;
-  const line2 = isDisconnected
-    ? `bağlantı koptu · ${seat.handCount} taş${openTag}`
-    : `${seat.handCount} taş${openTag}`;
+  const dealerTag = seat.isDealer ? ' ·D' : '';
+  const name = `${seat.isMine ? `${seat.name} (Sen)` : seat.name}${teamTag}${dealerTag}`;
+  const openTag = seat.openType === 'Cift' ? ' · çift' : seat.openType === 'SeriVeyaPer' ? ' · açtı' : '';
+  const stateTag = isDisconnected ? ' · koptu' : seat.away ? ' · uzakta' : '';
+  const meta = `${seat.handCount}${openTag}${stateTag}`;
 
-  const padX = 18;
-  const pillW = w - 16;
-  const pillH = h - 12;
-  const x = 8;
-  const y = 6;
-  const r = 18;
+  const nameFont = '600 40px "Palatino Linotype", "Book Antiqua", Georgia, serif';
+  const metaFont = '600 30px "Segoe UI", system-ui, sans-serif';
+  ctx.font = nameFont;
+  const dotW = seat.isTurn ? 26 : 0;
+  const maxNameW = w - 150 - dotW;
+  const nameW = Math.min(ctx.measureText(name).width, maxNameW);
+  ctx.font = metaFont;
+  const metaW = ctx.measureText(meta).width;
+  const gap = 16;
+  const padX = 22;
+  const pillW = Math.min(w - 8, padX * 2 + dotW + nameW + gap + metaW);
+  const pillH = h - 16;
+  const x = (w - pillW) / 2;
+  const y = 8;
+  const r = pillH / 2;
 
   ctx.beginPath();
   ctx.moveTo(x + r, y);
   ctx.lineTo(x + pillW - r, y);
-  ctx.quadraticCurveTo(x + pillW, y, x + pillW, y + r);
-  ctx.lineTo(x + pillW, y + pillH - r);
-  ctx.quadraticCurveTo(x + pillW, y + pillH, x + pillW - r, y + pillH);
+  ctx.arc(x + pillW - r, y + r, r, -Math.PI / 2, Math.PI / 2);
   ctx.lineTo(x + r, y + pillH);
-  ctx.quadraticCurveTo(x, y + pillH, x, y + pillH - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.arc(x + r, y + r, r, Math.PI / 2, (3 * Math.PI) / 2);
   ctx.closePath();
 
-  ctx.fillStyle = isDisconnected
-    ? 'rgba(116, 26, 26, 0.90)'
-    : seat.isTurn
-      ? 'rgba(148, 98, 12, 0.90)'
-      : seat.away
-        ? 'rgba(72, 34, 26, 0.80)'
-        : 'rgba(18, 36, 24, 0.82)';
+  const grad = ctx.createLinearGradient(0, y, 0, y + pillH);
+  if (isDisconnected) {
+    grad.addColorStop(0, 'rgba(120, 34, 26, 0.88)');
+    grad.addColorStop(1, 'rgba(74, 18, 14, 0.88)');
+  } else {
+    grad.addColorStop(0, 'rgba(66, 42, 24, 0.86)');
+    grad.addColorStop(1, 'rgba(34, 20, 11, 0.86)');
+  }
+  ctx.fillStyle = grad;
   ctx.fill();
-
-  ctx.lineWidth = seat.isTurn || isDisconnected ? 5 : 2.5;
+  ctx.lineWidth = seat.isTurn ? 4 : 2;
   ctx.strokeStyle = isDisconnected
-    ? '#ff8474'
+    ? '#e79a84'
     : seat.isTurn
-      ? '#ffe066'
-      : seat.away
-        ? 'rgba(255, 170, 140, 0.7)'
-        : 'rgba(195, 236, 204, 0.45)';
+      ? '#f0d78c'
+      : 'rgba(201, 162, 74, 0.55)';
   ctx.stroke();
 
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.font = '700 32px "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = seat.isTurn ? '#fffdf0' : '#f4fff4';
-  ctx.fillText(line1, w * 0.5, h * 0.36, pillW - padX * 2);
+  let cx = x + padX;
+  const cy = y + pillH / 2 + 1;
+  if (seat.isTurn) {
+    ctx.beginPath();
+    ctx.arc(cx + 8, cy, 8, 0, Math.PI * 2);
+    ctx.fillStyle = '#5fb3e6';
+    ctx.fill();
+    cx += dotW;
+  }
 
-  ctx.font = '600 24px "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = isDisconnected ? '#ffc2b8' : seat.isTurn ? '#ffebb3' : '#cfe8d4';
-  ctx.fillText(line2, w * 0.5, h * 0.72, pillW - padX * 2);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.font = nameFont;
+  ctx.fillStyle = seat.away && !isDisconnected ? '#d8c4a0' : '#fbf1dc';
+  ctx.fillText(name, cx, cy, nameW);
+  cx += nameW + gap;
+
+  ctx.font = metaFont;
+  ctx.fillStyle = isDisconnected ? '#ffc8b8' : 'rgba(216, 196, 160, 0.85)';
+  ctx.fillText(meta, cx, cy);
 }
 
 function drawDeckCountSprite(canvas, ctx, count, canDraw) {
@@ -387,20 +400,20 @@ function createDiscardZoneTexture() {
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, 128, 128);
 
-  ctx.strokeStyle = '#ffe066';
-  ctx.lineWidth = 6;
-  ctx.setLineDash([12, 8]);
-  ctx.strokeRect(8, 8, 112, 112);
+  ctx.fillStyle = 'rgba(240, 215, 140, 0.08)';
+  ctx.fillRect(10, 10, 108, 108);
 
-  ctx.fillStyle = 'rgba(255, 224, 102, 0.14)';
-  ctx.fillRect(8, 8, 112, 112);
+  ctx.strokeStyle = 'rgba(240, 215, 140, 0.85)';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([9, 7]);
+  ctx.strokeRect(10, 10, 108, 108);
 
   ctx.setLineDash([]);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = '700 24px "Segoe UI", system-ui, sans-serif';
-  ctx.fillStyle = 'rgba(255, 246, 210, 0.92)';
-  ctx.fillText('AT', 64, 64);
+  ctx.font = '600 20px "Palatino Linotype", Georgia, serif';
+  ctx.fillStyle = 'rgba(251, 241, 220, 0.7)';
+  ctx.fillText('AT', 64, 65);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -632,8 +645,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       depthWrite: false,
     });
     const nameSprite = new THREE.Sprite(nameMat);
-    nameSprite.position.set(0, 0.30, TABLE_HALF - 0.08);
-    nameSprite.scale.set(0.86, 0.19, 1);
+    // Oturan oyuncunun başının hemen üstü (oturma baş tepesi ~1.62 m, masa yüzeyi TABLE_Y)
+    nameSprite.position.set(0, 0.86, TABLE_HALF + 0.6);
+    nameSprite.scale.set(0.56, 0.1225, 1);
     seatGroup.add(nameSprite);
 
     seatNodes.push({

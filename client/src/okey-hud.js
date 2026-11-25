@@ -12,27 +12,36 @@ function ensureHudStyles() {
   style.id = STYLE_ID;
   style.textContent = `
     .okey-timer-pill {
-      padding: 3px 10px;
-      border-radius: 999px;
-      background: rgba(18, 40, 26, 0.9);
-      border: 1px solid rgba(210, 236, 214, 0.42);
-      color: #f4fff4;
-      font-size: 0.82rem;
+      flex: 0 0 auto;
+      width: 34px;
+      height: 34px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #2f7d52, #173f29 72%);
+      border: 2px solid var(--kh-brass, #c9a24a);
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.5);
+      color: #fff8e6;
+      font-size: 0.95rem;
       font-weight: 800;
       font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-      min-width: 56px;
-      text-align: center;
+      line-height: 1;
     }
     .okey-timer-pill.hidden {
       display: none;
     }
     .okey-timer-pill.urgent {
-      background: rgba(168, 28, 24, 0.96);
-      border-color: #ffd166;
-      color: #fff8eb;
-      box-shadow: 0 0 14px rgba(255, 92, 72, 0.65);
-      transform: scale(1.06);
+      background: radial-gradient(circle at 35% 30%, #c2402f, #7a1d16 72%);
+      border-color: #f0d78c;
+      animation: okeyTimerPulse 1s ease-in-out infinite;
+    }
+    @keyframes okeyTimerPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(255, 110, 80, 0.55); }
+      50% { box-shadow: 0 0 0 5px rgba(255, 110, 80, 0); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .okey-timer-pill.urgent { animation: none; }
     }
     .okey-roundend-card {
       position: fixed;
@@ -42,11 +51,8 @@ function ensureHudStyles() {
       width: min(560px, calc(100vw - 24px));
       max-height: calc(100vh - 130px);
       overflow-y: auto;
-      padding: 16px 18px;
+      padding: 14px 16px;
       border-radius: 14px;
-      background: rgba(24, 42, 30, 0.96);
-      border: 2px solid rgba(226, 176, 112, 0.72);
-      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.62);
       color: #fff6ea;
       display: flex;
       flex-direction: column;
@@ -61,43 +67,48 @@ function ensureHudStyles() {
       gap: 3px;
     }
     .okey-roundend-title {
-      font-size: 1.06rem;
-      font-weight: 800;
-      color: #ffe285;
+      font-family: var(--kh-serif, Georgia, serif);
+      font-size: 1.12rem;
+      font-weight: 700;
+      color: var(--kh-brass-hi, #f0d78c);
+      letter-spacing: 0.3px;
     }
     .okey-roundend-sub {
-      font-size: 0.86rem;
-      color: #d9edd9;
+      font-size: 0.84rem;
+      color: var(--kh-muted, #d8c4a0);
     }
     .okey-roundend-table {
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 0;
+      padding: 6px 8px 8px 22px;
+      border-radius: 4px;
+      background-color: var(--kh-paper, #f6ecd2);
+      background-image:
+        linear-gradient(to right, transparent 14px, rgba(208, 76, 76, 0.34) 14px, rgba(208, 76, 76, 0.34) 15.5px, transparent 15.5px),
+        linear-gradient(to bottom, rgba(78, 128, 184, 0.16) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 26px;
+      color: var(--kh-ink, #1c2f5c);
+      font-family: 'Segoe Print', 'Bradley Hand', 'Comic Sans MS', cursive;
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
     }
     .okey-roundend-row {
       display: grid;
       grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.7fr) minmax(0, 0.7fr) minmax(0, 0.85fr);
       gap: 8px;
       align-items: start;
-      padding: 6px 8px;
-      border-radius: 8px;
-      background: rgba(14, 28, 19, 0.72);
-      border: 1px solid rgba(190, 232, 200, 0.16);
+      padding: 4px 4px;
+      border-bottom: 1px dashed rgba(28, 47, 92, 0.18);
       font-size: 0.84rem;
     }
     .okey-roundend-row.head {
-      background: transparent;
-      border: none;
-      border-bottom: 1px solid rgba(255, 224, 150, 0.28);
-      border-radius: 0;
-      padding: 2px 8px 5px;
+      border-bottom: 1.5px solid rgba(28, 47, 92, 0.42);
       font-size: 0.76rem;
       font-weight: 700;
-      color: #e6d4b5;
+      color: #152548;
     }
     .okey-roundend-row.me {
-      border-color: rgba(246, 196, 83, 0.65);
-      background: rgba(74, 62, 18, 0.45);
+      background: rgba(95, 179, 230, 0.16);
     }
     .okey-roundend-name {
       font-weight: 700;
@@ -111,7 +122,7 @@ function ensureHudStyles() {
       font-weight: 700;
     }
     .okey-roundend-col-num.neg {
-      color: #7ae582;
+      color: #17733a;
     }
     .okey-roundend-pens {
       grid-column: 1 / -1;
@@ -123,20 +134,17 @@ function ensureHudStyles() {
     .okey-roundend-pen {
       font-size: 0.72rem;
       font-weight: 700;
-      padding: 1px 6px;
-      border-radius: 999px;
-      background: rgba(154, 34, 28, 0.78);
-      border: 1px solid rgba(255, 165, 155, 0.45);
-      color: #ffecea;
+      padding: 0 4px;
+      color: #c62828;
     }
     .okey-roundend-ready {
       text-align: right;
-      font-size: 0.78rem;
+      font-size: 0.76rem;
       font-weight: 700;
-      color: #c8d8cc;
+      color: #6b7896;
     }
     .okey-roundend-ready.ok {
-      color: #7ae582;
+      color: #17733a;
     }
     .okey-roundend-footer {
       display: flex;
@@ -145,11 +153,10 @@ function ensureHudStyles() {
       gap: 10px;
       flex-wrap: wrap;
       padding-top: 4px;
-      border-top: 1px solid rgba(255, 224, 150, 0.22);
     }
     .okey-roundend-progress {
       font-size: 0.82rem;
-      color: #d9edd9;
+      color: var(--kh-muted, #d8c4a0);
       font-weight: 600;
     }
     .okey-cift-chip {
@@ -158,9 +165,9 @@ function ensureHudStyles() {
       gap: 6px;
       padding: 3px 9px;
       border-radius: 999px;
-      background: rgba(20, 108, 92, 0.9);
-      border: 1px solid rgba(110, 236, 212, 0.65);
-      color: #eafffa;
+      background: rgba(31, 95, 168, 0.85);
+      border: 1px solid var(--kh-cini-hi, #5fb3e6);
+      color: #eef7ff;
       font-size: 0.78rem;
       font-weight: 700;
     }
@@ -227,20 +234,24 @@ function ensureHudStyles() {
       transform: translateY(0);
     }
     .okey-penalty-banner.mine {
-      padding: 8px 18px;
-      background: rgba(156, 26, 22, 0.94);
-      border: 1.5px solid rgba(255, 204, 128, 0.85);
-      color: #fff8f0;
-      font-size: 0.94rem;
-      font-weight: 800;
+      padding: 6px 18px;
+      border-radius: 8px;
+      background: linear-gradient(180deg, #b23a2e, #7a1d16);
+      border: 1px solid var(--kh-brass, #c9a24a);
+      box-shadow: inset 0 1px 0 rgba(255, 220, 190, 0.3), 0 8px 22px rgba(0, 0, 0, 0.5);
+      color: #fff6ee;
+      font-family: var(--kh-serif, Georgia, serif);
+      font-size: 0.95rem;
+      font-weight: 700;
       letter-spacing: 0.2px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 0 14px rgba(255, 92, 72, 0.35);
     }
     .okey-penalty-banner.other {
-      padding: 4px 12px;
-      background: rgba(34, 22, 18, 0.78);
-      border: 1px solid rgba(255, 175, 155, 0.34);
-      color: rgba(255, 232, 220, 0.84);
+      padding: 3px 12px;
+      border-radius: 6px;
+      background: rgba(36, 21, 12, 0.88);
+      border: 1px solid rgba(201, 162, 74, 0.45);
+      border-left: 3px solid #b23a2e;
+      color: rgba(251, 241, 220, 0.88);
       font-size: 0.76rem;
       font-weight: 600;
       box-shadow: 0 4px 14px rgba(0, 0, 0, 0.32);
@@ -266,11 +277,12 @@ function ensureHudStyles() {
       position: absolute;
       top: 0;
       transform: translateX(-50%);
-      padding: 1px 7px;
-      border-radius: 999px;
-      background: rgba(28, 17, 11, 0.86);
-      border: 1px solid rgba(226, 176, 112, 0.52);
-      color: #fff3e0;
+      padding: 0 7px;
+      border-radius: 3px;
+      background: var(--kh-paper, #f6ecd2);
+      border: 1px solid rgba(28, 47, 92, 0.25);
+      color: var(--kh-ink, #1c2f5c);
+      font-family: 'Segoe Print', 'Bradley Hand', 'Comic Sans MS', cursive;
       font-size: 0.74rem;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
@@ -279,10 +291,11 @@ function ensureHudStyles() {
     }
     .okey-rack-score-total {
       padding: 3px 9px;
-      border-radius: 999px;
-      background: rgba(28, 17, 11, 0.84);
-      border: 1px solid rgba(226, 176, 112, 0.45);
-      color: #ffe2b3;
+      border-radius: 4px;
+      background: var(--kh-paper, #f6ecd2);
+      border: 1px solid rgba(28, 47, 92, 0.25);
+      color: var(--kh-ink, #1c2f5c);
+      font-family: 'Segoe Print', 'Bradley Hand', 'Comic Sans MS', cursive;
       font-size: 0.78rem;
       font-weight: 700;
       font-variant-numeric: tabular-nums;
@@ -301,31 +314,54 @@ function ensureHudStyles() {
   document.head.appendChild(style);
 }
 
-// Yan oyuncuların 3D isim panellerini ("Ad / N taş") yan ıstaka uçlarını örtmeyecek şekilde biraz yukarı/dışarı alır.
-export function adjustTableNameplates(tableGroup) {
-  if (!tableGroup || !Array.isArray(tableGroup.children)) return;
-  for (let i = 0; i < tableGroup.children.length; i++) {
-    const child = tableGroup.children[i];
-    if (!child || !Array.isArray(child.children)) continue;
-    for (let j = 0; j < child.children.length; j++) {
-      const node = child.children[j];
-      if (
-        node &&
-        node.isSprite &&
-        node.position &&
-        node.scale &&
-        Math.abs(node.position.y - 0.3) < 0.05 &&
-        node.scale.x >= 0.75
-      ) {
-        node.position.y = 0.44;
-        node.position.z += 0.1;
-      }
-    }
+// İsim plakaları artık okey-table3d.js'de doğrudan oyuncunun başı üstüne yerleşir; çağrı uyumu için boş kalır.
+export function adjustTableNameplates() {}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Küçük çizgi ikon (innerHTML yok; path'ler sabit dizeler)
+function makeIcon(paths) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const d of paths) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    svg.appendChild(p);
   }
+  return svg;
 }
 
+const ICON_SOUND_ON = ['M4 9.5v5h3.5L12 18V6L7.5 9.5H4z', 'M15.5 9a4 4 0 0 1 0 6', 'M18 6.5a7.5 7.5 0 0 1 0 11'];
+const ICON_SOUND_OFF = ['M4 9.5v5h3.5L12 18V6L7.5 9.5H4z', 'M16 9.5l5 5', 'M21 9.5l-5 5'];
+const ICON_LEAVE = ['M13 4h6v16h-6', 'M10 8l-4 4 4 4', 'M6 12h10'];
+
 function soundLabel() {
-  return isSoundMuted() ? 'Ses: Kapalı' : 'Ses: Açık';
+  return isSoundMuted() ? 'Taş sesleri kapalı (aç)' : 'Taş sesleri açık (kapat)';
+}
+
+function paintSoundBtn(btn) {
+  btn.replaceChildren(makeIcon(isSoundMuted() ? ICON_SOUND_OFF : ICON_SOUND_ON));
+  btn.title = soundLabel();
+  btn.setAttribute('aria-label', soundLabel());
+  btn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+}
+
+function makeIconBtn(paths, label, onClick, kbd = '') {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'okey-icon-btn';
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+  btn.appendChild(makeIcon(paths));
+  if (kbd) {
+    const k = document.createElement('span');
+    k.className = 'okey-kbd';
+    k.textContent = kbd;
+    btn.appendChild(k);
+  }
+  btn.addEventListener('click', onClick);
+  return btn;
 }
 
 function formatScore(val) {
@@ -341,8 +377,7 @@ export function createOkeyHUD({ onIntent }) {
 
   onSoundMuteChange(() => {
     if (!currentSoundBtn) return;
-    currentSoundBtn.textContent = soundLabel();
-    currentSoundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+    paintSoundBtn(currentSoundBtn);
   });
 
   // Geri sayım durumu (DOM'u her saniye sıfırdan kurmadan yalnız zamanlayıcı rozetini günceller)
@@ -462,7 +497,8 @@ export function createOkeyHUD({ onIntent }) {
       return;
     }
     timerEl.classList.remove('hidden');
-    timerEl.textContent = `${sec} sn`;
+    timerEl.textContent = String(sec);
+    timerEl.title = `${sec} sn`;
     timerEl.classList.toggle('urgent', sec <= 10);
 
     if (activeTimer.myTurn && sec > 0 && sec <= 10) {
@@ -518,69 +554,84 @@ export function createOkeyHUD({ onIntent }) {
     hudEl.className = spectator ? 'hud-spectate' : 'hud-game';
     hudEl.replaceChildren();
 
-    // --- 1) Üst orta durum çubuğu ---
+    // --- 1) Üst orta durum levhası: sıra + geri sayım + el; eylemler küçük ikon ---
     const topBar = document.createElement('div');
     topBar.className = 'okey-hud-top';
+    if (vm.statusVariant === 'my-turn') topBar.classList.add('my-turn');
+    else if (vm.statusVariant === 'away-wait') topBar.classList.add('away-wait');
+    topBar.title = `Masa ${(vm.tableId ?? 0) + 1}`;
 
-    const statusPill = document.createElement('div');
-    statusPill.className = 'okey-status-pill';
-    if (vm.statusVariant === 'my-turn') statusPill.classList.add('my-turn');
-    else if (vm.statusVariant === 'away-wait') statusPill.classList.add('away-wait');
-    statusPill.textContent = vm.statusText;
-    topBar.appendChild(statusPill);
+    if (vm.statusVariant !== 'normal') {
+      const dot = document.createElement('span');
+      dot.className = 'okey-turn-dot';
+      topBar.appendChild(dot);
+    }
+
+    // "Ana — açıklama" biçimindeki durum metni iki kademeye ayrılır
+    const rawStatus = String(vm.statusText || '');
+    const cut = rawStatus.indexOf(' — ');
+    const turnWrap = document.createElement('div');
+    turnWrap.className = 'okey-turn';
+    turnWrap.title = rawStatus;
+    const turnMain = document.createElement('span');
+    turnMain.className = 'okey-turn-main';
+    turnMain.textContent = cut >= 0 ? rawStatus.slice(0, cut) : rawStatus;
+    turnWrap.appendChild(turnMain);
+    if (cut >= 0) {
+      const turnSub = document.createElement('span');
+      turnSub.className = 'okey-turn-sub';
+      turnSub.textContent = rawStatus.slice(cut + 3);
+      turnWrap.appendChild(turnSub);
+    }
+    topBar.appendChild(turnWrap);
 
     if (vm.turnTimer) {
       timerEl = document.createElement('span');
       timerEl.className = 'okey-timer-pill';
+      timerEl.setAttribute('role', 'timer');
       topBar.appendChild(timerEl);
       syncTimerLoop(vm.turnTimer);
     } else {
       stopTimerLoop();
     }
 
-    const meta = document.createElement('div');
-    meta.className = 'okey-hud-meta';
-
-    const infoSpan = document.createElement('span');
-    infoSpan.className = 'okey-hud-info';
-    const tableTag = `Masa ${(vm.tableId ?? 0) + 1}`;
-    const teamTag = vm.takimli ? ' · Takımlı' : '';
-    infoSpan.textContent = `${tableTag}${teamTag} · ${vm.roundText}`;
-    meta.appendChild(infoSpan);
-
-    if (vm.hasScorebook) {
-      meta.appendChild(
-        makeBtn(
-          vm.scorebookCollapsed ? 'Defter' : 'Defteri Gizle',
-          'okey-btn okey-hud-btn',
-          () => emit({ type: 'toggleScorebook' })
-        )
-      );
+    if (vm.roundText) {
+      const sep = document.createElement('span');
+      sep.className = 'okey-hud-sep';
+      topBar.appendChild(sep);
+      const round = document.createElement('span');
+      round.className = 'okey-hud-round';
+      round.textContent = vm.takimli ? `${vm.roundText} · Takımlı` : vm.roundText;
+      topBar.appendChild(round);
     }
+
+    const sep2 = document.createElement('span');
+    sep2.className = 'okey-hud-sep';
+    topBar.appendChild(sep2);
+
+    const icons = document.createElement('div');
+    icons.className = 'okey-hud-icons';
 
     // Taş sesleri aç/kapa (tercih localStorage'da; HUD yeniden çizilse de korunur)
-    const soundBtn = makeBtn(soundLabel(), 'okey-btn okey-hud-btn', () => {
+    const soundBtn = makeIconBtn(ICON_SOUND_ON, soundLabel(), () => {
       toggleSoundMuted();
-      soundBtn.textContent = soundLabel();
-      soundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+      paintSoundBtn(soundBtn);
     });
-    soundBtn.setAttribute('aria-pressed', isSoundMuted() ? 'true' : 'false');
+    paintSoundBtn(soundBtn);
     currentSoundBtn = soundBtn;
-    meta.appendChild(soundBtn);
+    icons.appendChild(soundBtn);
 
     if (spectator) {
-      meta.appendChild(
-        makeBtn('İzlemeyi Kapat (Q)', 'okey-btn okey-hud-btn', () =>
-          emit({ type: 'stopSpectating' })
-        )
+      icons.appendChild(
+        makeIconBtn(ICON_LEAVE, 'İzlemeyi kapat (Q)', () => emit({ type: 'stopSpectating' }), 'Q')
       );
     } else {
-      meta.appendChild(
-        makeBtn('Kalk (Q)', 'okey-btn okey-hud-btn', () => emit({ type: 'stand' }))
+      icons.appendChild(
+        makeIconBtn(ICON_LEAVE, 'Masadan kalk (Q)', () => emit({ type: 'stand' }), 'Q')
       );
     }
 
-    topBar.appendChild(meta);
+    topBar.appendChild(icons);
     hudEl.appendChild(topBar);
 
     // --- 2) Oyun Bitti (tüm eller tamamlandı) kartı ---
@@ -854,17 +905,15 @@ export function createOkeyHUD({ onIntent }) {
         midGroup.appendChild(
           makeBtn('İptal', 'okey-btn', () => emit({ type: 'cancelCiftMeld' }))
         );
-      } else {
+      } else if (vm.canPlay) {
         const tip = document.createElement('span');
         tip.className = 'okey-hud-tip';
-        tip.textContent = vm.canPlay
-          ? 'İşle: taşı diziye veya 2 taşı çift alanına sürükle'
-          : 'Sıra sende değil';
+        tip.textContent = 'İşle: taşı diziye ya da 2 taşı çift alanına sürükle';
         midGroup.appendChild(tip);
       }
     }
 
-    bottomBar.appendChild(midGroup);
+    if (midGroup.childNodes.length > 0) bottomBar.appendChild(midGroup);
 
     // Sağ: hamle ipucu
     const rightGroup = document.createElement('div');
@@ -880,7 +929,7 @@ export function createOkeyHUD({ onIntent }) {
           : 'Desteden taşı ıstakana sürükle';
       }
     } else if (vm.canPlay) {
-      hint.textContent = 'Atmak için taşı sağdaki AT alanına sürükle (çift tık da olur)';
+      hint.textContent = 'At: taşı sağdaki AT alanına sürükle ya da çift tıkla';
     } else {
       hint.textContent = '';
     }

@@ -1200,15 +1200,21 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     const title = document.createElement('span');
     title.className = 'scorebook-title';
     const modeTag = isTakimli ? ' · Takımlı' : '';
-    title.textContent = defter.oyun_bitti
-      ? `Puan Defteri${modeTag} (Bitti)`
-      : `Puan Defteri${modeTag} (El ${defter.aktif_el_no}/${defter.el_sayisi})`;
+    // Küçültülmüş defter tek satırlık sekme: yalnız "Defter" ve el
+    title.textContent = scorebookCollapsed
+      ? defter.oyun_bitti
+        ? 'Defter · Bitti'
+        : `Defter · ${defter.aktif_el_no}/${defter.el_sayisi}`
+      : defter.oyun_bitti
+        ? `Puan Defteri${modeTag} (Bitti)`
+        : `Puan Defteri${modeTag} (El ${defter.aktif_el_no}/${defter.el_sayisi})`;
     head.appendChild(title);
 
     const toggleBtn = document.createElement('button');
     toggleBtn.type = 'button';
     toggleBtn.className = 'scorebook-toggle';
     toggleBtn.textContent = scorebookCollapsed ? 'Aç' : 'Küçült';
+    toggleBtn.setAttribute('aria-expanded', scorebookCollapsed ? 'false' : 'true');
     toggleBtn.addEventListener('click', () => {
       scorebookCollapsed = !scorebookCollapsed;
       markTableDirtyAndRender(ts);
@@ -1604,19 +1610,19 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         statusVariant = 'my-turn';
         if (canDraw) {
           if (masa.deste_sayisi === 0) {
-            statusText = 'Sıra SENDE — Deste boş: soldan al veya Pas / Alma';
+            statusText = 'Sıra sende — Deste boş: soldan al veya Pas / Alma';
           } else {
             statusText = ts.gorunum.soldan_geri_birakti
-              ? 'Sıra SENDE — Desteden taş çekmelisin'
-              : 'Sıra SENDE — Desteden çek veya soldan al';
+              ? 'Sıra sende — Desteden taş çekmelisin'
+              : 'Sıra sende — Desteden çek veya soldan al';
           }
         } else if (leftPendingId !== null) {
-          statusText = 'Sıra SENDE — Soldan alınan taşı dizide kullan (veya Geri Bırak)';
+          statusText = 'Sıra sende — Soldan alınan taşı dizide kullan (veya Geri Bırak)';
         } else {
-          statusText = 'Sıra SENDE — Aç / İşle ve 1 taş at';
+          statusText = 'Sıra sende — Aç / İşle ve 1 taş at';
         }
       } else {
-        statusText = `Sıra: ${turnName} (${masa.tur_asamasi === 'Cekme' ? 'çekiyor' : 'oynuyor'})`;
+        statusText = `Sıra: ${turnName} — ${masa.tur_asamasi === 'Cekme' ? 'çekiyor' : 'oynuyor'}`;
       }
 
       if (
@@ -2019,7 +2025,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
 
   function syncHudYanciControls(vm) {
     if (!hudEl) return;
-    const meta = hudEl.querySelector('.okey-hud-meta');
+    const meta = hudEl.querySelector('.okey-hud-icons');
     if (!meta) return;
 
     const existingKick = meta.querySelector('[data-yanci-kaldir]');
@@ -2028,8 +2034,9 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     if (vm && vm.isYanci) {
       const btns = meta.querySelectorAll('button');
       const lastBtn = btns.length > 0 ? btns[btns.length - 1] : null;
-      if (lastBtn && lastBtn.textContent === 'İzlemeyi Kapat (Q)') {
-        lastBtn.textContent = 'Kalk (Q)';
+      if (lastBtn && lastBtn.getAttribute('aria-label') === 'İzlemeyi kapat (Q)') {
+        lastBtn.title = 'Kalk (Q)';
+        lastBtn.setAttribute('aria-label', 'Kalk (Q)');
       }
     }
 
@@ -2037,6 +2044,8 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       const kickBtn = document.createElement('button');
       kickBtn.type = 'button';
       kickBtn.className = 'okey-btn okey-hud-btn okey-btn-danger';
+      kickBtn.style.padding = '3px 8px';
+      kickBtn.style.fontSize = '0.72rem';
       kickBtn.setAttribute('data-yanci-kaldir', '1');
       kickBtn.textContent = 'Yancıyı kaldır';
       if (vm.myYanciName) {
