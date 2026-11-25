@@ -10,6 +10,32 @@ pub fn gecerli_ikram_turu(tur: &str) -> Option<&'static str> {
     IKRAM_TURLERI.iter().copied().find(|&t| t == tur)
 }
 
+const MIN_DISCORD_SNOWFLAKE_LEN: usize = 17;
+const MAX_DISCORD_SNOWFLAKE_LEN: usize = 20;
+const MAX_PLAYER_ID_LEN: usize = 32;
+
+/// Discord kullanıcı snowflake kimliğini doğrular: 17-20 ASCII rakam ve geçerli u64.
+pub fn is_valid_discord_snowflake(s: &str) -> bool {
+    let len = s.len();
+    (MIN_DISCORD_SNOWFLAKE_LEN..=MAX_DISCORD_SNOWFLAKE_LEN).contains(&len)
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().is_ok()
+}
+
+/// İstemciden gelen oyuncu kimliğini doğrular (kısa, ASCII alfanümerik / `_` / `-`).
+fn parse_player_id(val: &Value) -> Option<String> {
+    let s = val.as_str()?;
+    if s.is_empty()
+        || s.len() > MAX_PLAYER_ID_LEN
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
 /// İstemciden gelen doğrulanmış mesaj türleri
 pub enum ClientMsg {
     Join {
@@ -77,6 +103,25 @@ pub enum ClientMsg {
     Ping {
         id: u32,
     },
+    /// Admin: oyuncuyu masadan anında kaldır (`{ t: "admin_kaldir", hedef }`)
+    AdminKaldir {
+        hedef: String,
+    },
+    /// Admin: belirli Discord kullanıcısının masaya oturmasını engelle/aç
+    AdminEngelle {
+        hedef_discord_id: String,
+        engelle: bool,
+    },
+    /// Admin: düşme (dönüş) penceresinde dolu-rezerve koltuğa oturtma
+    AdminOturt {
+        masa: usize,
+        koltuk: usize,
+        hedef: String,
+    },
+    /// Admin: masadaki oyunu bozma / yeniden başlatma
+    AdminBoz {
+        masa: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -138,12 +183,24 @@ pub struct PlayerSnapshot {
     pub away: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// Yalnız admin'e giden state yayınında doldurulur; diğerlerine asla gönderilmez.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discord_id: Option<String>,
+    /// Yalnız admin'e giden state yayınında doldurulur; diğerlerine asla gönderilmez.
+    #[serde(skip_serializing_if = "is_false")]
+    pub engelli: bool,
 }
 
 #[derive(Serialize)]
 pub struct StateMsg {
     pub t: &'static str,
     pub players: Vec<PlayerSnapshot>,
+    /// Yalnız adminin kendisine true olarak gider; diğerlerine asla gönderilmez.
+    #[serde(skip_serializing_if = "is_false")]
+    pub ben_admin: bool,
+    /// Yalnız adminin kendisine giden engelli Discord kimlik listesi; diğerlerine asla gönderilmez.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engellenenler: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -322,6 +379,36 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
                 Some(v) => parse_u32(v)?,
             };
             Some(ClientMsg::Ping { id })
+        }
+        "admin_kaldir" => {
+            let hedef = parse_player_id(obj.get("hedef")?)?;
+            Some(ClientMsg::AdminKaldir { hedef })
+        }
+        "admin_engelle" => {
+            let hedef_discord_id = obj
+                .get("hedef_discord_id")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_discord_snowflake(s))?
+                .to_owned();
+            let engelle = obj.get("engelle")?.as_bool()?;
+            Some(ClientMsg::AdminEngelle {
+                hedef_discord_id,
+                engelle,
+            })
+        }
+        "admin_oturt" => {
+            let masa = parse_index(obj.get("masa")?, table_count)?;
+            let koltuk = parse_index(obj.get("koltuk")?, seat_count)?;
+            let hedef = parse_player_id(obj.get("hedef")?)?;
+            Some(ClientMsg::AdminOturt {
+                masa,
+                koltuk,
+                hedef,
+            })
+        }
+        "admin_boz" => {
+            let masa = parse_index(obj.get("masa")?, table_count)?;
+            Some(ClientMsg::AdminBoz { masa })
         }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
@@ -552,5 +639,111 @@ mod tests {
 
         let pong = serde_json::to_value(&PongMsg { t: "pong", id: 7 }).expect("pong JSON");
         assert_eq!(pong, serde_json::json!({ "t": "pong", "id": 7 }));
+    }
+
+    #[test]
+    fn admin_mesajlari_ayristirilir_ve_gecersiz_girdiler_reddedilir() {
+        assert!(is_valid_discord_snowflake("900000000000000001"));
+        assert!(is_valid_discord_snowflake("10000000000000000")); // 17 rakam
+        assert!(is_valid_discord_snowflake("18446744073709551615")); // u64::MAX (20 rakam)
+        assert!(!is_valid_discord_snowflake("1234567890123456")); // 16 rakam
+        assert!(!is_valid_discord_snowflake("123456789012345678901")); // 21 rakam
+        assert!(!is_valid_discord_snowflake("99999999999999999999")); // > u64::MAX
+        assert!(!is_valid_discord_snowflake("90000000000000000a"));
+        assert!(!is_valid_discord_snowflake(" 900000000000000001"));
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_kaldir","hedef":"p2"}"#, 4, 2),
+            Some(ClientMsg::AdminKaldir { ref hedef }) if hedef == "p2"
+        ));
+        assert!(parse_client_msg(r#"{"t":"admin_kaldir","hedef":""}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_kaldir","hedef":"p 2"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(
+            &format!(r#"{{"t":"admin_kaldir","hedef":"{}"}}"#, "a".repeat(33)),
+            4,
+            2
+        )
+        .is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_kaldir"}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(
+                r#"{"t":"admin_engelle","hedef_discord_id":"900000000000000002","engelle":true}"#,
+                4,
+                2
+            ),
+            Some(ClientMsg::AdminEngelle {
+                ref hedef_discord_id,
+                engelle: true,
+            }) if hedef_discord_id == "900000000000000002"
+        ));
+        assert!(matches!(
+            parse_client_msg(
+                r#"{"t":"admin_engelle","hedef_discord_id":"900000000000000002","engelle":false}"#,
+                4,
+                2
+            ),
+            Some(ClientMsg::AdminEngelle {
+                ref hedef_discord_id,
+                engelle: false,
+            }) if hedef_discord_id == "900000000000000002"
+        ));
+        assert!(parse_client_msg(
+            r#"{"t":"admin_engelle","hedef_discord_id":"12345","engelle":true}"#,
+            4,
+            2
+        )
+        .is_none());
+        assert!(parse_client_msg(
+            r#"{"t":"admin_engelle","hedef_discord_id":"900000000000000002","engelle":"evet"}"#,
+            4,
+            2
+        )
+        .is_none());
+
+        assert!(matches!(
+            parse_client_msg(
+                r#"{"t":"admin_oturt","masa":1,"koltuk":3,"hedef":"p5"}"#,
+                4,
+                2
+            ),
+            Some(ClientMsg::AdminOturt {
+                masa: 1,
+                koltuk: 3,
+                ref hedef,
+            }) if hedef == "p5"
+        ));
+        assert!(
+            parse_client_msg(r#"{"t":"admin_oturt","masa":2,"koltuk":0,"hedef":"p5"}"#, 4, 2)
+                .is_none()
+        );
+        assert!(
+            parse_client_msg(r#"{"t":"admin_oturt","masa":0,"koltuk":4,"hedef":"p5"}"#, 4, 2)
+                .is_none()
+        );
+        assert!(parse_client_msg(
+            r#"{"t":"admin_oturt","masa":-1,"koltuk":0,"hedef":"p5"}"#,
+            4,
+            2
+        )
+        .is_none());
+        assert!(parse_client_msg(
+            r#"{"t":"admin_oturt","masa":0,"koltuk":0,"hedef":""}"#,
+            4,
+            2
+        )
+        .is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_boz","masa":0}"#, 4, 2),
+            Some(ClientMsg::AdminBoz { masa: 0 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_boz","masa":1}"#, 4, 2),
+            Some(ClientMsg::AdminBoz { masa: 1 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"admin_boz","masa":2}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_boz","masa":-1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_boz"}"#, 4, 2).is_none());
     }
 }

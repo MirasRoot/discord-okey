@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { createAdminPanel } from './admin.js';
 import { createAvatar } from './avatar.js';
 import { createCameraControls } from './camera-controls.js';
 import { INTERACT, LOUNGE_SEATS, MAP_LIMIT, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
@@ -74,6 +75,8 @@ const PING_TIMEOUT_MS = 5000;
 let myId = null;
 let joined = false;
 let seatedCount = 0;
+let isAdmin = false;
+let adminBlockedIds = [];
 
 let lastPunchSentAt = 0;
 let lastMoveSentAt = -Infinity;
@@ -204,6 +207,7 @@ const SEAT_ZOOM_MOVE = 0.5; // en yakında kameranın odak noktasına kat ettiğ
 const SEAT_ZOOM_LOOK = 0.75; // en yakında bakış noktasının odağa kayma oranı
 
 let tables3d = [];
+let adminPanel = null;
 let settingsPanel = null;
 let ikram = null;
 
@@ -401,6 +405,8 @@ function addPlayer(data) {
     yanci: yanciInfo.seat,
     salon: extractSalon(data),
     away: isAway,
+    discordId: typeof data.discord_id === 'string' ? data.discord_id : null,
+    engelli: Boolean(data.engelli),
     anim: data.anim || 'idle',
     x: data.x,
     z: data.z,
@@ -457,6 +463,9 @@ const net = createNetClient({
     pendingPingId = null;
     currentPingMs = null;
     pendingLocalTeas.length = 0;
+    isAdmin = false;
+    adminBlockedIds = [];
+    if (adminPanel) adminPanel.setAdmin(false);
     if (settingsPanel && settingsPanel.isOpen()) settingsPanel.sync();
     if (joined) {
       ui.setReconnecting(true);
@@ -466,6 +475,9 @@ const net = createNetClient({
     pendingPingId = null;
     currentPingMs = null;
     pendingLocalTeas.length = 0;
+    isAdmin = false;
+    adminBlockedIds = [];
+    if (adminPanel) adminPanel.setAdmin(false);
     if (settingsPanel && settingsPanel.isOpen()) settingsPanel.sync();
     ui.setReplaced(true);
   },
@@ -537,6 +549,15 @@ settings.onChange((next, changed) => {
   if (changed.includes('puanGostergesi')) okeyUI.setScoreIndicator(next.puanGostergesi);
 });
 
+adminPanel = createAdminPanel({
+  send: (payload) => net.send(payload),
+  getPlayers: () => players.values(),
+  getMyId: () => myId,
+  getBlockedIds: () => adminBlockedIds,
+  getTableInfo: (tableId) => okeyUI.getTableAdminInfo(tableId),
+  tableCount: OKEY_TABLES.length,
+});
+
 settingsPanel = createSettingsPanel({
   store: settings,
   getPerfStatus: () => ({
@@ -545,6 +566,8 @@ settingsPanel = createSettingsPanel({
     perfVisible: perf.isPerfVisible(),
   }),
   getPingMs: () => currentPingMs,
+  extraSectionEl: adminPanel.element,
+  onSync: () => adminPanel.sync(),
   onOpenChange(open) {
     if (open) {
       keys.clear();
@@ -762,6 +785,9 @@ function handleServerMessage(msg) {
     clearAllPlayers();
     pendingLocalTeas.length = 0;
     currentPingMs = null;
+    isAdmin = false;
+    adminBlockedIds = [];
+    if (adminPanel) adminPanel.setAdmin(false);
     okeyUI.resetOnDisconnect();
     myId = msg.id;
     const me = addPlayer({
@@ -822,6 +848,8 @@ function handleServerMessage(msg) {
         me.name = sp.name;
         me.teaGiven = sp.teaGiven || 0;
         me.away = Boolean(sp.away);
+        me.discordId = typeof sp.discord_id === 'string' ? sp.discord_id : null;
+        me.engelli = Boolean(sp.engelli);
 
         // Oturma/kalkma durumu sunucudan senkronlanır
         if (
@@ -867,6 +895,8 @@ function handleServerMessage(msg) {
         remote.yanci = yanciInfo.seat;
         remote.salon = salon;
         remote.away = Boolean(sp.away);
+        remote.discordId = typeof sp.discord_id === 'string' ? sp.discord_id : null;
+        remote.engelli = Boolean(sp.engelli);
 
         const remoteAnim = sp.anim || 'idle';
         if (!remote.interp) {
@@ -907,6 +937,18 @@ function handleServerMessage(msg) {
 
     ui.setPlayerCount(players.size);
     syncOkeySeats();
+    const nextAdmin = msg.ben_admin === true;
+    isAdmin = nextAdmin;
+    adminBlockedIds =
+      nextAdmin && Array.isArray(msg.engellenenler)
+        ? msg.engellenenler.filter((id) => typeof id === 'string')
+        : [];
+    if (adminPanel) {
+      adminPanel.setAdmin(nextAdmin);
+      if (nextAdmin && settingsPanel && settingsPanel.isOpen()) {
+        adminPanel.sync();
+      }
+    }
     return;
   }
 
@@ -926,11 +968,30 @@ function handleServerMessage(msg) {
     }
     ui.setPlayerCount(players.size);
     syncOkeySeats();
+    if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
+      adminPanel.sync();
+    }
     return;
   }
 
   if (msg.t === 'okey_durum') {
     okeyUI.handleOkeyDurum(msg);
+    if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
+      adminPanel.sync();
+    }
+    return;
+  }
+
+  if (msg.t === 'okey_el_sonu') {
+    okeyUI.handleOkeyElSonu(msg);
+    return;
+  }
+
+  if (msg.t === 'okey_bozuldu') {
+    okeyUI.handleOkeyBozuldu(msg);
+    if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
+      adminPanel.sync();
+    }
     return;
   }
 
@@ -941,11 +1002,17 @@ function handleServerMessage(msg) {
 
   if (msg.t === 'okey_bitti') {
     okeyUI.handleOkeyBitti(msg);
+    if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
+      adminPanel.sync();
+    }
     return;
   }
 
   if (msg.t === 'okey_iptal') {
     okeyUI.handleOkeyIptal(msg);
+    if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
+      adminPanel.sync();
+    }
     return;
   }
 
@@ -996,6 +1063,14 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (!joined) return;
+
+  if (e.code === 'F9' && isAdmin && settingsPanel) {
+    e.preventDefault();
+    if (!e.repeat) {
+      settingsPanel.toggle();
+    }
+    return;
+  }
 
   if (settingsPanel && settingsPanel.isOpen()) {
     if (e.code === 'Escape' && !e.repeat) {

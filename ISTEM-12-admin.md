@@ -1,0 +1,11 @@
+# İstem: #12 admin (Neon)
+Terminal/run_command YOK, commit atma. Kapsam: server-rs/src/{main.rs,world.rs,protocol.rs,okey.rs}, client/src/{main.js,okey-ui.js,settings.js veya yeni client/src/admin.js}. Kurallar: C:\Users\mirac\Documents\MiracOS\🏰 300-Projects\Discord-Okey\Kurallar.md "Admin" ve "Bağlantı, ayrılma, düşme" bölümleri.
+GÜVENLİK (kritik): Admin kimliği yalnız sunucu env `KAHVEHANE_ADMIN_DISCORD_IDS` (virgülle ayrılmış Discord kullanıcı ID listesi, boşluk kırp, sayısal/uzunluk doğrula). ID'yi (Miraç'ın ID'si dahil) koda, teste (sabit), repoya, loga YAZMA; testlerde sahte ID'yi env/parametre ile ver. Admin kimliği yalnız Discord OAuth doğrulamasından gelen (sunucunun doğruladığı) kullanıcı ID'sinden belirlenir; istemciden gelen hiçbir alan/ad/ID iddiası admin yapmaz. Web modunda (Discord yok) admin YOK (dev web testinde yalnız test için env ile açıkça verilmiş sahte ID yolu varsa bile Discord modunda kapalı olmalı; en güvenlisi: web modunda admin tamamen kapalı, testler birim düzeyinde).
+Yetkiler (otomatik kurallar çalışmaya devam eder, admin üstte ek katman):
+1. `{t:"admin_kaldir", hedef}`: oyuncuyu masadan anında kaldır (koltuktan kalk; oyun oturumu varsa mevcut ayrılma/bozulma yolu).
+2. `{t:"admin_engelle", hedef_discord_id, engelle:bool}`: belirli kişinin masaya oturmasını engelle/aç (sunucu belleğinde, oturma reddi + bildirim).
+3. `{t:"admin_oturt", masa, koltuk, hedef}`: düşme (dönüş) penceresinde dolu-rezerve koltuğa oturtma (mevcut "kimse oturamaz" kuralına admin istisnası).
+4. `{t:"admin_boz", masa}`: oyunu bozma/yeniden başlatma (mevcut "okey_bozuldu" yolu, herkes kalkar, masa açılır).
+Admin olmayandan gelen her admin mesajı sessizce yok sayılır (bilgi sızdırma yok, cevap yok), rate limit mevcut genel sınır. Hedef/masa/koltuk girdileri sınırlı ve panic'siz doğrulanır. State yayınında admin bayrağı yalnız adminin kendisine gider (`ben_admin`), diğerlerine asla.
+İstemci: yalnız `ben_admin` true ise küçük admin paneli (ESC ayarlar menüsünde ayrı bölüm veya F-tuşuyla); oyuncu listesinden kaldır/engelle, masa için "oyunu boz". Tüm metinler textContent.
+Rust testleri: yetkisiz mesaj etkisiz, env ayrıştırma (boş/bozuk/boşluklu), her yetki, web modunda admin kapalı. Sonunda kısa `RAPOR-12-admin.md`.

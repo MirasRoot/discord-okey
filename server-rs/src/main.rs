@@ -4,7 +4,7 @@ mod okey;
 mod protocol;
 mod world;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,8 +27,8 @@ use crate::discord::{DiscordClient, DiscordConfig, DiscordError, ParticipantsFet
 use crate::okey::OkeyTiming;
 use crate::protocol::{parse_client_msg, ClientMsg, JoinHataMsg, PongMsg};
 use crate::world::{
-    Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC, PARTICIPANT_MISSING_CONFIRM, SEAT_COUNT,
-    TABLE_COUNT, TICK_MS,
+    admin_discord_ids_from_env, Delivery, World, MAX_MSG_BYTES, MAX_MSG_PER_SEC,
+    PARTICIPANT_MISSING_CONFIRM, SEAT_COUNT, TABLE_COUNT, TICK_MS,
 };
 
 const LISTEN_ADDR: &str = "127.0.0.1:3001";
@@ -59,16 +59,22 @@ struct RoomStore {
     rooms: HashMap<String, Arc<Mutex<World>>>,
     empty_since: HashMap<String, Instant>,
     okey_timing: OkeyTiming,
+    admin_discord_ids: HashSet<String>,
 }
 
 impl RoomStore {
     #[cfg(test)]
     fn new() -> Self {
-        Self::with_timing_and_dev(OkeyTiming::default(), false)
+        Self::with_timing_dev_and_admins(OkeyTiming::default(), false, HashSet::new())
     }
 
-    fn with_timing_and_dev(okey_timing: OkeyTiming, dev_dagitim: bool) -> Self {
+    fn with_timing_dev_and_admins(
+        okey_timing: OkeyTiming,
+        dev_dagitim: bool,
+        admin_discord_ids: HashSet<String>,
+    ) -> Self {
         let mut rooms = HashMap::new();
+        // Web odasında admin her zaman tamamen kapalıdır (boş admin kümesi).
         rooms.insert(
             WEB_ROOM_KEY.to_owned(),
             Arc::new(Mutex::new(World::with_timing_and_dev(
@@ -80,6 +86,7 @@ impl RoomStore {
             rooms,
             empty_since: HashMap::new(),
             okey_timing,
+            admin_discord_ids,
         }
     }
 
@@ -91,7 +98,15 @@ impl RoomStore {
         if self.rooms.len() >= MAX_ROOMS {
             return None;
         }
-        let world = Arc::new(Mutex::new(World::with_timing(self.okey_timing)));
+        // Web odasında admin asla etkinleştirilmez; yalnız Discord odalarına aktarılır.
+        let world = if key == WEB_ROOM_KEY {
+            Arc::new(Mutex::new(World::with_timing(self.okey_timing)))
+        } else {
+            Arc::new(Mutex::new(World::with_timing_and_admins(
+                self.okey_timing,
+                self.admin_discord_ids.clone(),
+            )))
+        };
         self.rooms.insert(key.to_owned(), Arc::clone(&world));
         self.empty_since.remove(key);
         Some(world)
@@ -326,9 +341,16 @@ async fn main() {
         eprintln!("DEV DAĞITIM AÇIK - yalnız yerel test");
     }
 
-    let rooms = Arc::new(Mutex::new(RoomStore::with_timing_and_dev(
+    let admin_discord_ids = if discord.is_some() {
+        admin_discord_ids_from_env()
+    } else {
+        HashSet::new()
+    };
+
+    let rooms = Arc::new(Mutex::new(RoomStore::with_timing_dev_and_admins(
         OkeyTiming::from_env(),
         dev_dagitim,
+        admin_discord_ids,
     )));
     let mut state = AppState::new(Arc::clone(&rooms), discord);
     state.client_ip_header = client_ip_header_from_env();
@@ -418,9 +440,7 @@ async fn tick_all_rooms(
             let mut world = world_arc.lock().await;
             let mut out = world.tick_okey(now);
             out.extend(world.expire_disconnected(now));
-            if let Some(d) = world.build_state_broadcast() {
-                out.push(d);
-            }
+            out.extend(world.build_state_deliveries());
             (out, world.is_empty())
         };
         all_deliveries.extend(deliveries);
@@ -912,12 +932,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                     ClientMsg::Sit { masa, seat } => (
                                         true,
                                         false,
-                                        world.handle_sit(pid, masa, seat).into_iter().collect(),
+                                        world.handle_sit_deliveries(pid, masa, seat),
                                     ),
                                     ClientMsg::SitSalon { salon } => (
                                         true,
                                         false,
-                                        world.handle_sit_salon(pid, salon).into_iter().collect(),
+                                        world.handle_sit_salon_deliveries(pid, salon),
                                     ),
                                     ClientMsg::YanciOtur { masa, koltuk } => (
                                         true,
@@ -967,6 +987,33 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                     ClientMsg::KatilimciDegisti => {
                                         (true, world.has_active_okey_game(), Vec::new())
                                     }
+                                    ClientMsg::AdminKaldir { hedef } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_kaldir(pid, &hedef, now),
+                                    ),
+                                    ClientMsg::AdminEngelle {
+                                        hedef_discord_id,
+                                        engelle,
+                                    } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_engelle(pid, &hedef_discord_id, engelle),
+                                    ),
+                                    ClientMsg::AdminOturt {
+                                        masa,
+                                        koltuk,
+                                        hedef,
+                                    } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_oturt(pid, masa, koltuk, &hedef, now),
+                                    ),
+                                    ClientMsg::AdminBoz { masa } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_boz(pid, masa, now),
+                                    ),
                                 }
                             }
                         };
@@ -3225,5 +3272,118 @@ mod tests {
             dropped.is_err(),
             "MAX_MSG_PER_SEC aşıldığında ek ping yok sayılmalıydı"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_env_ve_web_modunda_admin_tamamen_kapali() {
+        use crate::world::{parse_admin_discord_ids, ADMIN_DISCORD_IDS_ENV};
+
+        let admins = {
+            let _lock = env_lock().lock().await;
+            let _guard = EnvGuard::set(&[(
+                ADMIN_DISCORD_IDS_ENV,
+                Some("  900000000000000001 , bozuk , 900000000000000002 "),
+            )]);
+            let from_env = admin_discord_ids_from_env();
+            assert_eq!(from_env.len(), 2);
+            assert!(from_env.contains("900000000000000001"));
+            assert!(from_env.contains("900000000000000002"));
+            let _empty = EnvGuard::set(&[(ADMIN_DISCORD_IDS_ENV, Some("   "))]);
+            assert!(admin_discord_ids_from_env().is_empty());
+            from_env
+        };
+        assert_eq!(
+            admins,
+            parse_admin_discord_ids("900000000000000001,900000000000000002")
+        );
+
+        // RoomStore: env'de admin ID'leri olsa bile "web" odasında admin tamamen kapalıdır
+        let rooms = Arc::new(Mutex::new(RoomStore::with_timing_dev_and_admins(
+            OkeyTiming::default(),
+            false,
+            admins,
+        )));
+        let state = AppState::new(Arc::clone(&rooms), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Web istemcisi sahte admin/discord_id alanları ve admin ID adıyla katılır
+        let (mut s1, mut b1) = ws_connect(addr).await;
+        ws_send_text(
+            &mut s1,
+            r#"{"t":"join","mode":"web","name":"900000000000000001","admin":true,"ben_admin":true,"discord_id":"900000000000000001"}"#,
+        )
+        .await;
+        let w1 = ws_read_until_type(&mut s1, &mut b1, "welcome").await;
+        let pid1 = w1["id"].as_str().expect("p1 id").to_owned();
+        let st1 = ws_read_until_type(&mut s1, &mut b1, "state").await;
+        assert!(st1.get("ben_admin").is_none());
+        assert!(st1.get("engellenenler").is_none());
+
+        // 2. web oyuncusu masaya otursun
+        let (mut s2, mut b2) = ws_connect(addr).await;
+        ws_send_text(&mut s2, r#"{"t":"join","name":"Masadaki"}"#).await;
+        let w2 = ws_read_until_type(&mut s2, &mut b2, "welcome").await;
+        let pid2 = w2["id"].as_str().expect("p2 id").to_owned();
+        let web_world = Arc::clone(
+            rooms
+                .lock()
+                .await
+                .rooms
+                .get(WEB_ROOM_KEY)
+                .expect("web odası"),
+        );
+        {
+            let mut w = web_world.lock().await;
+            assert!(!w.is_admin(&pid1));
+            sit_at_table0(&mut w, &pid2, 0);
+        }
+
+        // Web modunda tüm admin komutları sessizce yok sayılır
+        ws_send_text(
+            &mut s1,
+            &format!(r#"{{"t":"admin_kaldir","hedef":"{pid2}"}}"#),
+        )
+        .await;
+        ws_send_text(
+            &mut s1,
+            r#"{"t":"admin_engelle","hedef_discord_id":"900000000000000002","engelle":true}"#,
+        )
+        .await;
+        ws_send_text(
+            &mut s1,
+            &format!(r#"{{"t":"admin_oturt","masa":0,"koltuk":0,"hedef":"{pid1}"}}"#),
+        )
+        .await;
+        ws_send_text(&mut s1, r#"{"t":"admin_boz","masa":0}"#).await;
+
+        // Ping göndererek önceki mesajların işlendiğini senkronize et; arada admin cevabı olmamalı
+        ws_send_text(&mut s1, r#"{"t":"ping","id":77}"#).await;
+        let pong = ws_read_until_type(&mut s1, &mut b1, "pong").await;
+        assert_eq!(pong["id"], 77);
+
+        // Masadaki oyuncu hâlâ koltuğunda (hiçbir admin komutu etki etmedi)
+        let st_after = web_world
+            .lock()
+            .await
+            .build_state_broadcast()
+            .expect("state");
+        let st_val: Value = serde_json::from_str(&st_after.payload).expect("state JSON");
+        assert!(st_val.get("ben_admin").is_none());
+        let p2_snap = st_val["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pid2)
+            .expect("p2 snapshot");
+        assert_eq!(p2_snap["seat"], 0);
     }
 }

@@ -155,6 +155,40 @@ impl OkeySession {
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default()
     }
+
+    /// Düşme (dönüş) penceresindeki dolu-rezerve koltuğu başka bir oyuncuya devreder (admin istisnası).
+    /// Yalnız devam eden oyunda ve `dusmus[seat]` etkin + kopma kaydı varken çalışır; önceki oyuncu id'sini döner.
+    pub fn replace_dropped_seat(
+        &mut self,
+        seat: usize,
+        new_id: String,
+        new_name: String,
+        now: Instant,
+        turn_base: Duration,
+    ) -> Option<String> {
+        if seat >= OYUNCU_SAYISI
+            || self.oyun.bitti_mi()
+            || !self.dusmus[seat]
+            || self.kopma_zamani[seat].is_none()
+        {
+            return None;
+        }
+        if self.seat_of(&new_id).is_some() {
+            return None;
+        }
+        let old_id = std::mem::replace(&mut self.oyuncu_idleri[seat], new_id);
+        self.oyuncu_adlari[seat] = new_name;
+        self.dusmus[seat] = false;
+        self.kopma_zamani[seat] = None;
+        self.ardisik_zaman_asimi[seat] = 0;
+        self.kapali_taslar[seat].clear();
+        if self.sonraki_el_bekliyor {
+            self.hazir[seat] = false;
+        } else if !self.el.bitti_mi() && self.el.sira() == seat {
+            self.sira_bitis = Some(now + turn_base);
+        }
+        Some(old_id)
+    }
 }
 
 #[derive(Serialize)]

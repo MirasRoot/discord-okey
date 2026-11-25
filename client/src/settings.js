@@ -158,6 +158,8 @@ function ensurePanelStyles() {
     }
     .settings-card {
       width: min(430px, 92vw);
+      max-height: 86vh;
+      overflow-y: auto;
       text-align: left;
       gap: 12px;
     }
@@ -243,6 +245,8 @@ export function createSettingsPanel({
   onOpenChange = null,
   onVolumeInput = null,
   onPerfFallback = null,
+  extraSectionEl = null,
+  onSync = null,
 } = {}) {
   if (typeof document === 'undefined' || !document.body) {
     return {
@@ -419,6 +423,10 @@ export function createSettingsPanel({
 
   card.appendChild(list);
 
+  if (extraSectionEl) {
+    card.appendChild(extraSectionEl);
+  }
+
   const actions = document.createElement('div');
   actions.className = 'okey-modal-actions';
   const closeBtn = document.createElement('button');
@@ -491,6 +499,8 @@ export function createSettingsPanel({
       pingVal.textContent = '—';
       pingVal.className = 'settings-val settings-ping-val';
     }
+
+    onSync?.();
   }
 
   store.onChange(() => sync());

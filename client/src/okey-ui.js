@@ -2386,7 +2386,8 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     if (tableId === null) return;
     const ts = tables[tableId];
 
-    const message = brokenGameMessage(msg);
+    const message =
+      msg.neden === 'admin' ? 'Yönetici oyunu bozdu.' : brokenGameMessage(msg);
     const defter = msg.defter || ts.defter || null;
     const isTakimli = Boolean(ts.takimli || (defter && defter.takimli));
     const wasWatchingOrSeated =
@@ -2506,6 +2507,18 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     render();
   }
 
+  function getTableAdminInfo(tableId) {
+    const ts = getTable(tableId);
+    if (!ts) {
+      return { hasSession: false, ongoing: false, dusmus: [false, false, false, false] };
+    }
+    return {
+      hasSession: tableHasActiveGame(ts),
+      ongoing: isGameOngoing(ts),
+      dusmus: ts.dusmus.slice(0, 4),
+    };
+  }
+
   return {
     syncTables,
     syncTable,
@@ -2522,6 +2535,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     clearSelection,
     hasActiveGame,
     isGameFinished,
+    getTableAdminInfo,
     isYanci: () => myYanciSeat !== null,
     isSpectating: () => spectatingTableId !== null,
     getSpectatingTableId: () => spectatingTableId,
