@@ -90,9 +90,9 @@ function showSoftwareRendererTipOnce() {
 }
 
 const PROFILES = {
-  yuksek: { dpr: 1.5, shadows: true, shadowType: THREE.PCFSoftShadowMap, pointLights: 4 },
-  orta: { dpr: 1.25, shadows: true, shadowType: THREE.PCFShadowMap, pointLights: 4 },
-  dusuk: { dpr: 1, shadows: false, shadowType: THREE.PCFShadowMap, pointLights: 2 },
+  yuksek: { dpr: 1.5, shadows: true, shadowType: THREE.PCFSoftShadowMap, pointLights: 4, maxAniso: 4, texMaxSize: 0 },
+  orta: { dpr: 1.25, shadows: true, shadowType: THREE.PCFShadowMap, pointLights: 4, maxAniso: 4, texMaxSize: 1024 },
+  dusuk: { dpr: 1, shadows: false, shadowType: THREE.PCFShadowMap, pointLights: 2, maxAniso: 1, texMaxSize: 512 },
 };
 
 const STORAGE_KEY = 'kahvehane.kalite';
@@ -166,6 +166,16 @@ export function createPerfAndQuality({
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, prof.dpr));
     renderer.setSize(window.innerWidth, window.innerHeight);
     if (world.setPointLightCount) world.setPointLightCount(prof.pointLights);
+    if (world.setTextureQuality) {
+      const hwAniso =
+        renderer && renderer.capabilities && typeof renderer.capabilities.getMaxAnisotropy === 'function'
+          ? renderer.capabilities.getMaxAnisotropy()
+          : 1;
+      world.setTextureQuality({
+        anisotropy: Math.min(prof.maxAniso, Math.max(1, hwAniso)),
+        maxSize: prof.texMaxSize,
+      });
+    }
     const shaderChange =
       renderer.shadowMap.enabled !== prof.shadows || renderer.shadowMap.type !== prof.shadowType;
     renderer.shadowMap.enabled = prof.shadows;

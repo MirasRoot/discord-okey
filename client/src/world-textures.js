@@ -1,13 +1,27 @@
 import * as THREE from 'three';
 
-// Küçük prosedürel dokular (harici asset yok). Tohumlu rastgele: her açılışta aynı görünüm.
-function rng(seed) {
-  let s = seed >>> 0;
-  return () => {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 4294967296;
-  };
-}
+// Gemini sahne dokuları (Vite statik URL analizi + saf Node uyumu için sabit dizge)
+const SCENE_ASSET_URLS = {
+  parke: new URL('./assets/sahne/parke.webp', import.meta.url).href,
+  kilim_kirmizi: new URL('./assets/sahne/kilim_kirmizi.webp', import.meta.url).href,
+  kilim_lacivert: new URL('./assets/sahne/kilim_lacivert.webp', import.meta.url).href,
+  cini_duvar: new URL('./assets/sahne/cini_duvar.webp', import.meta.url).href,
+  cini_kusak: new URL('./assets/sahne/cini_kusak.webp', import.meta.url).href,
+  masa_ahsap: new URL('./assets/sahne/masa_ahsap.webp', import.meta.url).href,
+  kece_yesil: new URL('./assets/sahne/kece_yesil.webp', import.meta.url).href,
+  tablo_bogaz: new URL('./assets/sahne/tablo_bogaz.webp', import.meta.url).href,
+  tablo_galata: new URL('./assets/sahne/tablo_galata.webp', import.meta.url).href,
+  afis_cay: new URL('./assets/sahne/afis_cay.webp', import.meta.url).href,
+  tv_bekleme: new URL('./assets/sahne/tv_bekleme.webp', import.meta.url).href,
+  tabela_zemin: new URL('./assets/sahne/tabela_zemin.webp', import.meta.url).href,
+};
+
+let currentAnisotropy = 4;
+let currentMaxSize = 0; // 0 = orijinal boyut; orta/düşük kalitede en büyük kenar (px)
+
+const trackedTextures = new Set();
+const imageCache = new Map(); // name -> { name, url, status, img, scaled, textures, listeners }
+const textureCache = new Map(); // varyant anahtarı -> THREE.Texture
 
 function makeCanvas(w, h) {
   const c = document.createElement('canvas');
@@ -16,14 +30,224 @@ function makeCanvas(w, h) {
   return c;
 }
 
+function makeFallbackCanvas(color = '#7a5236') {
+  const c = makeCanvas(2, 2);
+  const g = c.getContext('2d');
+  if (g) {
+    g.fillStyle = typeof color === 'number' ? `#${color.toString(16).padStart(6, '0')}` : color;
+    g.fillRect(0, 0, 2, 2);
+  }
+  return c;
+}
+
+function isImageReady(img) {
+  if (!img) return false;
+  if (typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement) {
+    return img.complete && img.naturalWidth > 0;
+  }
+  return true;
+}
+
+function configureTexture(tex, { wrapS, wrapT, repeatX = 1, repeatY = 1, offsetX = 0, offsetY = 0 } = {}) {
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = currentAnisotropy;
+  if (wrapS !== undefined) tex.wrapS = wrapS;
+  if (wrapT !== undefined) tex.wrapT = wrapT;
+  tex.repeat.set(repeatX, repeatY);
+  tex.offset.set(offsetX, offsetY);
+  trackedTextures.add(tex);
+  return tex;
+}
+
+export function registerSceneTexture(tex, opts = {}) {
+  return configureTexture(tex, opts);
+}
+
+function scaledImageFor(entry, maxSize) {
+  const img = entry.img;
+  if (!img) return null;
+  const w = img.naturalWidth || img.width || 0;
+  const h = img.naturalHeight || img.height || 0;
+  if (!maxSize || (w <= maxSize && h <= maxSize) || w === 0 || h === 0) {
+    return img;
+  }
+  let cached = entry.scaled.get(maxSize);
+  if (cached) return cached;
+  const scale = maxSize / Math.max(w, h);
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  const c = makeCanvas(tw, th);
+  const g = c.getContext('2d');
+  if (g) {
+    g.imageSmoothingEnabled = true;
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(img, 0, 0, tw, th);
+  }
+  entry.scaled.set(maxSize, c);
+  return c;
+}
+
+function getOrLoadImageEntry(name) {
+  let entry = imageCache.get(name);
+  if (entry) return entry;
+
+  const url = SCENE_ASSET_URLS[name];
+  entry = {
+    name,
+    url: url || null,
+    status: url ? 'loading' : 'error',
+    img: null,
+    scaled: new Map(),
+    textures: new Set(),
+    listeners: new Set(),
+  };
+  imageCache.set(name, entry);
+
+  if (!url || typeof Image === 'undefined') {
+    entry.status = 'error';
+    return entry;
+  }
+
+  const img = new Image();
+  img.decoding = 'async';
+  img.onload = () => {
+    entry.img = img;
+    entry.status = 'loaded';
+    const data = scaledImageFor(entry, currentMaxSize) || img;
+    for (const tex of entry.textures) {
+      tex.image = data;
+      tex.anisotropy = currentAnisotropy;
+      tex.needsUpdate = true;
+    }
+    for (const fn of entry.listeners) {
+      try {
+        fn(img);
+      } catch {
+        // yükleme dinleyicisi hatası sahneyi durdurmasın
+      }
+    }
+    entry.listeners.clear();
+  };
+  img.onerror = () => {
+    entry.status = 'error';
+    entry.listeners.clear();
+    // Yedek renk/canvas dokusu olduğu gibi kalır
+  };
+  img.src = url;
+  return entry;
+}
+
+// Kalite profiline göre anisotropy (en çok 4, düşükte 1) ve isteğe bağlı azami doku boyutu
+export function setSceneTextureQuality({ anisotropy, maxSize } = {}) {
+  const nextAniso =
+    Number.isFinite(anisotropy) ? Math.max(1, Math.min(4, Math.floor(anisotropy))) : currentAnisotropy;
+  const nextMaxSize =
+    Number.isFinite(maxSize) && maxSize >= 0 ? Math.floor(maxSize) : currentMaxSize;
+
+  const anisoChanged = nextAniso !== currentAnisotropy;
+  const sizeChanged = nextMaxSize !== currentMaxSize;
+  currentAnisotropy = nextAniso;
+  currentMaxSize = nextMaxSize;
+
+  if (sizeChanged) {
+    for (const entry of imageCache.values()) {
+      if (entry.status !== 'loaded' || !entry.img) continue;
+      const data = scaledImageFor(entry, currentMaxSize) || entry.img;
+      for (const tex of entry.textures) {
+        if (tex.image !== data) {
+          tex.image = data;
+          tex.anisotropy = currentAnisotropy;
+          tex.needsUpdate = true;
+        }
+      }
+    }
+  }
+
+  if (anisoChanged) {
+    for (const tex of trackedTextures) {
+      if (tex.anisotropy !== currentAnisotropy) {
+        tex.anisotropy = currentAnisotropy;
+        if (isImageReady(tex.image)) {
+          tex.needsUpdate = true;
+        }
+      }
+    }
+  }
+}
+
+// Paylaşılan görseli tek kez yükler ve hazır olunca geri çağırma çalıştırır (CanvasTexture tabelalar için)
+export function onSceneImage(name, callback) {
+  if (typeof callback !== 'function') return;
+  const entry = getOrLoadImageEntry(name);
+  if (entry.status === 'loaded' && entry.img) {
+    try {
+      callback(entry.img);
+    } catch {
+      // yoksay
+    }
+  } else if (entry.status === 'loading') {
+    entry.listeners.add(callback);
+  }
+}
+
+// Paylaşılan önbellekli sahne dokusu: yüklenmeden önce (veya hata halinde) yedek renk/tuval görünür
+export function sceneTexture(
+  name,
+  {
+    wrapS = THREE.ClampToEdgeWrapping,
+    wrapT = THREE.ClampToEdgeWrapping,
+    repeatX = 1,
+    repeatY = 1,
+    offsetX = 0,
+    offsetY = 0,
+    fallbackColor = '#7a5236',
+    fallbackCanvas = null,
+  } = {}
+) {
+  const entry = getOrLoadImageEntry(name);
+  const cacheKey = fallbackCanvas
+    ? null
+    : `${name}|${wrapS}|${wrapT}|${repeatX}|${repeatY}|${offsetX}|${offsetY}|${fallbackColor}`;
+
+  if (cacheKey) {
+    const cached = textureCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
+  const initialImage =
+    entry.status === 'loaded' && entry.img
+      ? scaledImageFor(entry, currentMaxSize) || entry.img
+      : fallbackCanvas || makeFallbackCanvas(fallbackColor);
+
+  const tex = new THREE.Texture(initialImage);
+  configureTexture(tex, { wrapS, wrapT, repeatX, repeatY, offsetX, offsetY });
+  tex.needsUpdate = true;
+
+  entry.textures.add(tex);
+  if (cacheKey) textureCache.set(cacheKey, tex);
+  return tex;
+}
+
+// --- Mevcut prosedürel dokular (kumarhane halısı + geriye uyum) ---
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
 function finish(canvas, repeatX = 1, repeatY = 1) {
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(repeatX, repeatY);
-  tex.anisotropy = 4;
-  return tex;
+  return configureTexture(tex, {
+    wrapS: THREE.RepeatWrapping,
+    wrapT: THREE.RepeatWrapping,
+    repeatX,
+    repeatY,
+  });
 }
 
 // Ahşap parke: 8 sıra kayan uçlu tahta, ton farkı + derz + damar
@@ -41,7 +265,6 @@ export function plankTexture(repeatX, repeatY, seed = 7) {
       const l = 0.82 + r() * 0.3;
       g.fillStyle = `rgb(${Math.round(150 * l)},${Math.round(100 * l)},${Math.round(62 * l)})`;
       g.fillRect(x, row * rowH, len, rowH);
-      // damar çizgileri
       g.strokeStyle = 'rgba(60,35,18,0.18)';
       g.lineWidth = 1;
       for (let k = 0; k < 3; k++) {
@@ -103,7 +326,6 @@ export function kilimTexture() {
   const g = c.getContext('2d');
   g.fillStyle = '#9e2f25';
   g.fillRect(0, 0, W, H);
-  // dış bordür
   g.fillStyle = '#1f2f4a';
   g.fillRect(0, 0, W, 22);
   g.fillRect(0, H - 22, W, 22);
@@ -130,11 +352,9 @@ export function kilimTexture() {
       g.fill();
     }
   }
-  // iç çizgi
   g.strokeStyle = '#f1dfb8';
   g.lineWidth = 3;
   g.strokeRect(30, 30, W - 60, H - 60);
-  // göbekler
   const centers = [
     [W / 2, H / 2, 56],
     [W / 2, 70, 26],
@@ -166,7 +386,7 @@ export function kilimTexture() {
   return tex;
 }
 
-// Çini: mavi-beyaz karo (çay ocağı tezgâh arkası)
+// Çini: mavi-beyaz karo (yedek / geriye uyum)
 export function ciniTexture(repeatX, repeatY) {
   const S = 128;
   const c = makeCanvas(S, S);
@@ -177,7 +397,6 @@ export function ciniTexture(repeatX, repeatY) {
   g.fillStyle = '#2a76b0';
   g.lineWidth = 4;
   g.strokeRect(2, 2, S - 4, S - 4);
-  // dört yapraklı lale/çiçek
   for (let k = 0; k < 4; k++) {
     g.save();
     g.translate(S / 2, S / 2);

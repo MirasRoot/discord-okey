@@ -23,6 +23,9 @@ function cached(key, make) {
 export function boxGeo(w, h, d) {
   return cached(`b${w}|${h}|${d}`, () => new THREE.BoxGeometry(w, h, d));
 }
+export function planeGeo(w, h) {
+  return cached(`p${w}|${h}`, () => new THREE.PlaneGeometry(w, h));
+}
 export function cylGeo(rt, rb, h, seg = 10) {
   return cached(`c${rt}|${rb}|${h}|${seg}`, () => new THREE.CylinderGeometry(rt, rb, h, seg));
 }
@@ -83,6 +86,53 @@ export class StaticBatch {
 
   box(key, w, h, d, x, y, z, color, ry = 0) {
     return this.add(key, boxGeo(w, h, d), color, x, y, z, 0, ry, 0);
+  }
+
+  // Dokulu kutu: her yüzün UV'sini metrik boyuta göre ölçekler (doku uzamasın, birleştirmede korunur)
+  boxUV(key, w, h, d, x, y, z, color = 0xffffff, tileU = 1, tileV = 1, ry = 0) {
+    const g = boxGeo(w, h, d).clone();
+    const uv = g.attributes.uv;
+    const norm = g.attributes.normal;
+    if (uv && norm) {
+      const invU = tileU > 0 ? 1 / tileU : 1;
+      const invV = tileV > 0 ? 1 / tileV : 1;
+      for (let i = 0; i < uv.count; i++) {
+        const ax = Math.abs(norm.getX(i));
+        const ay = Math.abs(norm.getY(i));
+        let su;
+        let sv;
+        if (ax > 0.5) {
+          su = d * invU;
+          sv = h * invV;
+        } else if (ay > 0.5) {
+          su = w * invU;
+          sv = d * invV;
+        } else {
+          su = w * invU;
+          sv = h * invV;
+        }
+        uv.setXY(i, uv.getX(i) * su, uv.getY(i) * sv);
+      }
+      uv.needsUpdate = true;
+    }
+    this.add(key, g, color, x, y, z, 0, ry, 0);
+    g.dispose();
+    return this;
+  }
+
+  // Dokulu düzlem: UV tekrarı birleştirmede korunur (4 duvar çini kuşağı tek çağrı)
+  planeUV(key, w, h, x, y, z, color = 0xffffff, rx = 0, ry = 0, rz = 0, repeatU = 1, repeatV = 1) {
+    const g = planeGeo(w, h).clone();
+    const uv = g.attributes.uv;
+    if (uv && (repeatU !== 1 || repeatV !== 1)) {
+      for (let i = 0; i < uv.count; i++) {
+        uv.setXY(i, uv.getX(i) * repeatU, uv.getY(i) * repeatV);
+      }
+      uv.needsUpdate = true;
+    }
+    this.add(key, g, color, x, y, z, rx, ry, rz);
+    g.dispose();
+    return this;
   }
 
   cyl(key, rt, rb, h, seg, x, y, z, color, rx = 0, rz = 0) {

@@ -20,7 +20,13 @@ import {
 import { createTeaGlassMesh } from './tea.js';
 import { addCounterPortrait } from './portrait.js';
 import { StaticBatch, boxGeo, coneGeo, cylGeo, sphereGeo, torusGeo } from './world-batch.js';
-import { carpetTexture, ciniTexture, kilimTexture, plankTexture } from './world-textures.js';
+import {
+  carpetTexture,
+  onSceneImage,
+  registerSceneTexture,
+  sceneTexture,
+  setSceneTextureQuality,
+} from './world-textures.js';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -122,20 +128,61 @@ function makeTextSign(text, { color = '#ffd27a', glow = '#ff9a3c', bg = 'rgba(20
   canvas.width = cw;
   canvas.height = ch;
   const g = canvas.getContext('2d');
-  g.fillStyle = bg;
-  g.fillRect(0, 0, cw, ch);
-  g.strokeStyle = color;
-  g.lineWidth = 6;
-  g.strokeRect(8, 8, cw - 16, ch - 16);
-  g.font = `bold ${Math.round(ch * 0.52)}px "Trebuchet MS", Arial, sans-serif`;
-  g.textAlign = 'center';
-  g.textBaseline = 'middle';
-  g.shadowColor = glow;
-  g.shadowBlur = 18;
-  g.fillStyle = color;
-  g.fillText(text, cw / 2, ch / 2 + 2);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+
+  function draw(bgImg) {
+    if (!g) return;
+    g.clearRect(0, 0, cw, ch);
+    if (bgImg && bgImg.naturalWidth > 0 && bgImg.naturalHeight > 0) {
+      // Tabelanın yatay oranına göre ahşap zemini ortadan kırparak çiz (sünme olmasın)
+      const iw = bgImg.naturalWidth;
+      const ih = bgImg.naturalHeight;
+      const targetAspect = cw / ch;
+      let sx = 0;
+      let sy = 0;
+      let sw = iw;
+      let sh = ih;
+      if (iw / ih > targetAspect) {
+        sw = ih * targetAspect;
+        sx = (iw - sw) * 0.5;
+      } else {
+        sh = iw / targetAspect;
+        sy = (ih - sh) * 0.5;
+      }
+      g.drawImage(bgImg, sx, sy, sw, sh, 0, 0, cw, ch);
+      // Yazı kontrastı için hafif koyu perde
+      g.fillStyle = 'rgba(14, 7, 3, 0.44)';
+      g.fillRect(0, 0, cw, ch);
+    } else {
+      g.fillStyle = bg;
+      g.fillRect(0, 0, cw, ch);
+    }
+    g.save();
+    g.strokeStyle = color;
+    g.lineWidth = 6;
+    g.strokeRect(8, 8, cw - 16, ch - 16);
+    g.font = `bold ${Math.round(ch * 0.52)}px "Trebuchet MS", Arial, sans-serif`;
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.lineJoin = 'round';
+    g.lineWidth = 5;
+    g.strokeStyle = 'rgba(12, 6, 2, 0.78)';
+    g.strokeText(text, cw / 2, ch / 2 + 2);
+    g.shadowColor = glow;
+    g.shadowBlur = 18;
+    g.fillStyle = color;
+    g.fillText(text, cw / 2, ch / 2 + 2);
+    g.restore();
+  }
+
+  draw(null);
+  const tex = registerSceneTexture(new THREE.CanvasTexture(canvas), {
+    wrapS: THREE.ClampToEdgeWrapping,
+    wrapT: THREE.ClampToEdgeWrapping,
+  });
+  onSceneImage('tabela_zemin', (img) => {
+    draw(img);
+    tex.needsUpdate = true;
+  });
   const mat = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
   return new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
 }
@@ -157,8 +204,11 @@ function makeTvScreen(w, h) {
   g.font = '14px "Trebuchet MS", Arial, sans-serif';
   g.fillStyle = 'rgba(255,255,255,0.45)';
   g.fillText('yakında', 128, 92);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  const tex = sceneTexture('tv_bekleme', {
+    wrapS: THREE.ClampToEdgeWrapping,
+    wrapT: THREE.ClampToEdgeWrapping,
+    fallbackCanvas: canvas,
+  });
   return new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex }));
 }
 
@@ -166,6 +216,7 @@ function makeTvScreen(w, h) {
 // Krokisi ve gerekçesi: .calisma/MEKAN-PLAN.md
 export function buildWorld(scene) {
   const lowEnd = isLowEnd();
+  setSceneTextureQuality({ anisotropy: lowEnd ? 1 : 4 });
 
   // Loş, sıcak iç mekân atmosferi
   scene.background = new THREE.Color(0x1a110b);
@@ -204,16 +255,43 @@ export function buildWorld(scene) {
     return pl;
   });
 
-  // --- Paylaşılan köşe-renkli malzemeler (birleşik mesh başına bir çizim çağrısı) ---
+  // --- Paylaşılan malzemeler (birleşik mesh başına bir çizim çağrısı) ---
   const matte = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.86 });
   const gloss = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.42 });
   const metal = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.3, metalness: 0.75 });
   const glow = new THREE.MeshBasicMaterial({ vertexColors: true });
+  const tableWoodMat = new THREE.MeshStandardMaterial({
+    map: sceneTexture('masa_ahsap', {
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.RepeatWrapping,
+      fallbackColor: C.woodDark,
+    }),
+    vertexColors: true,
+    roughness: 0.52,
+  });
+  const feltGreenMat = new THREE.MeshStandardMaterial({
+    map: sceneTexture('kece_yesil', {
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.RepeatWrapping,
+      fallbackColor: C.felt,
+    }),
+    roughness: 0.92,
+  });
+  const ciniKusakMat = new THREE.MeshStandardMaterial({
+    map: sceneTexture('cini_kusak', {
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      fallbackColor: '#dce6eb',
+    }),
+    roughness: 0.38,
+  });
   const MAT = {
     matte: { material: matte, cast: true, receive: true },
     gloss: { material: gloss, cast: true, receive: true },
     metal: { material: metal, cast: true, receive: false },
     glow: { material: glow },
+    tableWood: { material: tableWoodMat, cast: true, receive: true },
+    feltGreen: { material: feltGreenMat, cast: true, receive: true },
   };
   // Duvar üstü gölge vermez (oda içine geniş gölge düşmesin; görünüm önceki kesitli sürümle aynı)
   const WALL_MAT = {
@@ -221,6 +299,7 @@ export function buildWorld(scene) {
     gloss: { material: gloss, receive: true },
     metal: { material: metal },
     glow: { material: glow },
+    ciniKusak: { material: ciniKusakMat, receive: true },
   };
 
   const B = new StaticBatch(); // her zaman görünen statik dekor
@@ -251,34 +330,77 @@ export function buildWorld(scene) {
     mesh.receiveShadow = true;
     scene.add(mesh);
   }
-  addFloor(centerW, 0, plankTexture(centerW / 2, depth / 2, 7), 0xffffff, 0.74);
-  addFloor(wingW, -(ZONE_EDGE_X + wingW / 2), plankTexture(wingW / 2, depth / 2, 11), 0x9a7660, 0.7);
+  addFloor(
+    centerW,
+    0,
+    sceneTexture('parke', {
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.RepeatWrapping,
+      repeatX: 6,
+      repeatY: 19,
+      fallbackColor: '#7c5334',
+    }),
+    0xffffff,
+    0.72
+  );
+  addFloor(
+    wingW,
+    -(ZONE_EDGE_X + wingW / 2),
+    sceneTexture('parke', {
+      wrapS: THREE.RepeatWrapping,
+      wrapT: THREE.RepeatWrapping,
+      repeatX: 2.5,
+      repeatY: 19,
+      fallbackColor: '#7c5334',
+    }),
+    0xcfb29e,
+    0.7
+  );
   addFloor(wingW, ZONE_EDGE_X + wingW / 2, carpetTexture(wingW / 1.2, depth / 1.2), 0xffffff, 0.95);
 
-  // Kilimler: okey yuvaları + lounge + TV köşesi + giriş paspası (tek InstancedMesh)
-  const rugSpots = [
-    { x: 6.6, z: -14.7, sx: 0.78, sz: 0.62, ry: 0 },
-    ...OKEY_TABLE_SLOTS.map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
-    { x: -13.4, z: 8.8, sx: 0.8, sz: 1.05, ry: 0 },
-    { x: 0, z: 15.6, sx: 0.5, sz: 0.36, ry: 0 },
+  // Kilimler: okey yuvaları sırayla kırmızı/lacivert + lounge + TV köşesi + giriş paspası (2 InstancedMesh)
+  // 16:9 kilim dokusuna yakın 6.4x4.1 oran; uçlardaki açık saçak kenarı UV ile kırpılır, kenarlıklar tam oturur
+  const rugGeo = new THREE.PlaneGeometry(6.4, 4.1);
+  const redRugSpots = [
+    ...OKEY_TABLE_SLOTS.filter((_, i) => i % 2 === 0).map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
+    { x: -13.4, z: 8.8, sx: 0.92, sz: 1.0, ry: Math.PI / 2 },
+    { x: 0, z: 15.6, sx: 0.48, sz: 0.48, ry: 0 },
   ];
-  const rugMesh = new THREE.InstancedMesh(
-    new THREE.PlaneGeometry(5.6, 5.4),
-    new THREE.MeshStandardMaterial({ map: kilimTexture(), roughness: 0.96 }),
-    rugSpots.length
-  );
-  {
+  const blueRugSpots = [
+    ...OKEY_TABLE_SLOTS.filter((_, i) => i % 2 === 1).map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
+    { x: 6.6, z: -14.7, sx: 0.72, sz: 0.76, ry: 0 },
+  ];
+  function addRugInstances(spots, assetName, fallbackColor) {
+    if (spots.length === 0) return;
+    const mesh = new THREE.InstancedMesh(
+      rugGeo,
+      new THREE.MeshStandardMaterial({
+        map: sceneTexture(assetName, {
+          wrapS: THREE.ClampToEdgeWrapping,
+          wrapT: THREE.ClampToEdgeWrapping,
+          repeatX: 0.95,
+          repeatY: 0.99,
+          offsetX: 0.025,
+          offsetY: 0.005,
+          fallbackColor,
+        }),
+        roughness: 0.95,
+      }),
+      spots.length
+    );
     const dummy = new THREE.Object3D();
-    rugSpots.forEach((r, i) => {
+    spots.forEach((r, i) => {
       dummy.position.set(r.x, 0.012, r.z);
       dummy.rotation.set(-Math.PI / 2, r.ry, 0, 'YXZ');
       dummy.scale.set(r.sx, r.sz, 1);
       dummy.updateMatrix();
-      rugMesh.setMatrixAt(i, dummy.matrix);
+      mesh.setMatrixAt(i, dummy.matrix);
     });
+    mesh.receiveShadow = true;
+    scene.add(mesh);
   }
-  rugMesh.receiveShadow = true;
-  scene.add(rugMesh);
+  addRugInstances(redRugSpots, 'kilim_kirmizi', '#9e2f25');
+  addRugInstances(blueRugSpots, 'kilim_lacivert', '#1f2f4a');
 
   // --- Dış duvarlar: hep görünür (kesit gizleme yok; kamera duvar içinde tutulur, main.js).
   // Dört duvarın üst kısmı + duvar dekoru tek birleşik grupta: malzeme başına bir çizim çağrısı.
@@ -315,6 +437,17 @@ export function buildWorld(scene) {
     B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, t, WAINSCOT / 2, W - 0.06, C.woodDark);
     B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, -W + 0.06, WAINSCOT / 2, t, C.woodDark);
     B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, W - 0.06, WAINSCOT / 2, t, C.woodDark);
+  }
+
+  // Ahşap lambri üstü yatay çini kuşak (4 duvar tek birleşik mesh = 1 çizim çağrısı)
+  {
+    const bandH = 0.42;
+    const bandY = WAINSCOT + 0.04 + bandH / 2;
+    const bandRepU = 21;
+    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, 0, bandY, -W + 0.012, 0xffffff, 0, 0, 0, bandRepU, 1);
+    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, 0, bandY, W - 0.012, 0xffffff, 0, Math.PI, 0, bandRepU, 1);
+    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, -W + 0.012, bandY, 0, 0xffffff, 0, Math.PI / 2, 0, bandRepU, 1);
+    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, W - 0.012, bandY, 0, 0xffffff, 0, -Math.PI / 2, 0, bandRepU, 1);
   }
 
   // Duvar aplikleri (pirinç kol + sıcak küre); ışık maliyeti yok, yalnız emissive
@@ -373,18 +506,18 @@ export function buildWorld(scene) {
   const okeyDecorGroups = new Map();
   for (const tbl of OKEY_TABLES) {
     B.push(tbl.x, 0, tbl.z);
-    B.box('gloss', tbl.width, 0.14, tbl.depth, 0, tbl.height - 0.07, 0, C.woodDark);
-    B.box('matte', tbl.width - 0.22, 0.03, tbl.depth - 0.22, 0, tbl.height + 0.01, 0, C.felt);
+    B.boxUV('tableWood', tbl.width, 0.14, tbl.depth, 0, tbl.height - 0.07, 0, 0xffffff, 1.6, 0.9);
+    B.boxUV('feltGreen', tbl.width - 0.22, 0.03, tbl.depth - 0.22, 0, tbl.height + 0.01, 0, 0xffffff, 0.8, 0.45);
     const e = tbl.width / 2 - 0.06;
     for (const lx of [-e, e]) for (const lz of [-e, e]) B.box('metal', 0.14, 0.15, 0.14, lx, tbl.height - 0.07, lz, C.brass);
     const legOffset = tbl.width / 2 - 0.2;
     for (const lx of [-legOffset, legOffset]) {
       for (const lz of [-legOffset, legOffset]) {
-        B.box('matte', 0.14, tbl.height - 0.12, 0.14, lx, (tbl.height - 0.12) / 2, lz, C.woodDark);
+        B.boxUV('tableWood', 0.14, tbl.height - 0.12, 0.14, lx, (tbl.height - 0.12) / 2, lz, 0xe8dfd6, 1.6, 0.9);
       }
     }
-    B.box('matte', tbl.width - 0.4, 0.06, 0.06, 0, 0.18, 0, C.woodDark);
-    B.box('matte', 0.06, 0.06, tbl.depth - 0.4, 0, 0.18, 0, C.woodDark);
+    B.boxUV('tableWood', tbl.width - 0.4, 0.06, 0.06, 0, 0.18, 0, 0xd8cec4, 1.6, 0.9);
+    B.boxUV('tableWood', 0.06, 0.06, tbl.depth - 0.4, 0, 0.18, 0, 0xd8cec4, 1.6, 0.9);
     B.pop();
 
     for (const s of tbl.seats) {
@@ -443,9 +576,9 @@ export function buildWorld(scene) {
   // --- Çay ocağı: kuzey duvarına yaslı semaver tezgâhı ---
   const ctr = SEMAVER_COUNTER;
   B.push(ctr.x, 0, ctr.z);
-  B.box('matte', ctr.width, ctr.height - 0.08, ctr.depth, 0, (ctr.height - 0.08) / 2, 0, C.woodRed);
+  B.boxUV('tableWood', ctr.width, ctr.height - 0.08, ctr.depth, 0, (ctr.height - 0.08) / 2, 0, 0xf2dcd0, 1.6, 0.9);
   B.box('gloss', ctr.width + 0.14, 0.08, ctr.depth + 0.12, 0, ctr.height - 0.04, 0.02, C.marble);
-  for (const i of [-1, 1]) B.box('matte', 1.5, 0.6, 0.04, i * 1.45, 0.5, ctr.depth / 2 + 0.01, C.woodMed);
+  for (const i of [-1, 1]) B.boxUV('tableWood', 1.5, 0.6, 0.04, i * 1.45, 0.5, ctr.depth / 2 + 0.01, 0xd8c4b4, 1.6, 0.9);
   B.add('metal', cylGeo(0.03, 0.03, ctr.width, 8), C.brass, 0, 0.18, ctr.depth / 2 + 0.16, 0, 0, Math.PI / 2);
   // Semaver (tepsi + gövde + demlik + musluk + kulplar)
   const top = ctr.height;
@@ -471,12 +604,21 @@ export function buildWorld(scene) {
   ocakSign.position.set(ctr.x, 0.55, ctr.z + ctr.depth / 2 + 0.035);
   scene.add(ocakSign);
 
-  // Kuzey duvarı: çini tezgâh arkası, büyük portre, raflar, TV yeri, çerçeveler
+  // Kuzey duvarı: çini tezgâh arkası, büyük portre, raflar, TV yeri, tablolar, çay afişi
   const ciniMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(ctr.width, 1.0),
-    new THREE.MeshStandardMaterial({ map: ciniTexture(ctr.width / 0.5, 2), roughness: 0.35 })
+    new THREE.PlaneGeometry(ctr.width, 1.02),
+    new THREE.MeshStandardMaterial({
+      map: sceneTexture('cini_duvar', {
+        wrapS: THREE.RepeatWrapping,
+        wrapT: THREE.ClampToEdgeWrapping,
+        repeatX: 2,
+        repeatY: 1,
+        fallbackColor: '#d9e3e8',
+      }),
+      roughness: 0.35,
+    })
   );
-  ciniMesh.position.set(ctr.x, WAINSCOT + 0.5, -W + 0.015);
+  ciniMesh.position.set(ctr.x, WAINSCOT + 0.04 + 0.51, -W + 0.022);
   ciniMesh.receiveShadow = true;
   wallGroups.north.add(ciniMesh);
   addCounterPortrait(wallGroups.north);
@@ -503,18 +645,38 @@ export function buildWorld(scene) {
   tvScreen.position.set(TV_SPOT.x, TV_SPOT.y, -W + 0.105);
   wallGroups.north.add(tvScreen);
 
-  // TV'nin simetriği: duvar saati + fotoğraf çerçeveleri
+  // TV'nin simetriği: duvar saati + Boğaz/Galata çerçeveli tabloları + çay ocağı yanında dikey afiş
   NB.add('gloss', cylGeo(0.36, 0.36, 0.06, 20), C.woodDark, -6.6, 3.55, -W + 0.04, Math.PI / 2, 0, 0);
   NB.add('matte', cylGeo(0.31, 0.31, 0.02, 20), C.cream, -6.6, 3.55, -W + 0.08, Math.PI / 2, 0, 0);
   NB.box('matte', 0.03, 0.22, 0.01, -6.6, 3.63, -W + 0.095, C.black);
   NB.add('matte', boxGeo(0.03, 0.16, 0.01), C.black, -6.55, 3.52, -W + 0.095, 0, 0, 1.0);
-  for (const [fx, fy, fw, fh, col] of [
-    [-7.8, 2.3, 0.7, 0.9, 0x6d7b5a],
-    [-6.6, 2.4, 0.9, 0.65, 0x8a5a3a],
-    [-5.4, 2.3, 0.6, 0.8, 0x45607a],
+  for (const [assetName, fx, fy, fw, fh, fallbackColor, brassTrim] of [
+    ['tablo_bogaz', -7.65, 2.35, 1.6, 0.9, 0x6d7b5a, true],
+    ['tablo_galata', -5.55, 2.35, 1.6, 0.9, 0x45607a, true],
+    ['afis_cay', -3.45, 2.45, 0.9, 1.35, 0xd8bd97, false],
   ]) {
-    NB.box('gloss', fw + 0.1, fh + 0.1, 0.05, fx, fy, -W + 0.03, C.woodDark);
-    NB.box('matte', fw, fh, 0.02, fx, fy, -W + 0.06, col);
+    const pad = brassTrim ? 0.14 : 0.08;
+    NB.box('gloss', fw + pad, fh + pad, 0.045, fx, fy, -W + 0.03, C.woodDark);
+    if (brassTrim) {
+      NB.box('metal', fw + 0.04, fh + 0.04, 0.05, fx, fy, -W + 0.034, C.brass);
+    }
+    const tex = sceneTexture(assetName, {
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      fallbackColor,
+    });
+    const artMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(fw, fh),
+      new THREE.MeshStandardMaterial({
+        map: tex,
+        emissive: 0xffffff,
+        emissiveMap: tex,
+        emissiveIntensity: 0.22,
+        roughness: brassTrim ? 0.65 : 0.72,
+      })
+    );
+    artMesh.position.set(fx, fy, -W + 0.062);
+    wallGroups.north.add(artMesh);
   }
 
   // --- Oyun bölgeleri (yalnız mekân + sade yer tutucu masa) ---
@@ -524,7 +686,7 @@ export function buildWorld(scene) {
     B.push(z.x, 0, z.z);
     for (const lx of [-0.58, 0.58]) for (const lz of [-1.1, 0, 1.1]) B.box('matte', 0.2, 0.62, 0.2, lx, 0.31, lz, C.woodDark);
     B.box('gloss', 1.56, 0.22, 2.76, 0, 0.71, 0, C.woodRed);
-    B.box('matte', 1.36, 0.04, 2.56, 0, 0.83, 0, C.felt);
+    B.boxUV('feltGreen', 1.36, 0.04, 2.56, 0, 0.83, 0, 0xffffff, 0.8, 0.45);
     for (const sx of [-0.73, 0.73]) B.box('gloss', 0.1, 0.08, 2.76, sx, 0.86, 0, C.woodDark);
     for (const sz of [-1.33, 1.33]) B.box('gloss', 1.56, 0.08, 0.1, 0, 0.86, sz, C.woodDark);
     for (const px of [-0.64, 0.64]) for (const pz of [-1.24, 0, 1.24]) B.cyl('matte', 0.06, 0.06, 0.012, 8, px, 0.853, pz, C.black);
@@ -711,6 +873,9 @@ export function buildWorld(scene) {
     // Kalite profili: ilk n nokta ışık yanar (ışık sayısı değişince shader'lar bir kez yeniden derlenir)
     setPointLightCount(n) {
       pointLights.forEach((pl, i) => (pl.visible = i < n));
+    },
+    setTextureQuality(opts) {
+      setSceneTextureQuality(opts);
     },
     setOkeyDecorVisible(tableIdOrVisible, maybeVisible) {
       if (typeof tableIdOrVisible === 'number') {
