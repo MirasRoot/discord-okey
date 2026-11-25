@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createAvatar } from './avatar.js';
+import { createCameraControls } from './camera-controls.js';
 import { INTERACT, LOUNGE_SEATS, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createNetClient } from './net.js';
@@ -85,10 +86,8 @@ let ePrefersSit = false;
 let ePrefersWatch = false;
 
 // --- Kamera ve Giriş Kontrolleri ---
+const inDiscord = isInDiscord();
 const keys = new Set();
-let isDragging = false;
-let lastMouseX = 0;
-let lastMouseY = 0;
 
 let camYaw = 0;
 let camPitch = 0.48;
@@ -124,40 +123,19 @@ const SEAT_ZOOM_LOOK = 0.75; // en yakında bakış noktasının odağa kayma or
 let tables3d = [];
 let settingsPanel = null;
 
-renderer.domElement.addEventListener('mousedown', (e) => {
-  if (e.button !== 0) return;
-  if (settingsPanel && settingsPanel.isOpen()) return;
-  const me = myId ? players.get(myId) : null;
-  // Oturmuşken kamera fareyle dönmez; okey nesnesi üstünde de kamera sürüklemesi başlamaz
-  if (me && me.seat !== null) return;
-  if (tables3d.some((t) => t.pick(e.clientX, e.clientY) !== null)) return;
-  isDragging = true;
-  lastMouseX = e.clientX;
-  lastMouseY = e.clientY;
-});
 
-window.addEventListener('mousemove', (e) => {
-  if (isDragging) {
-    const dx = e.clientX - lastMouseX;
-    const dy = e.clientY - lastMouseY;
-    lastMouseX = e.clientX;
-    lastMouseY = e.clientY;
-
-    const sens = settings.getKey('fareHassasiyeti');
-    camYaw -= dx * 0.006 * sens;
-    camPitch = clamp(camPitch + dy * 0.005 * sens, 0.22, 1.15);
-    return;
-  }
-
-  // Oturmuşken hafif parallax (kamera dönmez)
-  const w = window.innerWidth || 1;
-  const h = window.innerHeight || 1;
-  parallaxX = clamp((e.clientX / w) * 2 - 1, -1, 1);
-  parallaxY = clamp(-((e.clientY / h) * 2 - 1), -1, 1);
-});
-
-window.addEventListener('mouseup', () => {
-  isDragging = false;
+const cameraControls = createCameraControls({
+  domElement: renderer.domElement,
+  inDiscord,
+  onLook(dYaw, dPitch) {
+    camYaw -= dYaw;
+    camPitch = clamp(camPitch + dPitch, 0.15, 1.15);
+  },
+  getSensitivity: () => settings.getKey('fareHassasiyeti'),
+  onParallax(px, py) {
+    parallaxX = px;
+    parallaxY = py;
+  },
 });
 
 renderer.domElement.addEventListener(
@@ -191,6 +169,7 @@ renderer.domElement.addEventListener(
       }
       return;
     }
+    if (me && (me.salon !== null || okeyUI.isSpectating())) return;
     e.preventDefault();
     camDistance = clamp(camDistance + e.deltaY * 0.005, 4.5, 14.0);
   },
@@ -205,7 +184,6 @@ window.addEventListener('resize', () => {
 
 window.addEventListener('blur', () => {
   keys.clear();
-  isDragging = false;
   for (let i = 0; i < tables3d.length; i++) tables3d[i].cancelDrag();
 });
 
@@ -230,6 +208,17 @@ function extractSalon(sp) {
 
 // Kamera dış duvarların içinde kalır: origin -> pos doğrusu duvar düzlemini geçiyorsa pos öne çekilir
 const CAM_WALL_LIMIT = WALL_INNER - 0.3;
+const HEAD_CENTER_STAND = 1.56;
+const HEAD_TOP_STAND = 1.79;
+const HEAD_CENTER_SIT = 1.39;
+const HEAD_TOP_SIT = 1.62;
+const CAM_CLOSE_HEAD_CLEARANCE = 0.4; // yakın mesafede kamerayı baş hizasının ~0.4 m üstüne çıkar
+const CAM_CLOSE_LIFT_START = 1.4;
+const CAM_CLOSE_LIFT_FULL = 0.9;
+const AVATAR_FADE_DIST = 0.9;
+const AVATAR_HIDE_DIST = 0.5;
+const AVATAR_FADE_OPACITY = 0.25;
+
 function constrainCameraToRoom(origin, pos) {
   let t = 1;
   const L = CAM_WALL_LIMIT;
@@ -242,6 +231,37 @@ function constrainCameraToRoom(origin, pos) {
   if (t < 1) {
     t = Math.max(0, t);
     pos.set(origin.x + dx * t, origin.y + (pos.y - origin.y) * t, origin.z + dz * t);
+  }
+}
+
+function clampCameraXZToRoom(pos) {
+  pos.x = clamp(pos.x, -CAM_WALL_LIMIT, CAM_WALL_LIMIT);
+  pos.z = clamp(pos.z, -CAM_WALL_LIMIT, CAM_WALL_LIMIT);
+}
+
+function updateLocalAvatarVisibility(me) {
+  if (!me) return;
+  // Okey masasında otururken kendi avatarım birinci şahıs kamerasını kapatmasın diye gizlenir
+  if (me.seat !== null) {
+    me.avatar.setVisibility(false);
+    return;
+  }
+  const isSitting = me.salon !== null;
+  const headY = isSitting ? HEAD_CENTER_SIT : HEAD_CENTER_STAND;
+  const dx = camera.position.x - me.x;
+  const dy = camera.position.y - headY;
+  const dz = camera.position.z - me.z;
+  const horizDist = Math.hypot(dx, dz);
+  const dist3D = Math.hypot(dx, dy, dz);
+  // Baş/gövde yüksekliği civarındayken yatay yakınlığı baz al (baş üstüne kalkınca da soluklaşsın/gizlensin)
+  const dist = Math.abs(dy) < 1.4 ? horizDist : dist3D;
+
+  if (dist < AVATAR_HIDE_DIST) {
+    me.avatar.setVisibility(false);
+  } else if (dist < AVATAR_FADE_DIST) {
+    me.avatar.setVisibility(true, AVATAR_FADE_OPACITY);
+  } else {
+    me.avatar.setVisibility(true, 1);
   }
 }
 
@@ -307,8 +327,6 @@ function getAvatarById(id) {
 }
 
 // --- Arayüz ve Ağ ---
-const inDiscord = isInDiscord();
-
 const net = createNetClient({
   onConnected() {
     ui.setReconnecting(false);
@@ -399,7 +417,7 @@ settingsPanel = createSettingsPanel({
   onOpenChange(open) {
     if (open) {
       keys.clear();
-      isDragging = false;
+      if (document.exitPointerLock) document.exitPointerLock();
     }
   },
   onVolumeInput(vol) {
@@ -978,7 +996,7 @@ function updateInteractions(me) {
   } else if (nearestPlayer) {
     ui.setHint(canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);
   } else {
-    ui.setHint('WASD: Yürü · Shift: Koş · Fare: Kamera', true);
+    ui.setHint(cameraControls.getStandingHint(), true);
   }
 }
 
@@ -1021,11 +1039,16 @@ function updateCamera(me, dt) {
     constrainCameraToRoom(seatedLookAt, desiredCamPos);
     const remDist = Math.hypot(desiredCamPos.x - s.x, desiredCamPos.z - s.z);
     if (remDist < 1.6) {
-      // Duvara bitişik yerlerde (divan vb.) kamera baş/etiket hizasına sıkışmasın: yukarı ve hafif öne al
-      desiredCamPos.set(s.x + fx * 0.35, 2.6, s.z + fz * 0.35);
+      // Duvara bitişik yerlerde (divan vb.) kamera baş hizasının ~0.4 m üstüne ve hafif öne alınır
+      desiredCamPos.set(s.x + fx * 0.35, HEAD_TOP_SIT + CAM_CLOSE_HEAD_CLEARANCE, s.z + fz * 0.35);
       constrainCameraToRoom(seatedLookAt, desiredCamPos);
     }
     camera.position.lerp(desiredCamPos, damp);
+    clampCameraXZToRoom(camera.position);
+    if (Math.hypot(camera.position.x - s.x, camera.position.z - s.z) < CAM_CLOSE_LIFT_FULL) {
+      const minY = HEAD_TOP_SIT + CAM_CLOSE_HEAD_CLEARANCE;
+      if (camera.position.y < minY) camera.position.y = minY;
+    }
   } else if (me.seat !== null) {
     // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)
     targetFov = 62;
@@ -1074,19 +1097,49 @@ function updateCamera(me, dt) {
   } else {
     // Ayakta yürürken normal takip kamerası
     desiredLookAt.set(me.x, 1.35, me.z);
-    camTarget.lerp(desiredLookAt, damp);
     activeCamDist += (camDistance - activeCamDist) * damp;
 
     const horizDist = Math.cos(camPitch) * activeCamDist;
     desiredCamPos.set(
-      camTarget.x + Math.sin(camYaw) * horizDist,
-      camTarget.y + Math.sin(camPitch) * activeCamDist,
-      camTarget.z + Math.cos(camYaw) * horizDist
+      me.x + Math.sin(camYaw) * horizDist,
+      1.35 + Math.sin(camPitch) * activeCamDist,
+      me.z + Math.cos(camYaw) * horizDist
     );
     // Kamera çarpışması: dış duvarın gerisine geçmez, oyuncuya doğru yaklaşır (lerp yumuşatır)
-    constrainCameraToRoom(camTarget, desiredCamPos);
+    constrainCameraToRoom(desiredLookAt, desiredCamPos);
+
+    // Duvara yaslanınca kamera kafa içine girmesin: yakın mesafede baş hizasının ~0.4 m üstüne çıkar
+    const constrainedHoriz = Math.hypot(desiredCamPos.x - me.x, desiredCamPos.z - me.z);
+    if (constrainedHoriz < CAM_CLOSE_LIFT_START) {
+      const rawT = clamp(
+        (CAM_CLOSE_LIFT_START - constrainedHoriz) / (CAM_CLOSE_LIFT_START - CAM_CLOSE_LIFT_FULL),
+        0,
+        1
+      );
+      const liftT = rawT * rawT * (3 - 2 * rawT);
+      const minY = HEAD_TOP_STAND + CAM_CLOSE_HEAD_CLEARANCE;
+      if (desiredCamPos.y < minY) {
+        desiredCamPos.y += (minY - desiredCamPos.y) * liftT;
+      }
+      // Yakın mesafede bakış yönü (camYaw, camPitch) korunur
+      const cosP = Math.cos(camPitch);
+      const lookAhead = 4.0;
+      const fwdLookX = desiredCamPos.x - Math.sin(camYaw) * cosP * lookAhead;
+      const fwdLookY = desiredCamPos.y - Math.sin(camPitch) * lookAhead;
+      const fwdLookZ = desiredCamPos.z - Math.cos(camYaw) * cosP * lookAhead;
+      desiredLookAt.x += (fwdLookX - desiredLookAt.x) * liftT;
+      desiredLookAt.y += (fwdLookY - desiredLookAt.y) * liftT;
+      desiredLookAt.z += (fwdLookZ - desiredLookAt.z) * liftT;
+    }
+
+    camTarget.lerp(desiredLookAt, damp);
     camera.position.lerp(desiredCamPos, damp);
-    constrainCameraToRoom(camTarget, camera.position);
+    clampCameraXZToRoom(camera.position);
+
+    if (Math.hypot(camera.position.x - me.x, camera.position.z - me.z) < CAM_CLOSE_LIFT_FULL) {
+      const minY = HEAD_TOP_STAND + CAM_CLOSE_HEAD_CLEARANCE;
+      if (camera.position.y < minY) camera.position.y = minY;
+    }
   }
 
   if (Math.abs(camera.fov - targetFov) > 0.02) {
@@ -1103,6 +1156,9 @@ function animate(now) {
   lastTime = now;
 
   const me = myId ? players.get(myId) : null;
+  const isStanding = Boolean(joined && me && me.seat === null && me.salon === null && !okeyUI.isSpectating());
+  cameraControls.setStanding(isStanding);
+
   if (me) {
     updateLocalMovement(me, dt);
   }
@@ -1121,8 +1177,9 @@ function animate(now) {
 
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
-    // Otururken kendi avatarım birinci şahıs kamerasını kapatmasın diye gizlenir
-    p.avatar.group.visible = !(p.id === myId && p.seat !== null);
+    if (p.id !== myId) {
+      p.avatar.group.visible = true;
+    }
     p.avatar.update(dt, p.anim, p.speed);
   }
 
@@ -1144,6 +1201,7 @@ function animate(now) {
 
   teaFlights.update(dt, getAvatarById);
   updateCamera(me, dt);
+  updateLocalAvatarVisibility(me);
 
   perf.beginRender();
   renderer.render(scene, camera);

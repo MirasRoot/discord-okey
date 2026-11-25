@@ -355,15 +355,76 @@ export function createAvatar({ name, color, teaGiven = 0, away = false }) {
     }
   }
 
+  // Kamera yaklaşınca kendi avatarını soluklaştırma/gizleme (malzemeler yalnız bir kez klonlanır)
+  let fadeEntries = null;
+  let currentOpacity = 1;
+
+  function ensureClonedMaterials() {
+    if (fadeEntries) return;
+    const clonedByOrig = new Map();
+    fadeEntries = [];
+    bodyPivot.traverse((obj) => {
+      if (!obj.isMesh || !obj.material) return;
+      const orig = obj.material;
+      let entry = clonedByOrig.get(orig);
+      if (!entry) {
+        const cloned = orig.clone();
+        entry = {
+          mat: cloned,
+          baseOpacity: orig.opacity,
+          baseTransparent: orig.transparent,
+          baseDepthWrite: orig.depthWrite,
+        };
+        clonedByOrig.set(orig, entry);
+        fadeEntries.push(entry);
+      }
+      obj.material = entry.mat;
+    });
+  }
+
+  function setVisibility(visible, opacity = 1) {
+    group.visible = Boolean(visible);
+    if (!visible) return;
+
+    const next = Math.max(0, Math.min(1, opacity));
+    if (Math.abs(next - currentOpacity) < 0.001) return;
+    currentOpacity = next;
+
+    const isFaded = next < 0.999;
+    if (isFaded) {
+      ensureClonedMaterials();
+    }
+    if (fadeEntries) {
+      for (let i = 0; i < fadeEntries.length; i++) {
+        const e = fadeEntries[i];
+        const targetTransparent = isFaded ? true : e.baseTransparent;
+        e.mat.opacity = isFaded ? e.baseOpacity * next : e.baseOpacity;
+        if (e.mat.transparent !== targetTransparent) {
+          e.mat.transparent = targetTransparent;
+          e.mat.needsUpdate = true;
+        }
+        e.mat.depthWrite = isFaded ? false : e.baseDepthWrite;
+      }
+    }
+    nameMat.opacity = next;
+  }
+
   function dispose() {
     nameTexture.dispose();
     nameMat.dispose();
     pofMat.dispose();
+    if (fadeEntries) {
+      for (let i = 0; i < fadeEntries.length; i++) {
+        fadeEntries[i].mat.dispose();
+      }
+      fadeEntries = null;
+    }
   }
 
   return {
     group,
     setLabel,
+    setVisibility,
     triggerPunch,
     triggerStagger,
     holdTea,
