@@ -40,6 +40,7 @@ import {
 } from './client/src/settings.js';
 import { LOUNGE_SEATS, OKEY_TABLES } from './client/src/constants.js';
 import { intersectRayOrientedBox, pickCrosshairTarget } from './client/src/hedef.js';
+import { createIkram } from './client/src/ikram.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -902,6 +903,244 @@ test('omuz kamerası gerideyken oyuncunun arkasındaki hedefleri yok sayar', () 
   const rotBox = { x: 0, z: -2, ry: Math.PI / 4, halfW: 0.5, halfD: 0.1, minY: 0, maxY: 1 };
   const tHit = intersectRayOrientedBox({ x: 0, y: 0.5, z: 0 }, { x: 0, y: 0, z: -1 }, rotBox, 0);
   assert.ok(tHit !== null && tHit > 1.8 && tHit < 2.0);
+});
+
+// --- 10) İkram menüsü canlı bekleme sayacı ve zamanlayıcı temizliği ---
+test('ikram menüsü açıkken bekleme sayacı canlı güncellenir ve kapanınca zamanlayıcı temizlenir', () => {
+  function createFakeElement(tag) {
+    const classes = new Set();
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id: '',
+      type: '',
+      disabled: false,
+      title: '',
+      textContent: '',
+      style: {},
+      offsetWidth: 190,
+      offsetHeight: 76,
+      children: [],
+      parentElement: null,
+      get className() {
+        return [...classes].join(' ');
+      },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v).split(/\s+/)) {
+          if (c) classes.add(c);
+        }
+      },
+      classList: {
+        add(...names) {
+          for (const n of names) if (n) classes.add(n);
+        },
+        remove(...names) {
+          for (const n of names) classes.delete(n);
+        },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) {
+          return classes.has(name);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(child) {
+        child.parentElement = el;
+        el.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        for (const ch of el.children) ch.parentElement = null;
+        el.children = [];
+        for (const n of nodes) el.appendChild(n);
+      },
+      remove() {
+        if (el.parentElement) {
+          el.parentElement.children = el.parentElement.children.filter((c) => c !== el);
+          el.parentElement = null;
+        }
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      click() {
+        if (el.disabled) return;
+        const set = listeners.get('click');
+        if (!set) return;
+        const ev = { target: el, stopPropagation() {}, preventDefault() {} };
+        for (const fn of [...set]) fn(ev);
+      },
+    };
+    return el;
+  }
+
+  const head = createFakeElement('head');
+  const body = createFakeElement('body');
+  const fakeDoc = {
+    head,
+    body,
+    pointerLockElement: null,
+    createElement: (tag) => createFakeElement(tag),
+    createElementNS: (_ns, tag) => createFakeElement(tag),
+    getElementById: (id) =>
+      head.children.find((el) => el.id === id) || body.children.find((el) => el.id === id) || null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const fakeWin = {
+    innerWidth: 1024,
+    innerHeight: 768,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const tickIntervals = () => {
+    for (const entry of [...timers.values()]) entry.fn();
+  };
+
+  const hadDocument = 'document' in globalThis;
+  const origDocument = globalThis.document;
+  const hadWindow = 'window' in globalThis;
+  const origWindow = globalThis.window;
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    timers.delete(id);
+  };
+
+  try {
+    let now = 1000;
+    const me = { id: 'p1', name: 'Ben', x: 0, z: 0 };
+    const target = { id: 'p2', name: 'Ali', x: 1, z: 0, away: false };
+    const sent = [];
+    const domElement = createFakeElement('canvas');
+
+    const ikram = createIkram({
+      camera: new THREE.PerspectiveCamera(),
+      domElement,
+      getMe: () => me,
+      getPlayers: () => [me, target],
+      getPlayerById: (id) => (id === 'p2' ? target : id === 'p1' ? me : null),
+      isJoined: () => true,
+      isSameTable: () => false,
+      isStanding: () => true,
+      isBlockedByGame: () => false,
+      send: (msg) => sent.push(msg),
+      cooldownMs: 3000,
+      getNow: () => now,
+    });
+
+    const menuEl = body.children.find((el) => el.id === 'ikram-menu');
+    assert.ok(menuEl);
+    const getBtn = () => menuEl.children.find((el) => el.tagName === 'BUTTON');
+    const getBadge = () =>
+      getBtn()?.children.find((el) => el.classList.contains('ikram-menu-badge')) || null;
+
+    // İlk ikram gönderimi -> 3 sn bekleme başlar
+    assert.equal(ikram.sendIkram('p2'), true);
+    assert.equal(sent.length, 1);
+
+    // Menü açıldığında ~250 ms zamanlayıcı başlar ve "3 sn" görünür
+    now = 1100;
+    assert.equal(ikram.openForPlayer(target, 100, 120), true);
+    assert.equal(timers.size, 1);
+    assert.equal([...timers.values()][0].ms, 250);
+    assert.equal(getBtn().disabled, true);
+    assert.equal(getBadge()?.textContent, '3 sn');
+
+    // Menü kapanmadan saniye canlı geri sayar (3 -> 2 -> 1 -> etkin)
+    now = 2100;
+    tickIntervals();
+    assert.equal(getBtn().disabled, true);
+    assert.equal(getBadge()?.textContent, '2 sn');
+
+    now = 3100;
+    tickIntervals();
+    assert.equal(getBtn().disabled, true);
+    assert.equal(getBadge()?.textContent, '1 sn');
+
+    now = 4000;
+    tickIntervals();
+    const enabledBtn = getBtn();
+    assert.equal(enabledBtn.disabled, false);
+    assert.equal(getBadge(), null);
+
+    // Etkinleştikten sonraki tıkta düğme gereksiz yere yeniden kurulmaz
+    now = 4250;
+    tickIntervals();
+    assert.equal(getBtn(), enabledBtn);
+
+    // Etkin düğmeye tıklanınca ikram gider, menü kapanır ve zamanlayıcı temizlenir
+    enabledBtn.click();
+    assert.equal(sent.length, 2);
+    assert.equal(ikram.isOpen(), false);
+    assert.equal(timers.size, 0);
+
+    // Menü açıkken tekrar açma ikinci zamanlayıcı sızdırmaz; close() temizler
+    now = 4300;
+    assert.equal(ikram.openForPlayer(target, 100, 120), true);
+    assert.equal(timers.size, 1);
+    assert.equal(ikram.openForPlayer(target, 150, 160), true);
+    assert.equal(timers.size, 1);
+    assert.equal(ikram.close(), true);
+    assert.equal(timers.size, 0);
+
+    // Hedef away olunca canlı tık menüyü kapatır ve zamanlayıcıyı temizler
+    assert.equal(ikram.openForPlayer(target, 100, 120), true);
+    assert.equal(timers.size, 1);
+    target.away = true;
+    tickIntervals();
+    assert.equal(ikram.isOpen(), false);
+    assert.equal(timers.size, 0);
+    target.away = false;
+
+    // dispose() açık menüyü kapatıp zamanlayıcıyı temizler
+    assert.equal(ikram.openForPlayer(target, 100, 120), true);
+    assert.equal(timers.size, 1);
+    ikram.dispose();
+    assert.equal(ikram.isOpen(), false);
+    assert.equal(timers.size, 0);
+  } finally {
+    if (hadDocument) globalThis.document = origDocument;
+    else delete globalThis.document;
+    if (hadWindow) globalThis.window = origWindow;
+    else delete globalThis.window;
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
 });
 
 console.log(`OK (${passed} test geçti)`);

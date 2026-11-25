@@ -8,6 +8,7 @@ import { CAY_IKRAM } from './tea.js';
 const STYLE_ID = 'ikram-module-styles';
 const DRAG_THRESHOLD_PX = 6;
 const CROSSHAIR_INTERVAL_MS = 80;
+const MENU_REFRESH_INTERVAL_MS = 250;
 
 // Kayıtlı ikram türleri (bugün yalnız "cay"; ileride yeni türler registerIkramTuru ile eklenir)
 export const IKRAM_TURLERI = [CAY_IKRAM];
@@ -175,6 +176,7 @@ export function createIkram({
   range = INTERACT.TEA_RANGE,
   cooldownMs = INTERACT.TEA_COOLDOWN_MS,
   crosshairMaxDist = 12,
+  getNow = () => performance.now(),
 }) {
   ensureIkramStyles();
 
@@ -204,6 +206,8 @@ export function createIkram({
   let lastCrosshairCheckAt = -Infinity;
   let crosshairTargetId = null;
   let lastCrosshairTagText = '';
+  let menuRefreshTimer = null;
+  let lastMenuRenderKey = null;
 
   // Sol tık vs sürükleme ve dışarı tıklama takibi
   let pointerDownInfo = null;
@@ -213,7 +217,22 @@ export function createIkram({
     return openTargetId !== null;
   }
 
+  function stopMenuRefresh() {
+    if (menuRefreshTimer !== null) {
+      clearInterval(menuRefreshTimer);
+      menuRefreshTimer = null;
+    }
+  }
+
+  function startMenuRefresh() {
+    stopMenuRefresh();
+    if (openTargetId === null) return;
+    menuRefreshTimer = setInterval(refreshOpenMenu, MENU_REFRESH_INTERVAL_MS);
+  }
+
   function close() {
+    stopMenuRefresh();
+    lastMenuRenderKey = null;
     if (openTargetId === null) return false;
     openTargetId = null;
     menuEl.classList.add('hidden');
@@ -240,7 +259,7 @@ export function createIkram({
       return false;
     }
 
-    const now = performance.now();
+    const now = getNow();
     if (now - lastSentAt < cooldownMs) {
       return false;
     }
@@ -262,22 +281,34 @@ export function createIkram({
     menuEl.style.top = `${Math.round(top)}px`;
   }
 
-  function renderMenuContent(target) {
+  function computeMenuState(me, target) {
+    const inRange = canIkramTarget(me, target, { range, isSameTable });
+    const remMs = Math.max(0, cooldownMs - (getNow() - lastSentAt));
+    const remSec = Math.ceil(remMs / 1000);
+    const name = target.name || 'Oyuncu';
+    const typeIds = IKRAM_TURLERI.map((d) => d.id).join(',');
+    const renderKey = `${target.id}\0${name}\0${inRange ? 1 : 0}\0${inRange ? remSec : -1}\0${typeIds}`;
+    return { inRange, remMs, remSec, name, renderKey };
+  }
+
+  function renderMenuContent(target, { force = true } = {}) {
     const me = getMe?.();
-    if (!me || !target || target.away) {
+    if (!isJoined?.() || !me || !target || target.away) {
       close();
       return;
     }
 
-    const inRange = canIkramTarget(me, target, { range, isSameTable });
-    const remMs = Math.max(0, cooldownMs - (performance.now() - lastSentAt));
-    const remSec = Math.ceil(remMs / 1000);
+    const { inRange, remMs, remSec, name, renderKey } = computeMenuState(me, target);
+    if (!force && renderKey === lastMenuRenderKey) {
+      return;
+    }
+    lastMenuRenderKey = renderKey;
 
     menuEl.replaceChildren();
 
     const header = document.createElement('div');
     header.className = 'ikram-menu-header';
-    header.textContent = target.name || 'Oyuncu';
+    header.textContent = name;
     menuEl.appendChild(header);
 
     for (let i = 0; i < IKRAM_TURLERI.length; i++) {
@@ -285,6 +316,7 @@ export function createIkram({
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ikram-menu-btn';
+      btn.disabled = false;
       btn.setAttribute('role', 'menuitem');
 
       if (typeof def.createIcon === 'function') {
@@ -325,6 +357,19 @@ export function createIkram({
     }
   }
 
+  function refreshOpenMenu() {
+    if (openTargetId === null) {
+      stopMenuRefresh();
+      return;
+    }
+    const target = getPlayerById?.(openTargetId);
+    if (!isJoined?.() || !target || target.away) {
+      close();
+      return;
+    }
+    renderMenuContent(target, { force: false });
+  }
+
   function isAimLockActive() {
     if (typeof isAimLocked === 'function') return Boolean(isAimLocked());
     return document.pointerLockElement === domElement;
@@ -340,9 +385,12 @@ export function createIkram({
     openTargetId = target.id;
     openAnchorX = clientX;
     openAnchorY = clientY;
+    lastMenuRenderKey = null;
     renderMenuContent(target);
+    if (openTargetId === null) return false;
     menuEl.classList.remove('hidden');
     positionMenu(clientX, clientY);
+    startMenuRefresh();
     if (!wasOpen) {
       onOpenChange?.(true);
     }
@@ -597,7 +645,7 @@ export function createIkram({
   }
 
   // Her karede hafif güncelleme: açık menü hedefini doğrula + ayaktayken crosshair hedefi
-  function update(now = performance.now()) {
+  function update(now = getNow()) {
     if (openTargetId !== null) {
       const target = getPlayerById?.(openTargetId);
       if (!isJoined?.() || !target || target.away) {
