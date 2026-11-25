@@ -1,7 +1,9 @@
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use okey_kural::{
-    Bitis, Ceza, El, ElKaydi, IzleyiciGorunumu, Oyun, OyuncuGorunumu, OYUNCU_SAYISI,
+    Bitis, Ceza, El, ElKaydi, IzleyiciGorunumu, Oyun, OyuncuGorunumu, TasId, YanciGorunumu,
+    OYUNCU_SAYISI,
 };
 use serde::Serialize;
 
@@ -77,6 +79,8 @@ pub struct OkeySession {
     pub ardisik_zaman_asimi: [u8; OYUNCU_SAYISI],
     pub dusmus: [bool; OYUNCU_SAYISI],
     pub kopma_zamani: [Option<Instant>; OYUNCU_SAYISI],
+    /// Oyuncuların kendi ıstakasında ters çevirdiği (yüzü kapalı) taş kimlikleri; kural etkisi yok.
+    pub kapali_taslar: [BTreeSet<TasId>; OYUNCU_SAYISI],
 }
 
 impl OkeySession {
@@ -133,6 +137,24 @@ impl OkeySession {
         self.sira_bitis
             .map(|deadline| instant_to_epoch_ms(deadline, now, sunucu_ms))
     }
+
+    pub fn kapali_taslari_temizle(&mut self) {
+        let eller = self.el.eller();
+        for seat in 0..OYUNCU_SAYISI {
+            if self.kapali_taslar[seat].is_empty() {
+                continue;
+            }
+            self.kapali_taslar[seat]
+                .retain(|tas_id| eller[seat].iter().any(|ft| ft.id == *tas_id));
+        }
+    }
+
+    pub fn kapali_taslar_vec(&self, seat: usize) -> Vec<TasId> {
+        self.kapali_taslar
+            .get(seat)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Serialize)]
@@ -157,6 +179,30 @@ pub struct OkeyDurumOyuncuMsg<'a> {
     pub takimli: bool,
     pub rol: &'static str,
     pub gorunum: OyuncuGorunumu,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kapali_taslar: Vec<TasId>,
+    pub defter: &'a DefterSnapshot,
+    pub sira_bitis_ms: Option<u64>,
+    pub sunucu_ms: u64,
+    pub dusmus: [bool; OYUNCU_SAYISI],
+    pub hazir: Option<[bool; OYUNCU_SAYISI]>,
+}
+
+#[derive(Serialize)]
+pub struct YanciGorunumPayload {
+    #[serde(flatten)]
+    pub temel: YanciGorunumu,
+    pub kapali_taslar: Vec<TasId>,
+}
+
+#[derive(Serialize)]
+pub struct OkeyDurumYanciMsg<'a> {
+    pub t: &'static str,
+    pub masa: usize,
+    pub takimli: bool,
+    pub rol: &'static str,
+    pub izlenen: usize,
+    pub gorunum: YanciGorunumPayload,
     pub defter: &'a DefterSnapshot,
     pub sira_bitis_ms: Option<u64>,
     pub sunucu_ms: u64,

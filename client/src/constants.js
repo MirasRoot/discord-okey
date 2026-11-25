@@ -24,6 +24,18 @@ function buildTableSeats(tableId, tx, tz) {
   ];
 }
 
+const YANCI_YAW_OFFSET = 0.434; // Math.atan2(0.95, 2.05) — server-rs/src/world.rs ile eşleşir
+
+function buildYanciSeats(tableId, tx, tz) {
+  // Her oyuncunun sağ-arka yanında yancı sandalyesi (4 olası yer; masa başına en fazla 1 dolu).
+  return [
+    { tableId, index: 0, kind: 'yanci', x: tx - 0.95, z: tz - 2.05, ry: YANCI_YAW_OFFSET, standX: tx - 1.35, standZ: tz - 2.85 },
+    { tableId, index: 1, kind: 'yanci', x: tx - 2.05, z: tz + 0.95, ry: Math.PI / 2 + YANCI_YAW_OFFSET, standX: tx - 2.85, standZ: tz + 1.35 },
+    { tableId, index: 2, kind: 'yanci', x: tx + 0.95, z: tz + 2.05, ry: Math.PI + YANCI_YAW_OFFSET, standX: tx + 1.35, standZ: tz + 2.85 },
+    { tableId, index: 3, kind: 'yanci', x: tx + 2.05, z: tz - 0.95, ry: -Math.PI / 2 + YANCI_YAW_OFFSET, standX: tx + 2.85, standZ: tz - 1.35 },
+  ];
+}
+
 // Okey salonundaki masa yuvaları (kilim + sarkıt lamba her yuvada hazır; 4 masaya yer var)
 export const OKEY_TABLE_SLOTS = [
   { x: -3.6, z: -2.5 },
@@ -45,6 +57,7 @@ export const OKEY_TABLES = OKEY_TABLE_COORDS.map(({ id, x, z }) => ({
   z,
   ...OKEY_TABLE_DIM,
   seats: buildTableSeats(id, x, z),
+  yanciSeats: buildYanciSeats(id, x, z),
 }));
 
 // Geriye uyum takma adları (masa 0)

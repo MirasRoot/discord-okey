@@ -119,6 +119,27 @@ export function getSeatedCameraPose(
   return { pos: outPos, look: outLook };
 }
 
+// Yancı kamera pozu: izlenen oyuncunun omzu hizasından ıstakayı ve masayı net görür.
+export function getYanciCameraPose(
+  watchedSeat,
+  outPos = new THREE.Vector3(),
+  outLook = new THREE.Vector3(),
+  aspect = 16 / 9,
+  tableId = 0
+) {
+  const table = OKEY_TABLES[tableId] || OKEY_TABLE;
+  const seat = table.seats[watchedSeat];
+  const seatDist = seat ? Math.hypot(seat.x - table.x, seat.z - table.z) : TABLE_HALF + 0.6;
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+  const t = Math.max(0, Math.min(2.2, (16 / 9 - a) / (16 / 9 - 4 / 3)));
+  const camZ = Math.min(seatDist - 0.02, seatDist - 0.18 + t * 0.10) + Math.max(0, t - 1) * 0.12;
+  const camY = 1.18 + t * 0.07 + Math.max(0, t - 1) * 0.10;
+  const lookZ = 0.08 - Math.min(1, t) * 0.04;
+  seatLocalToWorld(watchedSeat, 0.22, camY, camZ, outPos, tableId);
+  seatLocalToWorld(watchedSeat, 0, 0, lookZ, outLook, tableId);
+  return { pos: outPos, look: outLook };
+}
+
 // --- Paylaşılan Geometri, Materyal ve Doku Atlası (Paket B) ---
 // Taş gövdesi: yuvarlatılmış fildişi kutu (RoundedBoxGeometry, segments 2 => ~300 üçgen).
 // Ön yüz: tek atlas dokusu + kabartma (bump) atlası; tüm taş yüzleri TEK InstancedMesh ile çizilir.
@@ -160,6 +181,7 @@ export const TINT_NORMAL = new THREE.Color(1, 1, 1);
 export const TINT_OKEY = new THREE.Color(0.9, 1.0, 0.86);
 export const TINT_SELECTED = new THREE.Color(1.0, 0.93, 0.74);
 export const TINT_LEFT = new THREE.Color(0.86, 0.96, 1.0);
+export const TINT_FACEDOWN = new THREE.Color(0.90, 0.87, 0.80);
 
 let sharedTileGeo = null;
 let sharedFrameGeo = null;
@@ -519,7 +541,13 @@ export function createTileMesh(ft, okey, opts = {}) {
 }
 
 export function updateTileVisual(mesh, ft, okey, opts = {}) {
-  const { rep = null, isSelected = false, isCiftPending = false, isLeftPending = false } = opts;
+  const {
+    rep = null,
+    isSelected = false,
+    isCiftPending = false,
+    isLeftPending = false,
+    isFaceDown = false,
+  } = opts;
   const t = mesh.userData._tile;
   if (t) {
     const info = tileFaceInfo(ft, okey, rep);
@@ -529,12 +557,17 @@ export function updateTileVisual(mesh, ft, okey, opts = {}) {
       t.star = info.isOkey;
       t.baseTint = info.isOkey ? TINT_OKEY : TINT_NORMAL;
     }
-    t.tint = isSelected || isCiftPending ? TINT_SELECTED : isLeftPending ? TINT_LEFT : t.baseTint;
+    t.face = !isFaceDown;
+    const base = isFaceDown ? TINT_FACEDOWN : t.baseTint;
+    t.tint = isSelected || isCiftPending ? TINT_SELECTED : isLeftPending ? TINT_LEFT : base;
   }
 
   const frame = mesh.userData._frame;
   const badge = mesh.userData._badge;
   if (!frame || !badge) return;
+
+  badge.position.z = isFaceDown ? -(TILE_D * 0.5 + 0.002) : TILE_D * 0.5 + 0.002;
+  badge.rotation.y = isFaceDown ? Math.PI : 0;
 
   if (isCiftPending) {
     frame.visible = true;

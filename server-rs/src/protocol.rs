@@ -1,4 +1,4 @@
-use okey_kural::Hamle;
+use okey_kural::{Hamle, TasId};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -38,6 +38,17 @@ pub enum ClientMsg {
     /// Salon oturma yeri (`{ t:"sit", salon: i }`); okey `masa/seat` yolundan bağımsız
     SitSalon {
         salon: usize,
+    },
+    /// Yancı sandalyesine oturma (`{ t:"yanci_otur", masa, koltuk }`)
+    YanciOtur {
+        masa: usize,
+        koltuk: usize,
+    },
+    /// Istakadaki taşı ters çevirme (`{ t:"tas_cevir", masa, tas, kapali }`)
+    TasCevir {
+        masa: Option<usize>,
+        tas: TasId,
+        kapali: bool,
     },
     Stand,
     OkeyStart {
@@ -110,6 +121,9 @@ pub struct PlayerSnapshot {
     pub koltuk: Option<SeatRef>,
     /// Salon oturma yeri dizini (yoksa null)
     pub salon: Option<usize>,
+    /// Yancı olarak oturduğu masa ve izlediği oyuncu koltuğu
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yanci: Option<SeatRef>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,6 +242,29 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             Some(ClientMsg::Sit { masa, seat })
         }
         "stand" => Some(ClientMsg::Stand),
+        "yanci_otur" => {
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => 0,
+                Some(v) => parse_index(v, table_count)?,
+            };
+            let seat_val = obj.get("koltuk").or_else(|| obj.get("seat"))?;
+            let koltuk = parse_index(seat_val, seat_count)?;
+            Some(ClientMsg::YanciOtur { masa, koltuk })
+        }
+        "tas_cevir" => {
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_index(v, table_count)?),
+            };
+            let tas_val = obj.get("tas")?;
+            let tas_idx = parse_index(tas_val, 256)?;
+            let kapali = obj.get("kapali")?.as_bool()?;
+            Some(ClientMsg::TasCevir {
+                masa,
+                tas: TasId(tas_idx as u8),
+                kapali,
+            })
+        }
         "okey_start" => {
             let masa = match obj.get("masa") {
                 None | Some(Value::Null) => 0,
@@ -284,7 +321,6 @@ fn parse_index(val: &Value, limit: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use okey_kural::TasId;
 
     #[test]
     fn istemci_zaman_asimi_gonderemez() {
@@ -404,5 +440,39 @@ mod tests {
         assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2","tur":""}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2"}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"ikram","tur":"cay"}"#, 4, 2).is_none());
+    }
+
+    #[test]
+    fn yanci_otur_ve_tas_cevir_ayristirilir() {
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"yanci_otur","masa":1,"koltuk":2}"#, 4, 2),
+            Some(ClientMsg::YanciOtur { masa: 1, koltuk: 2 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"yanci_otur","koltuk":0}"#, 4, 2),
+            Some(ClientMsg::YanciOtur { masa: 0, koltuk: 0 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"yanci_otur","masa":2,"koltuk":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"yanci_otur","masa":0,"koltuk":4}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":17,"kapali":true}"#, 4, 2),
+            Some(ClientMsg::TasCevir {
+                masa: Some(0),
+                tas: TasId(17),
+                kapali: true,
+            })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tas_cevir","tas":5,"kapali":false}"#, 4, 2),
+            Some(ClientMsg::TasCevir {
+                masa: None,
+                tas: TasId(5),
+                kapali: false,
+            })
+        ));
+        assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":5,"kapali":"evet"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":-1,"kapali":true}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":300,"kapali":true}"#, 4, 2).is_none());
     }
 }

@@ -401,6 +401,21 @@ export function buildWorld(scene) {
       B.pop();
     }
 
+    // Yancı tabureleri (her oyuncunun sağ-arka yanında; masa başına en fazla 1 dolu)
+    for (const ys of tbl.yanciSeats || []) {
+      B.push(ys.x, 0, ys.z, ys.ry);
+      B.box('gloss', 0.42, 0.08, 0.42, 0, 0.43, 0, C.feltTeal);
+      B.box('matte', 0.46, 0.04, 0.46, 0, 0.37, 0, C.woodLight);
+      for (const cx of [-0.17, 0.17]) {
+        for (const cz of [-0.17, 0.17]) {
+          B.box('matte', 0.05, 0.36, 0.05, cx, 0.18, cz, C.woodDark);
+        }
+      }
+      B.box('matte', 0.34, 0.035, 0.035, 0, 0.14, 0.17, C.woodMed);
+      B.box('matte', 0.34, 0.035, 0.035, 0, 0.14, -0.17, C.woodMed);
+      B.pop();
+    }
+
     // Dekoratif ıstakalar ve okey taşları (aktif oyunda gizlenir)
     const decor = new THREE.Group();
     decor.position.set(tbl.x, 0, tbl.z);

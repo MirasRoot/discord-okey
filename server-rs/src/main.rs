@@ -884,6 +884,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         false,
                                         world.handle_sit_salon(pid, salon).into_iter().collect(),
                                     ),
+                                    ClientMsg::YanciOtur { masa, koltuk } => (
+                                        true,
+                                        false,
+                                        world.handle_yanci_otur(pid, masa, koltuk, now),
+                                    ),
+                                    ClientMsg::TasCevir { masa, tas, kapali } => (
+                                        true,
+                                        false,
+                                        world.handle_tas_cevir(pid, masa, tas, kapali, now),
+                                    ),
                                     ClientMsg::Stand => (true, false, world.handle_stand(pid, now)),
                                     ClientMsg::OkeyStart { masa, takimli } => (
                                         true,
