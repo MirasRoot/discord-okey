@@ -9,6 +9,8 @@ const MAX_BUFFER_SAMPLES = 16;
 const MIN_SAMPLE_DT_MS = 1;
 const MAX_VELOCITY_DT_SEC = 0.35;
 const MAX_EXTRAP_SPEED = 7.5; // koşu hızı (6.8) üstüne ekstrapolasyon güvenlik tavanı
+const DUPLICATE_POS_EPS = 1e-4;
+const MAX_DUPLICATE_WALK_SKIP_MS = 65; // 40 ms sunucu tikinde tek tekrarlı yürüyüş örneğini atla; 2. tikte (duvar vb.) kabul et
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -99,6 +101,18 @@ export function createRemoteInterp({
         vx = 0;
         vz = 0;
       }
+      return false;
+    }
+
+    // Sunucu 25 Hz yayınında yeni move yetişmeden aynı yürüyüş konumunu tek tik tekrar ederse
+    // ardışık özdeş örneği tampona ekleyip dur-yetiş takılması üretme (2. tikte kabul edilir)
+    if (
+      nextAnim === 'walk' &&
+      last.anim === 'walk' &&
+      dist <= DUPLICATE_POS_EPS &&
+      Math.abs(nextRy - last.ry) <= DUPLICATE_POS_EPS &&
+      nextT - last.t <= MAX_DUPLICATE_WALK_SKIP_MS
+    ) {
       return false;
     }
 

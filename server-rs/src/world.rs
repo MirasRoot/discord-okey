@@ -1212,6 +1212,25 @@ impl World {
             def
         };
 
+        {
+            let Some(player) = self.players.get(player_id) else {
+                return Vec::new();
+            };
+            if player.seat.is_some()
+                || player.salon.is_some()
+                || player.yanci.is_some()
+                || player.disconnected_at.is_some()
+            {
+                return Vec::new();
+            }
+            if self.is_player_blocked(player_id) {
+                return self
+                    .make_okey_error(player_id, masa, ERR_TABLE_BLOCKED)
+                    .into_iter()
+                    .collect();
+            }
+        }
+
         let player_tx = {
             let Some(player) = self.players.get_mut(player_id) else {
                 return Vec::new();
@@ -2199,7 +2218,7 @@ impl World {
     }
 
     /// Admin yetkisi #1: hedef oyuncuyu masadan (veya yancı koltuğundan) anında kaldırır.
-    /// Aktif oyun varsa mevcut ayrılma/iptal yolunu işletir. Admin olmayandan gelirse sessizce yok sayılır.
+    /// Hedef aktif okey katılımcısıysa oyunu `okey_bozuldu` (neden="admin", defter özeti) ile bozup herkesi kaldırır; lobide/yancıda yalnız hedefi kaldırır. Admin olmayandan gelirse sessizce yok sayılır.
     pub fn handle_admin_kaldir(
         &mut self,
         admin_id: &str,
@@ -2222,7 +2241,20 @@ impl World {
         else {
             return Vec::new();
         };
-        let mut deliveries = self.handle_stand(hedef_id, now);
+        let active_seat = if was_okey_seat {
+            self.tables
+                .get(target_masa)
+                .and_then(|t| t.okey.as_ref())
+                .filter(|s| !s.oyun.bitti_mi())
+                .and_then(|s| s.seat_of(hedef_id))
+        } else {
+            None
+        };
+        let mut deliveries = if let Some(seat) = active_seat {
+            self.abort_okey_table_inner(target_masa, "admin", seat, false, Some("Yönetici"), now)
+        } else {
+            self.handle_stand(hedef_id, now)
+        };
         if hedef_id != admin_id {
             if let Some(tx) = target_tx {
                 let msg = if was_okey_seat {
@@ -2245,8 +2277,8 @@ impl World {
         deliveries
     }
 
-    /// Admin yetkisi #2: belirli Discord kullanıcısının masaya oturmasını engeller veya engeli kaldırır.
-    /// Admin olmayandan gelirse sessizce yok sayılır.
+    /// Admin yetkisi #2: belirli Discord kullanıcısının masaya (ve yancı koltuğuna) oturmasını engeller veya engeli kaldırır.
+    /// Admin kendini engelleyemez; admin olmayandan gelirse sessizce yok sayılır.
     pub fn handle_admin_engelle(
         &mut self,
         admin_id: &str,
@@ -2257,6 +2289,14 @@ impl World {
             return Vec::new();
         }
         if engelle {
+            if self
+                .players
+                .get(admin_id)
+                .and_then(|p| p.discord_id.as_deref())
+                == Some(hedef_discord_id)
+            {
+                return Vec::new();
+            }
             if !self.blocked_discord_ids.contains(hedef_discord_id)
                 && self.blocked_discord_ids.len() >= MAX_BLOCKED_DISCORD_IDS
             {
@@ -5759,7 +5799,7 @@ mod tests {
         assert!(lobby_msgs.iter().any(|m| m["t"] == "state"));
         assert!(lobby_msgs.iter().any(|m| m["t"] == "okey_hata"));
 
-        // 2) Aktif oyunda oturan oyuncuyu kaldır -> oyun mevcut iptal yoluna düşer, yancı da kalkar
+        // 2) Aktif oyunda yancıyı kaldır -> yalnız yancı kalkar, oyun devam eder
         let (mut world2, pids, mut rxs, _kicks) = setup_discord_okey_game(&[admin_did], now);
         let (yanci_pid, mut y_rx, _ky) =
             join_discord(&mut world2, "Yanci", "900000000000000005", now);
@@ -5771,15 +5811,124 @@ mod tests {
         }
         drain_json(&mut y_rx);
 
+        let dels_yanci = world2.handle_admin_kaldir(&pids[0], &yanci_pid, now);
+        assert!(!dels_yanci.is_empty());
+        dispatch_deliveries(dels_yanci);
+        assert_eq!(world2.players[&yanci_pid].yanci, None);
+        assert!(world2.tables[0].yanci.is_none());
+        assert!(world2.tables[0].okey.is_some(), "yancı kalkınca aktif oyun sürmeli");
+        let y_kick_msgs = drain_json(&mut y_rx);
+        assert!(y_kick_msgs.iter().any(|m| m["t"] == "okey_hata"));
+        assert!(!y_kick_msgs.iter().any(|m| m["t"] == "okey_bozuldu" || m["t"] == "okey_iptal"));
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+
+        // 3) Aktif oyunda oturan katılımcıyı kaldır -> okey_bozuldu (admin, defter özeti), herkes + yancı kalkar
+        place(&mut world2, &yanci_pid, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world2.handle_yanci_otur(&yanci_pid, 0, 2, now));
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut y_rx);
+
         let dels2 = world2.handle_admin_kaldir(&pids[0], &pids[2], now);
         assert!(!dels2.is_empty());
         dispatch_deliveries(dels2);
-        assert_eq!(world2.players[&pids[2]].seat, None);
-        assert!(world2.tables[0].occupants[2].is_none());
         assert!(world2.tables[0].okey.is_none());
+        assert!(world2.tables[0].occupants.iter().all(|o| o.is_none()));
+        assert!(world2.tables[0].yanci.is_none());
         assert_eq!(world2.players[&yanci_pid].yanci, None);
-        assert!(drain_json(&mut rxs[1]).iter().any(|m| m["t"] == "okey_iptal"));
-        assert!(drain_json(&mut rxs[2]).iter().any(|m| m["t"] == "okey_hata"));
+        for (i, pid) in pids.iter().enumerate() {
+            assert_eq!(world2.players[pid].seat, None);
+            let msgs = drain_json(&mut rxs[i]);
+            let boz = msgs
+                .iter()
+                .find(|m| m["t"] == "okey_bozuldu")
+                .expect("aktif oyunda admin_kaldir okey_bozuldu yayınlamalı");
+            assert_eq!(boz["masa"], 0);
+            assert_eq!(boz["neden"], "admin");
+            assert_eq!(boz["oyuncu_adi"], "Yönetici");
+            assert!(boz["defter"].is_object());
+            assert!(
+                !msgs.iter().any(|m| m["t"] == "okey_iptal"),
+                "aktif oyunda admin_kaldir okey_iptal yerine okey_bozuldu kullanmalı"
+            );
+            if i == 2 {
+                assert!(msgs.iter().any(|m| m["t"] == "okey_hata"));
+            }
+        }
+        assert!(drain_json(&mut y_rx)
+            .iter()
+            .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "admin" && m["defter"].is_object()));
+    }
+
+    #[test]
+    fn admin_kendini_engelleyemez() {
+        let now = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, mut admin_rx, _ka) = join_discord(&mut world, "Admin", admin_did, now);
+        drain_json(&mut admin_rx);
+
+        // Admin kendi Discord ID'sini engelleyemez
+        let self_block = world.handle_admin_engelle(&admin_pid, admin_did, true);
+        assert!(self_block.is_empty());
+        assert!(!world.blocked_discord_ids.contains(admin_did));
+        assert!(!world.is_player_blocked(&admin_pid));
+        assert!(drain_json(&mut admin_rx).is_empty());
+
+        // Masaya normal biçimde oturabilmeye devam eder
+        let seat0 = world.tables[0].seats[0];
+        place(&mut world, &admin_pid, seat0.stand_x, seat0.stand_z);
+        assert!(!world.handle_sit_deliveries(&admin_pid, 0, 0).is_empty());
+        assert_eq!(world.players[&admin_pid].seat, Some((0, 0)));
+    }
+
+    #[test]
+    fn admin_engelle_yanci_koltugunu_da_kapsar() {
+        let now = Instant::now();
+        let admin_did = "900000000000000001";
+        let target_did = "900000000000000002";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Admin", admin_did, now);
+        let (target_pid, mut target_rx, _kt) = join_discord(&mut world, "Hedef", target_did, now);
+
+        // İzlenecek koltuk 0 dolu olsun
+        let seat0 = world.tables[0].seats[0];
+        place(&mut world, &admin_pid, seat0.stand_x, seat0.stand_z);
+        dispatch_deliveries(world.handle_sit_deliveries(&admin_pid, 0, 0));
+
+        // Hedefi engelle
+        dispatch_deliveries(world.handle_admin_engelle(&admin_pid, target_did, true));
+        drain_json(&mut target_rx);
+
+        // Engelli oyuncu yancı koltuğuna oturamaz ve bildirim alır
+        let y_def = world.tables[0].yanci_seats[0];
+        place(&mut world, &target_pid, y_def.stand_x, y_def.stand_z);
+        let yanci_rej = world.handle_yanci_otur(&target_pid, 0, 0, now);
+        dispatch_deliveries(yanci_rej);
+        assert_eq!(world.players[&target_pid].yanci, None);
+        assert!(world.tables[0].yanci.is_none());
+        let rej_msgs = drain_json(&mut target_rx);
+        assert_eq!(rej_msgs.len(), 1);
+        assert_eq!(rej_msgs[0]["t"], "okey_hata");
+        assert_eq!(rej_msgs[0]["masa"], 0);
+        assert_eq!(rej_msgs[0]["mesaj"], ERR_TABLE_BLOCKED);
+
+        // Engeli kaldır -> yancı koltuğuna oturabilir
+        dispatch_deliveries(world.handle_admin_engelle(&admin_pid, target_did, false));
+        drain_json(&mut target_rx);
+        let yanci_ok = world.handle_yanci_otur(&target_pid, 0, 0, now);
+        assert!(!yanci_ok.is_empty());
+        assert_eq!(world.players[&target_pid].yanci, Some((0, 0)));
+        assert_eq!(world.tables[0].yanci, Some((0, target_pid)));
     }
 
     #[test]

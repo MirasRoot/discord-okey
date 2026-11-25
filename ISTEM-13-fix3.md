@@ -1,0 +1,9 @@
+# İstem: #13/#12 fix3 (Neon) — review bulguları
+Terminal/run_command YOK, commit atma. Kapsam: client/src/{main.js,interp.js,admin.js}, server-rs/src/{world.rs,protocol.rs}. Sonunda kısa `RAPOR-13-fix3.md`. Rust değişikliğine test.
+1. (ORTA) main.js ~68/1261: `MOVE_SEND_INTERVAL_MS=41` + `now-lastMoveSentAt>=41` rAF kare hızına bağlı (60 Hz'de gerçek 20 Hz, sunucu 25 Hz yayınlayınca tekrarlı konum → interp "dur-yetiş" takılması). Düzelt: birikimli zamanlama (`lastMoveSentAt += 40`; fark 120 ms'den büyükse `lastMoveSentAt = now`), ortalama 25 Hz, 30 msg/sn sınırını aşma. Ek olarak interp.js'e sunucu zamanı gerekmesin; ama sunucunun aynı konumu tekrar yayınladığı örnekleri (konum değişmemiş ve oyuncu hareket halinde) tampona ARDIŞIK aynı örnek diye eklememe/ağırlıksız geçme gibi basit bir koruma varsa uygula; yoksa yalnız gönderim düzeltmesi yeter. "~24-25 Hz" yorumunu düzelt.
+2. (DÜŞÜK) main.js ~1249-1270: yalnız-değişince gönderim; hareket durduktan sonra konumu bir kez daha (≈250 ms sonra) ve duruyorken ~1 sn'de bir tekrar gönder (sunucu hız kırpması/limit sapmasını düzeltsin; limiti aşma).
+3. (DÜŞÜK) world.rs ~2234 `admin_kaldir`: hedef aktif okey katılımcısıysa `handle_stand` iptal akışı yerine `abort_okey_table_inner(masa, "admin", seat, false, Some("Yönetici"), now)` bozulma akışı (defter özeti, herkes kalkar); lobide/yancıda mevcut davranış. Test.
+4. (DÜŞÜK) world.rs ~2259 `admin_engelle`: hedef adminin kendi discord_id'siyse reddet (kendini engelleyemez). Test.
+5. (DÜŞÜK) Engel yancı koltuğunu da kapsasın: `handle_yanci_otur` içinde `is_player_blocked` kontrolü (oturma reddi). Test.
+6. (DÜŞÜK) admin.js ~224-425: panel yeniden kurulurken satırlardaki seçili `<select>` değerlerini (aday seçimi) koru; textContent kuralı aynı.
+Çay yerel animasyon geri alma ve diğerlerine dokunma.

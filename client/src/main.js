@@ -65,7 +65,10 @@ const loungeOccupied = LOUNGE_SEATS.map(() => null);
 const LOUNGE_TARGETS = LOUNGE_SEATS.map((s) => ({ kind: 'salon', index: s.index, x: s.x, z: s.z }));
 const seenIds = new Set();
 
-const MOVE_SEND_INTERVAL_MS = 41; // ~24-25 Hz (30/sn sınırında ikram/okey/ping için pay bırakır)
+const MOVE_SEND_INTERVAL_MS = 40; // 25 Hz birikimli konum gönderimi (30/sn sınırında ikram/okey/ping için pay bırakır)
+const MOVE_CATCHUP_MAX_MS = 120; // Uzun kare gecikmesinde birikimli zamanlamayı şimdiki zamana sıfırla
+const MOVE_STOP_CONFIRM_MS = 250; // Durduktan ~250 ms sonra son konumu bir kez daha doğrula
+const MOVE_IDLE_HEARTBEAT_MS = 1000; // Duruyorken ~1 sn'de bir konum tazele (hız kırpması/limit sapmasını düzeltir)
 const BG_FRAME_GAP_MS = 300; // arka plandan dönünce uzak oyuncu tamponlarını snap et
 const LOCAL_TEA_DEDUP_MS = 2500;
 const PING_INTERVAL_OPEN_MS = 2000;
@@ -80,10 +83,13 @@ let adminBlockedIds = [];
 
 let lastPunchSentAt = 0;
 let lastMoveSentAt = -Infinity;
+let lastMovePacketAt = -Infinity;
 let lastSentMoveX = null;
 let lastSentMoveZ = null;
 let lastSentMoveRy = null;
 let lastSentMoveAnim = null;
+let wasMoving = false;
+let stopConfirmAt = null;
 
 const pendingLocalTeas = [];
 
@@ -98,6 +104,9 @@ function resetLastSentMove() {
   lastSentMoveZ = null;
   lastSentMoveRy = null;
   lastSentMoveAnim = null;
+  lastMovePacketAt = -Infinity;
+  wasMoving = false;
+  stopConfirmAt = null;
 }
 
 function prunePendingLocalTeas(now) {
@@ -1248,7 +1257,12 @@ function updateLocalMovement(me, dt, now) {
     me.speed = 0;
   }
 
-  // ~24-25 Hz konum bildirimi (hareketsizken gereksiz tekrar göndermez, 30/sn sınırında pay bırakır)
+  if (me.anim === 'walk') {
+    wasMoving = true;
+    stopConfirmAt = null;
+  }
+
+  // Ortalama 25 Hz birikimli konum bildirimi (30/sn sınırını aşmaz; durunca ~250 ms sonra onay ve duruyorken ~1 sn'de bir tazeleme)
   const rx = round3(me.x);
   const rz = round3(me.z);
   const rry = round3(me.ry);
@@ -1258,12 +1272,27 @@ function updateLocalMovement(me, dt, now) {
     rry !== lastSentMoveRy ||
     me.anim !== lastSentMoveAnim;
 
-  if (changed && now - lastMoveSentAt >= MOVE_SEND_INTERVAL_MS) {
-    lastMoveSentAt = now;
+  const stopConfirmDue = !changed && stopConfirmAt !== null && now >= stopConfirmAt;
+  const idleHeartbeatDue =
+    !changed && me.anim === 'idle' && now - lastMovePacketAt >= MOVE_IDLE_HEARTBEAT_MS;
+
+  if ((changed || stopConfirmDue || idleHeartbeatDue) && now - lastMoveSentAt >= MOVE_SEND_INTERVAL_MS) {
+    if (now - lastMoveSentAt > MOVE_CATCHUP_MAX_MS) {
+      lastMoveSentAt = now;
+    } else {
+      lastMoveSentAt += MOVE_SEND_INTERVAL_MS;
+    }
+    lastMovePacketAt = now;
     lastSentMoveX = rx;
     lastSentMoveZ = rz;
     lastSentMoveRy = rry;
     lastSentMoveAnim = me.anim;
+    if (me.anim === 'idle' && wasMoving) {
+      wasMoving = false;
+      stopConfirmAt = now + MOVE_STOP_CONFIRM_MS;
+    } else if (stopConfirmDue) {
+      stopConfirmAt = null;
+    }
     net.send({
       t: 'move',
       x: rx,

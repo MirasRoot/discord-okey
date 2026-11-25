@@ -143,6 +143,7 @@ export function createAdminPanel({
 
   let adminEnabled = false;
   let lastSig = '';
+  const selectedCandidates = new Map();
 
   function setAdmin(next) {
     const enabled = Boolean(next);
@@ -150,6 +151,7 @@ export function createAdminPanel({
     adminEnabled = enabled;
     if (!adminEnabled) {
       lastSig = '';
+      selectedCandidates.clear();
       root.classList.add('hidden');
       root.replaceChildren();
     } else {
@@ -162,6 +164,7 @@ export function createAdminPanel({
       if (root.childNodes.length > 0) root.replaceChildren();
       root.classList.add('hidden');
       lastSig = '';
+      selectedCandidates.clear();
       return;
     }
     root.classList.remove('hidden');
@@ -217,6 +220,16 @@ export function createAdminPanel({
 
     if (sig === lastSig) return;
     lastSig = sig;
+
+    const existingSelects = root.querySelectorAll('select[data-seat-key]');
+    for (let i = 0; i < existingSelects.length; i++) {
+      const sel = existingSelects[i];
+      const key = sel.dataset.seatKey;
+      if (key && !sel.disabled && sel.value) {
+        selectedCandidates.set(key, sel.value);
+      }
+    }
+    const activeSeatKeys = new Set();
 
     const frag = document.createDocumentFragment();
 
@@ -278,8 +291,12 @@ export function createAdminPanel({
           dropLabel.className = 'admin-meta';
           dropLabel.textContent = `M${tbl.id + 1} K${s + 1} düştü:`;
 
+          const seatKey = `${tbl.id}:${s}`;
+          activeSeatKeys.add(seatKey);
+
           const select = document.createElement('select');
           select.className = 'admin-select';
+          select.dataset.seatKey = seatKey;
           if (eligibleForSeat.length === 0) {
             const opt = document.createElement('option');
             opt.value = '';
@@ -294,7 +311,20 @@ export function createAdminPanel({
               opt.textContent = cand.name || cand.id;
               select.appendChild(opt);
             }
+            const prevSelected = selectedCandidates.get(seatKey);
+            if (prevSelected && eligibleForSeat.some((cand) => cand.id === prevSelected)) {
+              select.value = prevSelected;
+            } else {
+              selectedCandidates.set(seatKey, select.value);
+            }
           }
+          select.addEventListener('change', () => {
+            if (select.value) {
+              selectedCandidates.set(seatKey, select.value);
+            } else {
+              selectedCandidates.delete(seatKey);
+            }
+          });
 
           const seatBtn = document.createElement('button');
           seatBtn.type = 'button';
@@ -414,6 +444,12 @@ export function createAdminPanel({
         blockedList.appendChild(row);
       }
       frag.appendChild(blockedList);
+    }
+
+    for (const key of Array.from(selectedCandidates.keys())) {
+      if (!activeSeatKeys.has(key)) {
+        selectedCandidates.delete(key);
+      }
     }
 
     root.replaceChildren(frag);
