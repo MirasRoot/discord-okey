@@ -118,6 +118,7 @@ function getOrLoadImageEntry(name) {
     entry.status = 'loaded';
     const data = scaledImageFor(entry, currentMaxSize) || img;
     for (const tex of entry.textures) {
+      tex.dispose(); // boyut degisti: GL deposunu yeniden ayir (texStorage2D sabit boyut)
       tex.image = data;
       tex.anisotropy = currentAnisotropy;
       tex.needsUpdate = true;
@@ -158,6 +159,7 @@ export function setSceneTextureQuality({ anisotropy, maxSize } = {}) {
       const data = scaledImageFor(entry, currentMaxSize) || entry.img;
       for (const tex of entry.textures) {
         if (tex.image !== data) {
+          tex.dispose();
           tex.image = data;
           tex.anisotropy = currentAnisotropy;
           tex.needsUpdate = true;
