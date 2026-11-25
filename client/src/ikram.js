@@ -119,36 +119,13 @@ function ensureIkramStyles() {
       color: #e6bfa0;
       white-space: nowrap;
     }
-    .ikram-crosshair {
+    .ikram-crosshair-tag {
       position: fixed;
       left: 50%;
-      top: 50%;
-      transform: translate(-50%, -50%);
+      top: calc(50% + 16px);
+      transform: translateX(-50%);
       z-index: 12;
       pointer-events: none;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-    }
-    .ikram-crosshair.hidden {
-      display: none;
-    }
-    .ikram-crosshair-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: rgba(255, 242, 220, 0.55);
-      box-shadow: 0 0 0 1.5px rgba(24, 14, 10, 0.6);
-      transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
-    }
-    .ikram-crosshair.targeted .ikram-crosshair-dot {
-      transform: scale(1.6);
-      background: rgba(255, 224, 102, 0.92);
-      box-shadow: 0 0 0 2px rgba(24, 14, 10, 0.75), 0 0 10px rgba(255, 214, 92, 0.65);
-    }
-    .ikram-crosshair-tag {
-      position: absolute;
-      top: 14px;
       padding: 2px 8px;
       border-radius: 999px;
       background: rgba(28, 17, 11, 0.84);
@@ -157,11 +134,10 @@ function ensureIkramStyles() {
       font-size: 0.74rem;
       font-weight: 600;
       white-space: nowrap;
-      opacity: 0;
       transition: opacity 0.12s ease;
     }
-    .ikram-crosshair.targeted .ikram-crosshair-tag {
-      opacity: 1;
+    .ikram-crosshair-tag.hidden {
+      display: none;
     }
     [data-ikram-player-id] {
       cursor: pointer;
@@ -194,29 +170,24 @@ export function createIkram({
   send,
   onEffect,
   showToast,
+  onOpenChange = null,
   range = INTERACT.TEA_RANGE,
   cooldownMs = INTERACT.TEA_COOLDOWN_MS,
   crosshairMaxDist = 12,
 }) {
   ensureIkramStyles();
 
-  // Menü ve crosshair DOM elemanları
+  // Menü ve hedef etiketi DOM elemanları (nişangâh yalnız camera-controls'tedir)
   const menuEl = document.createElement('div');
   menuEl.id = 'ikram-menu';
   menuEl.className = 'ikram-menu hidden';
   menuEl.setAttribute('role', 'menu');
   document.body.appendChild(menuEl);
 
-  const crosshairEl = document.createElement('div');
-  crosshairEl.id = 'ikram-crosshair';
-  crosshairEl.className = 'ikram-crosshair hidden';
-  const crosshairDot = document.createElement('div');
-  crosshairDot.className = 'ikram-crosshair-dot';
   const crosshairTag = document.createElement('div');
-  crosshairTag.className = 'ikram-crosshair-tag';
-  crosshairEl.appendChild(crosshairDot);
-  crosshairEl.appendChild(crosshairTag);
-  document.body.appendChild(crosshairEl);
+  crosshairTag.id = 'ikram-crosshair-tag';
+  crosshairTag.className = 'ikram-crosshair-tag hidden';
+  document.body.appendChild(crosshairTag);
 
   // Paylaşılan raycast çalışma nesneleri
   const raycaster = new THREE.Raycaster();
@@ -246,6 +217,7 @@ export function createIkram({
     openTargetId = null;
     menuEl.classList.add('hidden');
     menuEl.replaceChildren();
+    onOpenChange?.(false);
     return true;
   }
 
@@ -358,12 +330,24 @@ export function createIkram({
       return false;
     }
 
+    if (document.pointerLockElement && typeof document.exitPointerLock === 'function') {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // Kilit zaten bırakılmış olabilir
+      }
+    }
+
+    const wasOpen = openTargetId !== null;
     openTargetId = target.id;
     openAnchorX = clientX;
     openAnchorY = clientY;
     renderMenuContent(target);
     menuEl.classList.remove('hidden');
     positionMenu(clientX, clientY);
+    if (!wasOpen) {
+      onOpenChange?.(true);
+    }
     return true;
   }
 
@@ -475,15 +459,18 @@ export function createIkram({
     closedTargetOnDown = null;
 
     if (!isJoined?.()) return;
-    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
-    if (moved > DRAG_THRESHOLD_PX) return;
-    if (isBlockedByGame?.(e.clientX, e.clientY)) return;
+    const isLocked = document.pointerLockElement === domElement;
+    if (!isLocked) {
+      const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+      if (moved > DRAG_THRESHOLD_PX) return;
+      if (isBlockedByGame?.(e.clientX, e.clientY)) return;
 
-    const direct = pickPlayerAtClient(e.clientX, e.clientY);
-    if (direct) {
-      if (down.closedTargetId === direct.id) return;
-      openForPlayer(direct, e.clientX, e.clientY);
-      return;
+      const direct = pickPlayerAtClient(e.clientX, e.clientY);
+      if (direct) {
+        if (down.closedTargetId === direct.id) return;
+        openForPlayer(direct, e.clientX, e.clientY);
+        return;
+      }
     }
 
     // Ayaktayken crosshair ile nişanlanan oyuncu (açık menüyü kapatma tıkında yeniden açma)
@@ -498,11 +485,15 @@ export function createIkram({
   function onCanvasContextMenu(e) {
     closedTargetOnDown = null;
     if (!isJoined?.()) return;
-    if (isBlockedByGame?.(e.clientX, e.clientY)) return;
 
-    let target = pickPlayerAtClient(e.clientX, e.clientY);
+    const isLocked = document.pointerLockElement === domElement;
+    let target = null;
     let menuX = e.clientX;
     let menuY = e.clientY;
+    if (!isLocked) {
+      if (isBlockedByGame?.(e.clientX, e.clientY)) return;
+      target = pickPlayerAtClient(e.clientX, e.clientY);
+    }
     if (!target) {
       target = pickCrosshairPlayer();
       if (target) {
@@ -593,13 +584,12 @@ export function createIkram({
     }
 
     const me = getMe?.();
-    const showCrosshair = Boolean(isJoined?.() && me && isStanding?.(me));
-    crosshairEl.classList.toggle('hidden', !showCrosshair);
+    const showTargetTag = Boolean(isJoined?.() && me && isStanding?.(me) && openTargetId === null);
 
-    if (!showCrosshair) {
+    if (!showTargetTag) {
+      crosshairTag.classList.add('hidden');
       if (crosshairTargetId !== null) {
         crosshairTargetId = null;
-        crosshairEl.classList.remove('targeted');
       }
       return;
     }
@@ -610,7 +600,7 @@ export function createIkram({
     const aimed = pickCrosshairPlayer();
     const nextId = aimed ? aimed.id : null;
     crosshairTargetId = nextId;
-    crosshairEl.classList.toggle('targeted', aimed !== null);
+    crosshairTag.classList.toggle('hidden', aimed === null);
     if (aimed) {
       const tagText = `${aimed.name} · İkram`;
       if (tagText !== lastCrosshairTagText) {
@@ -631,7 +621,7 @@ export function createIkram({
     window.removeEventListener('blur', onWindowBlur);
     window.removeEventListener('resize', onWindowResize);
     menuEl.remove();
-    crosshairEl.remove();
+    crosshairTag.remove();
   }
 
   return {

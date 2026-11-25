@@ -872,7 +872,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                     ClientMsg::Tea { target } => (
                                         true,
                                         false,
-                                        world.handle_tea(pid, &target, now).into_iter().collect(),
+                                        world
+                                            .handle_ikram(pid, &target, "cay", now)
+                                            .into_iter()
+                                            .collect(),
+                                    ),
+                                    ClientMsg::Ikram { hedef, tur } => (
+                                        true,
+                                        false,
+                                        world
+                                            .handle_ikram(pid, &hedef, tur, now)
+                                            .into_iter()
+                                            .collect(),
                                     ),
                                     ClientMsg::Sit { masa, seat } => (
                                         true,
@@ -888,6 +899,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         true,
                                         false,
                                         world.handle_yanci_otur(pid, masa, koltuk, now),
+                                    ),
+                                    ClientMsg::YanciKaldir => (
+                                        true,
+                                        false,
+                                        world.handle_yanci_kaldir(pid, now),
                                     ),
                                     ClientMsg::TasCevir { masa, tas, kapali } => (
                                         true,

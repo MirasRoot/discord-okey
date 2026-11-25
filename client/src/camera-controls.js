@@ -67,6 +67,9 @@ export function createCameraControls({
   const supportsPointerLock = typeof domElement.requestPointerLock === 'function';
 
   let standing = false;
+  let suspended = false;
+  let freeLookBeforeSuspend = false;
+  let consumedEscapeEvent = null;
   let isPointerLocked = document.pointerLockElement === domElement;
   let everLocked = isPointerLocked;
   let pointerLockFailed = !supportsPointerLock;
@@ -96,7 +99,7 @@ export function createCameraControls({
   }
 
   function updateCrosshair() {
-    if (!standing) {
+    if (!standing || suspended) {
       crosshair.style.display = 'none';
       return;
     }
@@ -116,7 +119,7 @@ export function createCameraControls({
 
   function activateFallbackLook() {
     pointerLockFailed = true;
-    if (!standing) return;
+    if (!standing || suspended) return;
     freeLookActive = true;
     userPausedFreeLook = false;
     lastFreeX = null;
@@ -136,8 +139,8 @@ export function createCameraControls({
   function onPointerLockChange() {
     clearFallbackTimer();
     const nowLocked = document.pointerLockElement === domElement;
-    if (nowLocked && !standing) {
-      // Kilit gecikmeli geldiyse ama oyuncu artık ayakta değilse hemen bırak
+    if (nowLocked && (!standing || suspended)) {
+      // Kilit gecikmeli geldiyse ama oyuncu artık ayakta değilse veya menü açıksa hemen bırak
       exitPointerLockSafe();
       isPointerLocked = false;
       updateCrosshair();
@@ -163,7 +166,7 @@ export function createCameraControls({
   }
 
   function onCanvasMouseDown(e) {
-    if (e.button !== 0 || !standing) return;
+    if (e.button !== 0 || !standing || suspended) return;
     if (isPointerLocked) return;
 
     if (pointerLockFailed) {
@@ -187,7 +190,7 @@ export function createCameraControls({
       // Bazı sandbox iframe'ler hata fırlatmadan kilidi sessizce reddeder
       fallbackTimer = setTimeout(() => {
         fallbackTimer = null;
-        if (standing && !isPointerLocked && document.hasFocus()) {
+        if (standing && !suspended && !isPointerLocked && document.hasFocus()) {
           onPointerLockRequestError();
         }
       }, SILENT_FAIL_TIMEOUT_MS);
@@ -197,6 +200,8 @@ export function createCameraControls({
   }
 
   function onMouseMove(e) {
+    if (suspended) return;
+
     if (!standing) {
       if (onParallax) {
         const w = window.innerWidth || 1;
@@ -240,7 +245,8 @@ export function createCameraControls({
   }
 
   function onKeyDown(e) {
-    if (!standing || isEditableFocused()) return;
+    consumedEscapeEvent = null;
+    if (!standing || suspended || isEditableFocused()) return;
 
     const isAltKey = e.code === 'AltLeft' || (e.code === 'AltRight' && !e.ctrlKey);
     if (isAltKey) {
@@ -259,6 +265,7 @@ export function createCameraControls({
       userPausedFreeLook = true;
       lastFreeX = null;
       lastFreeY = null;
+      consumedEscapeEvent = e;
       updateCrosshair();
     }
   }
@@ -266,7 +273,7 @@ export function createCameraControls({
   function onKeyUp(e) {
     if ((e.code === 'AltLeft' || e.code === 'AltRight') && altTapPending) {
       altTapPending = false;
-      if (standing && !isPointerLocked) {
+      if (standing && !suspended && !isPointerLocked) {
         e.preventDefault();
         freeLookActive = !freeLookActive;
         userPausedFreeLook = !freeLookActive;
@@ -280,6 +287,7 @@ export function createCameraControls({
   function onBlurOrLeave() {
     clearFallbackTimer();
     altTapPending = false;
+    consumedEscapeEvent = null;
     lastFreeX = null;
     lastFreeY = null;
   }
@@ -301,11 +309,46 @@ export function createCameraControls({
 
     if (!standing) {
       freeLookActive = false;
+      freeLookBeforeSuspend = false;
       exitPointerLockSafe();
     } else if ((pointerLockFailed || (inDiscord && !everLocked)) && !userPausedFreeLook) {
-      freeLookActive = true;
+      if (suspended) {
+        freeLookBeforeSuspend = true;
+      } else {
+        freeLookActive = true;
+      }
     }
     updateCrosshair();
+  }
+
+  function setSuspended(next) {
+    const nextSuspended = Boolean(next);
+    if (nextSuspended === suspended) return;
+    suspended = nextSuspended;
+    clearFallbackTimer();
+    altTapPending = false;
+    lastFreeX = null;
+    lastFreeY = null;
+
+    if (suspended) {
+      freeLookBeforeSuspend = freeLookActive;
+      freeLookActive = false;
+      exitPointerLockSafe();
+    } else {
+      if (standing && freeLookBeforeSuspend && !userPausedFreeLook && !isPointerLocked) {
+        freeLookActive = true;
+      }
+      freeLookBeforeSuspend = false;
+    }
+    updateCrosshair();
+  }
+
+  function consumeEscape(e) {
+    if (consumedEscapeEvent !== null && (e === undefined || consumedEscapeEvent === e)) {
+      consumedEscapeEvent = null;
+      return true;
+    }
+    return false;
   }
 
   function getStandingHint() {
@@ -348,9 +391,12 @@ export function createCameraControls({
 
   return {
     setStanding,
+    setSuspended,
+    consumeEscape,
     getStandingHint,
     isLocked: () => isPointerLocked,
     isFreeLook: () => freeLookActive,
+    isSuspended: () => suspended,
     isPointerLockFailed: () => pointerLockFailed,
     dispose,
   };

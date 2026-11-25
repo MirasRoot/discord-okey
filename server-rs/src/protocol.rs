@@ -31,6 +31,10 @@ pub enum ClientMsg {
     Tea {
         target: String,
     },
+    Ikram {
+        hedef: String,
+        tur: &'static str,
+    },
     Sit {
         masa: usize,
         seat: usize,
@@ -44,6 +48,8 @@ pub enum ClientMsg {
         masa: usize,
         koltuk: usize,
     },
+    /// İzlenen oyuncunun yanındaki yancıyı kaldırması (`{ t:"yanci_kaldir" }`)
+    YanciKaldir,
     /// Istakadaki taşı ters çevirme (`{ t:"tas_cevir", masa, tas, kapali }`)
     TasCevir {
         masa: Option<usize>,
@@ -223,10 +229,10 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             Some(ClientMsg::Tea { target })
         }
         "ikram" => {
-            let tur = obj.get("tur").and_then(Value::as_str)?;
-            gecerli_ikram_turu(tur)?;
+            let tur_raw = obj.get("tur").and_then(Value::as_str)?;
+            let tur = gecerli_ikram_turu(tur_raw)?;
             let hedef = obj.get("hedef").and_then(Value::as_str)?.to_owned();
-            Some(ClientMsg::Tea { target: hedef })
+            Some(ClientMsg::Ikram { hedef, tur })
         }
         "sit" => {
             if let Some(v) = obj.get("salon").filter(|v| !v.is_null()) {
@@ -251,6 +257,7 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             let koltuk = parse_index(seat_val, seat_count)?;
             Some(ClientMsg::YanciOtur { masa, koltuk })
         }
+        "yanci_kaldir" => Some(ClientMsg::YanciKaldir),
         "tas_cevir" => {
             let masa = match obj.get("masa") {
                 None | Some(Value::Null) => None,
@@ -425,8 +432,11 @@ mod tests {
         assert_eq!(gecerli_ikram_turu("kahve"), None);
 
         match parse_client_msg(r#"{"t":"ikram","hedef":"p2","tur":"cay"}"#, 4, 2) {
-            Some(ClientMsg::Tea { target }) => assert_eq!(target, "p2"),
-            _ => panic!("geçerli ikram mesajı ayrıştırılmalıydı"),
+            Some(ClientMsg::Ikram { hedef, tur }) => {
+                assert_eq!(hedef, "p2");
+                assert_eq!(tur, "cay");
+            }
+            _ => panic!("geçerli ikram mesajı ClientMsg::Ikram olarak ayrıştırılmalıydı"),
         }
 
         // Geriye uyumlu eski tea mesajı
@@ -440,6 +450,14 @@ mod tests {
         assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2","tur":""}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"ikram","hedef":"p2"}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"ikram","tur":"cay"}"#, 4, 2).is_none());
+    }
+
+    #[test]
+    fn yanci_kaldir_ayristirilir() {
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"yanci_kaldir"}"#, 4, 2),
+            Some(ClientMsg::YanciKaldir)
+        ));
     }
 
     #[test]

@@ -75,6 +75,7 @@ const _poseM = new THREE.Matrix4();
 const _oPos = new THREE.Vector3();
 const _poseQ = new THREE.Quaternion();
 const Q_RACK = new THREE.Quaternion().setFromEuler(new THREE.Euler(RACK_TILT_X, 0, 0));
+const Q_Y_PI = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
 const Q_FACE_DOWN = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0));
 const V_ONE = new THREE.Vector3(1, 1, 1);
 
@@ -830,11 +831,12 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   // Istaka yuvası hedef pozu: seçili veya çift işleme bekleyen taş kalkar, üstüne gelinen hafifçe yükselir
   function rackTargetPose(entry, tasId, outPos, outQuat) {
     slotPos(entry.slot, outPos);
+    const interactive = Boolean(lastVm && lastVm.phase === 'game');
     const isCiftPending = Boolean(
-      lastVm && lastVm.pendingCiftMeld && lastVm.pendingCiftMeld.tileId === tasId
+      interactive && lastVm.pendingCiftMeld && lastVm.pendingCiftMeld.tileId === tasId
     );
-    const selected = Boolean(lastVm && (lastVm.selectedIds.has(tasId) || isCiftPending));
-    const hovered = hoverTasId === tasId && drag.mode === 'IDLE';
+    const selected = Boolean(interactive && (lastVm.selectedIds.has(tasId) || isCiftPending));
+    const hovered = interactive && hoverTasId === tasId && drag.mode === 'IDLE';
     let tilt = RACK_TILT_X;
     if (selected) {
       outPos.y += LIFT_SELECTED;
@@ -847,6 +849,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
     _tEuler.set(tilt, 0, 0);
     outQuat.setFromEuler(_tEuler);
+    if (lastVm && lastVm.kapaliTaslar && lastVm.kapaliTaslar.has(tasId)) {
+      outQuat.multiply(Q_Y_PI);
+    }
     return outPos;
   }
 
@@ -1079,7 +1084,12 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
     if (e.button === 2) {
       cancelDrag();
-      onIntent?.({ type: 'clearSelection' });
+      const hit = pick(e.clientX, e.clientY);
+      if (hit && hit.hitKind === 'rackTile') {
+        onIntent?.({ type: 'flipTile', tasId: hit.tasId });
+      } else {
+        onIntent?.({ type: 'clearSelection' });
+      }
       return;
     }
     if (e.button !== 0) return;
@@ -1256,8 +1266,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   function onContextMenu(e) {
     if (lastVm && lastVm.phase === 'game') {
       e.preventDefault();
-      cancelDrag();
-      onIntent?.({ type: 'clearSelection' });
+      if (drag.mode !== 'IDLE') {
+        cancelDrag();
+      }
     }
   }
 
@@ -1479,8 +1490,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   }
 
   function updateMyRack(vm) {
-    const mySeat = vm.mySeat;
-    if (vm.phase !== 'game' || mySeat === null) {
+    const isInteractiveRack = vm.phase === 'game' && vm.mySeat !== null;
+    const targetSeat = isInteractiveRack
+      ? vm.mySeat
+      : vm.isYanci && Number.isInteger(vm.rackSeat)
+        ? vm.rackSeat
+        : null;
+    if (targetSeat === null) {
       if (myRackGroup.parent) myRackGroup.parent.remove(myRackGroup);
       currentMySeatParent = -1;
       for (const [id, entry] of Array.from(rackTilePool.entries())) {
@@ -1489,10 +1505,10 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       return;
     }
 
-    if (currentMySeatParent !== mySeat) {
+    if (currentMySeatParent !== targetSeat) {
       if (myRackGroup.parent) myRackGroup.parent.remove(myRackGroup);
-      seatNodes[mySeat].seatGroup.add(myRackGroup);
-      currentMySeatParent = mySeat;
+      seatNodes[targetSeat].seatGroup.add(myRackGroup);
+      currentMySeatParent = targetSeat;
     }
 
     const now = performance.now();
@@ -1532,9 +1548,12 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       const ft = vm.tilesById.get(tasId);
       if (!ft) continue;
 
-      const isSelected = vm.selectedIds.has(tasId);
-      const isCiftPending = Boolean(vm.pendingCiftMeld && vm.pendingCiftMeld.tileId === tasId);
-      const isLeftPending = vm.leftPendingId !== null && vm.leftPendingId === tasId;
+      const isSelected = isInteractiveRack && vm.selectedIds.has(tasId);
+      const isCiftPending = Boolean(
+        isInteractiveRack && vm.pendingCiftMeld && vm.pendingCiftMeld.tileId === tasId
+      );
+      const isLeftPending = isInteractiveRack && vm.leftPendingId !== null && vm.leftPendingId === tasId;
+      const isFaceDown = Boolean(vm.kapaliTaslar && vm.kapaliTaslar.has(tasId));
 
       let entry = rackTilePool.get(tasId);
       let isNew = false;
@@ -1542,7 +1561,14 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         const mesh = tileRender.track(createTileMesh(ft, vm.okey, { interactive: true }));
         mesh.castShadow = true;
         myRackGroup.add(mesh);
-        entry = { mesh, hitBox: mesh.userData._hitBox, slot, holdUntil: 0, wasSelected: isSelected };
+        entry = {
+          mesh,
+          hitBox: mesh.userData._hitBox,
+          slot,
+          holdUntil: 0,
+          wasSelected: isSelected,
+          wasFaceDown: isFaceDown,
+        };
         rackTilePool.set(tasId, entry);
         isNew = true;
       }
@@ -1554,9 +1580,13 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         isSelected,
         isCiftPending,
         isLeftPending,
+        isFaceDown,
       });
-      if (!isNew && entry.wasSelected !== isSelected) selectChanged = true;
+      if (!isNew && (entry.wasSelected !== isSelected || (isInteractiveRack && entry.wasFaceDown !== isFaceDown))) {
+        selectChanged = true;
+      }
       entry.wasSelected = isSelected;
+      entry.wasFaceDown = isFaceDown;
 
       // Sürüklenen ya da sunucu yanıtı bekleyen taşı yerinden zıplatma
       if (drag.mode === 'DRAGGING' && drag.tasId === tasId) continue;
@@ -2110,12 +2140,16 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     updateCenter(vm);
 
     // 4 koltuk: rakip sırtları, atık yığınları, atık bırakma bölgesi, isim etiketleri
+    const isYanci = Boolean(vm.isYanci && Number.isInteger(vm.rackSeat));
+    const showRackSeat = isGame && vm.mySeat !== null ? vm.mySeat : isYanci ? vm.rackSeat : null;
+
     for (let s = 0; s < 4; s++) {
       const node = seatNodes[s];
       const seat = vm.seats[s];
       const isMinePlaying = isGame && s === vm.mySeat;
+      const hasOpenRack = showRackSeat !== null && s === showRackSeat;
 
-      updateOpponentRack(node, seat.handCount, !isMinePlaying);
+      updateOpponentRack(node, seat.handCount, !hasOpenRack);
       updateDiscardPile(
         node,
         seat,
@@ -2131,8 +2165,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         node.dropZone.material = vm.canPlay ? discardZoneMat : discardZoneIdleMat;
       }
 
-      // Otururken kendi isim etiketim kameranın tam önünü kapatmasın diye gizlenir
-      node.nameSprite.visible = !isMinePlaying && seat.occupied;
+      // Otururken (veya yancı izlerken) açık ıstaka önündeki isim etiketi kamerayı kapatmasın diye gizlenir
+      node.nameSprite.visible = !hasOpenRack && seat.occupied;
       const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.team || ''}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}:${seat.dusmus ? 1 : 0}`;
       if (nameSig !== node.lastNameSig) {
         node.lastNameSig = nameSig;
@@ -2146,7 +2180,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     // Rakip çekişleri (el sayısı tam 1 arttı): taş desteden/yığından ıstakasına uçar
     if (prev.valid) {
       for (let s = 0; s < 4; s++) {
-        if (isGame && s === vm.mySeat) continue;
+        if (showRackSeat !== null && s === showRackSeat) continue;
         const seat = vm.seats[s];
         if (seat && seat.handCount === prev.hand[s] + 1) launchOpponentDraw(s, vm);
       }

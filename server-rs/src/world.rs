@@ -688,10 +688,6 @@ impl World {
                         now,
                     ));
                 }
-            } else if let Some((yanci_masa, _)) =
-                self.players.get(&existing_id).and_then(|p| p.yanci)
-            {
-                deliveries.extend(self.handle_okey_sync(&existing_id, Some(yanci_masa), now));
             } else if let Some((seat_masa, _)) =
                 self.players.get(&existing_id).and_then(|p| p.seat)
             {
@@ -945,28 +941,27 @@ impl World {
             return None;
         }
 
-        // Oturan oyuncu da ikram edebilir; oturan oyuncuya da ikram edilebilir
-        let (px, pz, p_seat) = {
+        // Oturan oyuncu (veya yancı) da ikram edebilir; oturan oyuncuya (veya yancıya) da ikram edilebilir
+        let (px, pz, p_table) = {
             let player = self.players.get(player_id)?;
             if let Some(last) = player.last_tea_at {
                 if now.saturating_duration_since(last) < TEA_COOLDOWN {
                     return None;
                 }
             }
-            (player.x, player.z, player.seat)
+            (player.x, player.z, player.seat.or(player.yanci).map(|(m, _)| m))
         };
 
-        let (tx, tz, t_seat) = {
+        let (tx, tz, t_table) = {
             let target = self.players.get(hedef_id)?;
             if target.disconnected_at.is_some() {
                 return None;
             }
-            (target.x, target.z, target.seat)
+            (target.x, target.z, target.seat.or(target.yanci).map(|(m, _)| m))
         };
 
-        // İkisi aynı okey masasında oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
-        let same_okey_table =
-            matches!((p_seat, t_seat), (Some((pm, _)), Some((tm, _))) if pm == tm);
+        // İkisi aynı okey masasında (oyuncu veya yancı olarak) oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
+        let same_okey_table = matches!((p_table, t_table), (Some(pm), Some(tm)) if pm == tm);
         if !same_okey_table {
             let dist = (tx - px).hypot(tz - pz);
             if dist > TEA_RANGE {
@@ -988,6 +983,7 @@ impl World {
         self.make_broadcast(&msg)
     }
 
+    #[allow(dead_code)]
     pub fn handle_tea(
         &mut self,
         player_id: &str,
@@ -1084,6 +1080,9 @@ impl World {
                 return Vec::new();
             };
             if table.yanci.is_some() {
+                return Vec::new();
+            }
+            if table.okey.as_ref().map_or(false, |s| s.oyun.bitti_mi()) {
                 return Vec::new();
             }
             if !matches!(table.occupants.get(koltuk), Some(Some(_))) {
@@ -1210,6 +1209,41 @@ impl World {
         player.tx.clone()
     }
 
+    fn is_active_okey_participant_at(&self, player_id: &str, masa: usize) -> bool {
+        self.tables
+            .get(masa)
+            .and_then(|t| t.okey.as_ref())
+            .map_or(false, |s| !s.oyun.bitti_mi() && s.seat_of(player_id).is_some())
+    }
+
+    /// İzlenen oyuncunun yanındaki yancıyı kaldırması.
+    /// Yalnız izlenen koltuktaki oyuncudan kabul edilir; yancı kalkıp izleyici teslimatı alır.
+    pub fn handle_yanci_kaldir(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        let Some((masa, seat_idx)) = self.players.get(player_id).and_then(|p| p.seat) else {
+            return Vec::new();
+        };
+        let is_watched_by_yanci = matches!(
+            self.tables.get(masa).and_then(|t| t.yanci.as_ref()),
+            Some((watched, _)) if *watched == seat_idx
+        );
+        if !is_watched_by_yanci {
+            return Vec::new();
+        }
+        let yanci_tx = self.stand_table_yanci(masa, Some(seat_idx), now);
+        let mut deliveries = Vec::with_capacity(1 + self.tables.len());
+        if let Some(d) = self.build_state_broadcast() {
+            deliveries.push(d);
+        }
+        if let Some(tx) = yanci_tx {
+            for m in 0..self.tables.len() {
+                if let Some(d) = self.build_spectator_okey_delivery(m, tx.clone(), now) {
+                    deliveries.push(d);
+                }
+            }
+        }
+        deliveries
+    }
+
     pub fn handle_stand(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
         if self.release_salon(player_id, now) {
             return self.build_state_broadcast().into_iter().collect();
@@ -1253,8 +1287,8 @@ impl World {
             player.last_move_at = now;
         }
 
-        // İzlenen oyuncu kalkarsa veya oyun iptal olacaksa yancı da otomatik kalkar
-        let will_cancel = self.okey_table_of(player_id) == Some(masa);
+        // İzlenen oyuncu kalkarsa veya aktif oyun iptal olacaksa yancı da otomatik kalkar
+        let will_cancel = self.is_active_okey_participant_at(player_id, masa);
         let stood_yanci_tx = self.stand_table_yanci(
             masa,
             if will_cancel { None } else { Some(seat_idx) },
@@ -1404,22 +1438,26 @@ impl World {
                 }
             }
         }
+        let now = Instant::now();
         let mut yanci_stood = false;
+        let mut stood_yanci_tx: Option<mpsc::Sender<String>> = None;
         if let Some((masa, seat_idx)) = removed.seat {
-            let will_cancel = self.okey_table_of(player_id) == Some(masa);
-            if self
-                .stand_table_yanci(
-                    masa,
-                    if will_cancel { None } else { Some(seat_idx) },
-                    Instant::now(),
-                )
-                .is_some()
-            {
+            let will_cancel = self.is_active_okey_participant_at(player_id, masa);
+            let target_seat = if will_cancel { None } else { Some(seat_idx) };
+            let had_matching_yanci = self.tables.get(masa).map_or(false, |t| {
+                match (&t.yanci, target_seat) {
+                    (Some((watched, _)), Some(target)) => *watched == target,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
+            });
+            if had_matching_yanci {
                 yanci_stood = true;
+                stood_yanci_tx = self.stand_table_yanci(masa, target_seat, now);
             }
         }
 
-        let mut deliveries = Vec::with_capacity(3);
+        let mut deliveries = Vec::with_capacity(3 + self.tables.len());
         let msg = LeftMsg {
             t: "left",
             id: player_id,
@@ -1434,6 +1472,13 @@ impl World {
         }
         if let Some(d) = self.cancel_okey_if_participant(player_id, &removed.name) {
             deliveries.push(d);
+        }
+        if let Some(ytx) = stood_yanci_tx {
+            for other_masa in 0..self.tables.len() {
+                if let Some(d) = self.build_spectator_okey_delivery(other_masa, ytx.clone(), now) {
+                    deliveries.push(d);
+                }
+            }
         }
         deliveries
     }
@@ -4961,5 +5006,176 @@ mod tests {
             after_at.last().expect("güncel yancı durumu")["gorunum"]["kapali_taslar"],
             serde_json::json!([])
         );
+    }
+
+    fn mark_session_finished(session: &mut OkeySession) {
+        let mut val = serde_json::to_value(&session.oyun).expect("oyun JSON");
+        let el_sayisi = val["el_sayisi"].as_u64().expect("el_sayisi");
+        val["tamamlanan_el_sayisi"] = serde_json::json!(el_sayisi);
+        val["aktif_el"] = Value::Null;
+        session.oyun = serde_json::from_value(val).expect("bitmiş oyun");
+        assert!(session.oyun.bitti_mi());
+    }
+
+    #[test]
+    fn yanci_kaldir_yalniz_izlenen_oyuncudan_kabul_ve_izleyici_teslimati() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (pids, mut rxs, _kicks, stand_id, _spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, now);
+        let (p_t1, _rx_t1, _k_t1) = join_and_sit(&mut world, "M1_0", 1, 0, now);
+
+        let (yanci_id, mut yanci_rx) = join_plain(&mut world, "YanciK", now);
+        let y_def = world.tables[0].yanci_seats[2];
+        place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, 2, now));
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut yanci_rx);
+
+        // İzlenen koltuk dışındaki kimse yancıyı kaldıramaz
+        assert!(world.handle_yanci_kaldir(&stand_id, now).is_empty());
+        assert!(world.handle_yanci_kaldir(&pids[0], now).is_empty());
+        assert!(world.handle_yanci_kaldir(&p_t1, now).is_empty());
+        assert!(world.handle_yanci_kaldir(&yanci_id, now).is_empty());
+        assert_eq!(world.players[&yanci_id].yanci, Some((0, 2)));
+        assert_eq!(world.tables[0].yanci, Some((2, yanci_id.clone())));
+
+        // Yalnız izlenen oyuncu (koltuk 2) kaldırabilir -> yancı kalkar + izleyici görünümü alır
+        let dels = world.handle_yanci_kaldir(&pids[2], now);
+        assert!(!dels.is_empty());
+        dispatch_deliveries(dels);
+
+        assert_eq!(world.players[&yanci_id].yanci, None);
+        assert_eq!(world.players[&yanci_id].anim, "idle");
+        assert_eq!(
+            (world.players[&yanci_id].x, world.players[&yanci_id].z),
+            (y_def.stand_x, y_def.stand_z)
+        );
+        assert!(world.tables[0].yanci.is_none());
+
+        let y_msgs = drain_json(&mut yanci_rx);
+        let state_msg = y_msgs
+            .iter()
+            .find(|m| m["t"] == "state")
+            .expect("yancı kalkınca state yayını gelmeli");
+        let y_snap = state_msg["players"]
+            .as_array()
+            .expect("players")
+            .iter()
+            .find(|p| p["id"] == yanci_id)
+            .expect("yancı snapshot");
+        assert!(y_snap.get("yanci").is_none());
+
+        let spec_durum = y_msgs
+            .iter()
+            .find(|m| m["t"] == "okey_durum" && m["masa"] == 0)
+            .expect("kaldırılan yancıya izleyici okey_durum gelmeli");
+        assert_eq!(spec_durum["rol"], "izleyici");
+        assert!(spec_durum["gorunum"].get("izlenen_el").is_none());
+        assert!(spec_durum["gorunum"].get("el").is_none());
+
+        // Yancı yokken tekrar çağırmak etkisiz
+        assert!(world.handle_yanci_kaldir(&pids[2], now).is_empty());
+    }
+
+    #[test]
+    fn ikram_ayni_masa_yanci_menzilsiz() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p0, _rx0, _k0) = join_and_sit(&mut world, "P0", 0, 0, t0);
+        let (_p2, _rx2, _k2) = join_and_sit(&mut world, "P2", 0, 2, t0);
+        let (m1, _rxm1, _km1) = join_and_sit(&mut world, "M1", 1, 0, t0);
+
+        let (yanci_id, _ry) = join_plain(&mut world, "YanciI", t0);
+        let y_def = world.tables[0].yanci_seats[2];
+        place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
+        assert!(!world.handle_yanci_otur(&yanci_id, 0, 2, t0).is_empty());
+
+        let dist = (world.players[&p0].x - world.players[&yanci_id].x)
+            .hypot(world.players[&p0].z - world.players[&yanci_id].z);
+        assert!(dist > TEA_RANGE, "karşı taraftaki oyuncu TEA_RANGE dışında olmalı");
+
+        // Aynı masadaki yancı <-> oyuncu menzil sınırı olmadan ikram yapabilir
+        assert!(world.handle_ikram(&yanci_id, &p0, "cay", t0).is_some());
+        assert!(world.handle_ikram(&p0, &yanci_id, "cay", t0).is_some());
+
+        // Farklı masadaki oyuncuya menzil dışı ikram reddedilir
+        assert!(world
+            .handle_ikram(&yanci_id, &m1, "cay", t0 + TEA_COOLDOWN)
+            .is_none());
+    }
+
+    #[test]
+    fn bitmis_oturumda_yanci_oturamaz_ve_will_cancel_sadece_aktifte() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (pids, _rxs, _kicks, _spec_id, _spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, now);
+
+        // Aktif oyunda koltuk 1'e yancı otursun
+        let (y1, _ry1) = join_plain(&mut world, "Y1", now);
+        let y_def1 = world.tables[0].yanci_seats[1];
+        place(&mut world, &y1, y_def1.stand_x, y_def1.stand_z);
+        assert!(!world.handle_yanci_otur(&y1, 0, 1, now).is_empty());
+        assert_eq!(world.players[&y1].yanci, Some((0, 1)));
+
+        // Oturum bitince başka koltuk (0) kalktığında will_cancel=false olduğundan koltuk 1'in yancısı kalır
+        mark_session_finished(world.tables[0].okey.as_mut().unwrap());
+        world.handle_stand(&pids[0], now);
+        assert_eq!(world.players[&y1].yanci, Some((0, 1)));
+        assert_eq!(world.tables[0].yanci, Some((1, y1.clone())));
+
+        // Yeniden oturup yeni bitmiş oturumda remove_player ile başka koltuk silindiğinde de koltuk 1'in yancısı kalır
+        let seat0 = world.tables[0].seats[0];
+        place(&mut world, &pids[0], seat0.stand_x, seat0.stand_z);
+        assert!(world.handle_sit(&pids[0], 0, 0).is_some());
+        dispatch_deliveries(world.handle_okey_start(&pids[0], 0, false, now));
+        mark_session_finished(world.tables[0].okey.as_mut().unwrap());
+        world.remove_player(&pids[0]);
+        assert_eq!(world.players[&y1].yanci, Some((0, 1)));
+        assert_eq!(world.tables[0].yanci, Some((1, y1.clone())));
+
+        // Bitmiş oturumda yeni yancı oturamaz
+        let mut world2 = World::new();
+        let (_pids2, _rxs2, _kicks2, _spec2, _spec_rx2, _spec_krx2) =
+            setup_okey_table(&mut world2, 0, now);
+        mark_session_finished(world2.tables[0].okey.as_mut().unwrap());
+        let (y2, _ry2) = join_plain(&mut world2, "Y2", now);
+        let y2_def = world2.tables[0].yanci_seats[1];
+        place(&mut world2, &y2, y2_def.stand_x, y2_def.stand_z);
+        assert!(world2.handle_yanci_otur(&y2, 0, 1, now).is_empty());
+        assert_eq!(world2.players[&y2].yanci, None);
+        assert!(world2.tables[0].yanci.is_none());
+    }
+
+    #[test]
+    fn remove_player_yanciyi_kaldirinca_izleyici_teslimati_gonderir() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (t0_pids, _t0_rxs, _t0_kicks, _s0, _srx0, _sk0) =
+            setup_okey_table(&mut world, 0, now);
+        let (_t1_pids, _t1_rxs, _t1_kicks, _s1, _srx1, _sk1) =
+            setup_okey_table(&mut world, 1, now);
+
+        let (yanci_id, mut yanci_rx) = join_plain(&mut world, "YanciRem", now);
+        let y_def = world.tables[0].yanci_seats[0];
+        place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, 0, now));
+        drain_json(&mut yanci_rx);
+
+        // İzlenen oyuncu silinince yancı kalkar ve aktif diğer masanın izleyici durumunu alır
+        dispatch_deliveries(world.remove_player(&t0_pids[0]));
+        assert_eq!(world.players[&yanci_id].yanci, None);
+        assert!(world.tables[0].yanci.is_none());
+
+        let y_msgs = drain_json(&mut yanci_rx);
+        assert!(y_msgs.iter().any(|m| m["t"] == "state"));
+        let spec_t1 = y_msgs
+            .iter()
+            .find(|m| m["t"] == "okey_durum" && m["masa"] == 1)
+            .expect("remove_player sonrası kaldırılan yancıya izleyici teslimatı gelmeli");
+        assert_eq!(spec_t1["rol"], "izleyici");
     }
 }
