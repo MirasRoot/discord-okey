@@ -4776,7 +4776,8 @@ mod tests {
         world.handle_stand(&p0, now);
         assert_eq!(world.players[&y2].yanci, Some((0, 1)));
         // p0 geri otursun, y2 kalksın, y1 p0'a otursun -> p0 kalkınca y1 otomatik kalkar
-        place(&mut world, &p0, world.tables[0].seats[0].stand_x, world.tables[0].seats[0].stand_z);
+        let (sx0, sz0) = (world.tables[0].seats[0].stand_x, world.tables[0].seats[0].stand_z);
+        place(&mut world, &p0, sx0, sz0);
         assert!(world.handle_sit(&p0, 0, 0).is_some());
         world.handle_stand(&y2, now);
         place(&mut world, &y1, y_def0.stand_x, y_def0.stand_z);
@@ -4786,7 +4787,8 @@ mod tests {
         assert!(world.tables[0].yanci.is_none());
 
         // Aktif oyunda oyun bozulunca yancı da otomatik kalkar ve okey_bozuldu alır
-        place(&mut world, &p0, world.tables[0].seats[0].stand_x, world.tables[0].seats[0].stand_z);
+        let (sx0, sz0) = (world.tables[0].seats[0].stand_x, world.tables[0].seats[0].stand_z);
+        place(&mut world, &p0, sx0, sz0);
         assert!(world.handle_sit(&p0, 0, 0).is_some());
         let (_p2, _rx2, _k2) = join_and_sit(&mut world, "P2", 0, 2, now);
         let (_p3, _rx3, _k3) = join_and_sit(&mut world, "P3", 0, 3, now);

@@ -1,0 +1,3 @@
+# İstem: #10-11 fix1 (Neon)
+Terminal/run_command YOK. Sadece `server-rs/src/world.rs` (+ gerekirse protocol.rs/okey.rs).
+Sorun: `world::tests::tas_ters_cevirme_sadece_kendi_tasi_ve_yanciya_yansir` (world.rs ~4854) "diğer oyunculara bilgi gitmemeli" ile patlıyor. Test mantığını ve `handle_tas_cevir` kodunu oku. Doğru davranış: `tas_cevir` kapalı taş durumu yalnız (a) çeviren oyuncuya onay, (b) o oyuncuyu izleyen yancıya gider; masadaki diğer oyuncular/izleyiciler bir şey almaz. Önce testin beklentisi doğru mu bak (Kurallar: kendisi ve yancı görür); hata kodda ise kodu, testte ise testi düzelt, gerekçeyi RAPOR-10-fix1.md'ye yaz (kısa). Başka yere dokunma, commit atma.
