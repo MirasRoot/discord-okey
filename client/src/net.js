@@ -8,6 +8,21 @@ export const DISCORD_JOIN_RETRY_DELAYS_MS = [2000, 4000];
 export const DISCORD_CONNECT_RETRY_DELAYS_MS = [1000, 2000];
 const RESUME_STORAGE_KEY = 'kahvehane_resume_token';
 const DISCORD_RESUME_STORAGE_PREFIX = 'kahvehane_resume_token_d:';
+const PERMANENT_JOIN_ERROR_MESSAGES = new Set([
+  'Oda dolu.',
+  'Bu sunucu yalnız Discord üzerinden açılır.',
+  'Discord etkinliğinden ayrıldığın için bağlantın kapatıldı.',
+]);
+
+export function isPermanentJoinError(mesaj, msg = null) {
+  if (msg && (msg.fatal === true || msg.kalici === true)) {
+    return true;
+  }
+  if (typeof mesaj !== 'string') {
+    return false;
+  }
+  return PERMANENT_JOIN_ERROR_MESSAGES.has(mesaj.trim());
+}
 
 export function getNextRetryDelay(attempt, delays) {
   if (!Array.isArray(delays) || !Number.isInteger(attempt) || attempt < 1) {
@@ -250,6 +265,29 @@ export function createNetClient(handlers) {
             socket.close();
           } catch {
             // Kapatma hatasını yok say
+          }
+          if (isPermanentJoinError(mesaj, msg)) {
+            started = false;
+            handlers.onJoinError?.(mesaj, {
+              retrying: false,
+              fatal: true,
+              step: 'server',
+              attempt: joinErrorCount + 1,
+            });
+            return;
+          }
+          if (hasWelcomed) {
+            // Oyun içi yeniden bağlanmada geçici join_hata: giriş ekranına atma, yeniden bağlanmayı sürdür
+            joinErrorCount += 1;
+            handlers.onDisconnected?.();
+            handlers.onJoinError?.(mesaj, {
+              retrying: true,
+              fatal: false,
+              step: 'server',
+              attempt: joinErrorCount,
+            });
+            scheduleReconnect();
+            return;
           }
           joinErrorCount += 1;
           const retryDelay = getNextRetryDelay(joinErrorCount, DISCORD_JOIN_RETRY_DELAYS_MS);

@@ -29,8 +29,7 @@ function round3(n) {
 
 // --- Sahne ve Renderer (Discord girişinden bağımsız ve önce kurulur) ---
 const container = document.getElementById('app');
-const WEBGL_RELOAD_STORAGE_KEY = 'kahvehane_webgl_reload_at';
-const WEBGL_RELOAD_COOLDOWN_MS = 60000;
+const WEBGL_RELOAD_STORAGE_KEY = 'kahvehane_webgl_reloaded';
 const WEBGL_RESTORE_WAIT_MS = 5000;
 
 function getViewportSize() {
@@ -45,9 +44,14 @@ function getViewportSize() {
 function initSceneWithRetry() {
   let lastErr = null;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
+    let createdScene = null;
     let createdRenderer = null;
+    let createdPerf = null;
+    let createdTargetHighlight = null;
+    const createdPerfPanels = [];
     try {
       const scene = new THREE.Scene();
+      createdScene = scene;
       const { width, height } = getViewportSize();
       const camera = new THREE.PerspectiveCamera(55, width / height, 0.1, 120);
       const rendererOpts =
@@ -67,6 +71,8 @@ function initSceneWithRetry() {
       }
 
       const world = buildWorld(scene);
+      const prevBodyChildren =
+        typeof document !== 'undefined' && document.body ? new Set(document.body.children) : null;
       // Kalite profili (DPR, gölge türü, ışık sayısı) + ?perf=1 / F3 ölçüm katmanı
       const perf = createPerfAndQuality({
         renderer,
@@ -77,10 +83,20 @@ function initSceneWithRetry() {
         initialQuality: settings.getKey('kalite'),
         initialPerfVisible: settings.getKey('perfKatmani'),
       });
+      createdPerf = perf;
+      if (prevBodyChildren && document.body) {
+        for (let ci = 0; ci < document.body.children.length; ci += 1) {
+          const el = document.body.children[ci];
+          if (!prevBodyChildren.has(el) && el.id !== 'perf-sw-tip') {
+            createdPerfPanels.push(el);
+          }
+        }
+      }
       // perf kurulumu 0x0 iframe boyutunda setSize(0,0) yaptıysa güvenli boyuta sabitle
       renderer.setSize(width, height);
       const teaFlights = createTeaFlightManager(scene);
       const targetHighlight = createTargetHighlight(scene);
+      createdTargetHighlight = targetHighlight;
 
       return {
         scene,
@@ -96,6 +112,30 @@ function initSceneWithRetry() {
     } catch (err) {
       lastErr = err;
       console.error(`3D sahne kurulumu başarısız (deneme ${attempt}/2):`, err);
+      try {
+        createdTargetHighlight?.dispose?.();
+      } catch {
+        // Temizleme hatasını yok say
+      }
+      try {
+        createdPerf?.setPerfVisible?.(false);
+      } catch {
+        // Temizleme hatasını yok say
+      }
+      for (let i = 0; i < createdPerfPanels.length; i += 1) {
+        try {
+          if (createdPerfPanels[i] && createdPerfPanels[i].parentNode) {
+            createdPerfPanels[i].parentNode.removeChild(createdPerfPanels[i]);
+          }
+        } catch {
+          // Temizleme hatasını yok say
+        }
+      }
+      try {
+        createdScene?.clear?.();
+      } catch {
+        // Temizleme hatasını yok say
+      }
       if (createdRenderer) {
         try {
           if (createdRenderer.domElement && createdRenderer.domElement.parentNode) {
@@ -135,14 +175,11 @@ function syncRendererViewport(force = false) {
 }
 
 function tryAutoReloadForWebGL() {
-  const now = Date.now();
   try {
-    const prevRaw = sessionStorage.getItem(WEBGL_RELOAD_STORAGE_KEY);
-    const prev = prevRaw ? Number(prevRaw) : 0;
-    if (Number.isFinite(prev) && prev > 0 && now - prev < WEBGL_RELOAD_COOLDOWN_MS) {
+    if (sessionStorage.getItem(WEBGL_RELOAD_STORAGE_KEY) === '1') {
       return false;
     }
-    sessionStorage.setItem(WEBGL_RELOAD_STORAGE_KEY, String(now));
+    sessionStorage.setItem(WEBGL_RELOAD_STORAGE_KEY, '1');
   } catch {
     // sessionStorage erişilemezse yenileme döngüsü riskine karşı sayfa yenileme yapma
     return false;
@@ -157,6 +194,9 @@ function refreshSceneAfterContextRestore() {
     'alphaMap',
     'aoMap',
     'bumpMap',
+    'clearcoatMap',
+    'clearcoatNormalMap',
+    'clearcoatRoughnessMap',
     'displacementMap',
     'emissiveMap',
     'envMap',
@@ -166,6 +206,12 @@ function refreshSceneAfterContextRestore() {
     'roughnessMap',
     'specularMap',
   ];
+  if (scene.background && scene.background.isTexture) {
+    scene.background.needsUpdate = true;
+  }
+  if (scene.environment && scene.environment.isTexture) {
+    scene.environment.needsUpdate = true;
+  }
   scene.traverse((obj) => {
     const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
     for (let i = 0; i < mats.length; i++) {
@@ -191,15 +237,14 @@ renderer.domElement.addEventListener('webglcontextlost', (e) => {
   e.preventDefault();
   webglContextLost = true;
   console.warn('WebGL bağlamı kaybedildi.');
-  if (webglRestoreTimer !== null) {
-    clearTimeout(webglRestoreTimer);
+  if (webglRestoreTimer === null) {
+    webglRestoreTimer = setTimeout(() => {
+      webglRestoreTimer = null;
+      if (webglContextLost) {
+        tryAutoReloadForWebGL();
+      }
+    }, WEBGL_RESTORE_WAIT_MS);
   }
-  webglRestoreTimer = setTimeout(() => {
-    webglRestoreTimer = null;
-    if (webglContextLost) {
-      tryAutoReloadForWebGL();
-    }
-  }, WEBGL_RESTORE_WAIT_MS);
 });
 
 renderer.domElement.addEventListener('webglcontextrestored', () => {
@@ -208,9 +253,6 @@ renderer.domElement.addEventListener('webglcontextrestored', () => {
     webglRestoreTimer = null;
   }
   console.warn('WebGL bağlamı geri yüklendi.');
-  if (tryAutoReloadForWebGL()) {
-    return;
-  }
   refreshSceneAfterContextRestore();
   webglContextLost = false;
 });
@@ -704,8 +746,8 @@ const net = createNetClient({
         ui.setDiscordError(info?.step || 'server');
         return;
       }
-      if (!joined && info?.retrying) {
-        // İlk Discord katılımı sessizce yeniden deneniyor
+      if (info?.retrying) {
+        // Discord katılımı veya oyun içi yeniden bağlanma sessizce yeniden deneniyor
         return;
       }
     }
@@ -802,15 +844,26 @@ function buildTables3DWithRetry() {
           table,
           onIntent: (intent) => okeyUI.handleIntent(intent, table.id),
         });
-        adjustTableNameplates(t3d.group);
         built.push(t3d);
+        adjustTableNameplates(t3d.group);
       }
       return built;
     } catch (err) {
       console.error(`3D okey masaları kurulumu başarısız (deneme ${attempt}/2):`, err);
       for (let i = 0; i < built.length; i++) {
+        const t3d = built[i];
+        if (!t3d) continue;
         try {
-          if (built[i] && built[i].group) scene.remove(built[i].group);
+          if (typeof t3d.dispose === 'function') {
+            t3d.dispose();
+          }
+        } catch {
+          // Temizleme hatasını yok say
+        }
+        try {
+          if (t3d.group && t3d.group.parent) {
+            t3d.group.parent.remove(t3d.group);
+          }
         } catch {
           // Temizleme hatasını yok say
         }

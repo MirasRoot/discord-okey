@@ -24,6 +24,36 @@ export class DiscordStepError extends Error {
   }
 }
 
+function cleanupFailedSdk(sdk) {
+  if (!sdk || typeof sdk !== 'object') return;
+  // sdk.close() üst pencereye Opcodes.CLOSE gönderip Discord etkinliğini kapatır; asla çağrılmaz.
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function' &&
+      typeof sdk.handleMessage === 'function'
+    ) {
+      window.removeEventListener('message', sdk.handleMessage);
+    }
+  } catch {
+    // Temizleme hatasını yok say
+  }
+  try {
+    if (typeof sdk.eventBus?.removeAllListeners === 'function') {
+      sdk.eventBus.removeAllListeners();
+    }
+  } catch {
+    // Temizleme hatasını yok say
+  }
+  try {
+    if (typeof sdk.pendingCommands?.clear === 'function') {
+      sdk.pendingCommands.clear();
+    }
+  } catch {
+    // Temizleme hatasını yok say
+  }
+}
+
 export async function initDiscordSdkWithRetry({
   createSdk,
   timeoutMs = DISCORD_READY_TIMEOUT_MS,
@@ -36,8 +66,9 @@ export async function initDiscordSdkWithRetry({
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     let readyTimer = null;
+    let sdk = null;
     try {
-      const sdk = createSdk();
+      sdk = createSdk();
       // Discord dışında ?frame_id ile açılırsa ready() hiç çözülmez; sonsuz beklemeyi kes
       await Promise.race([
         Promise.resolve().then(() => sdk.ready()),
@@ -50,6 +81,7 @@ export async function initDiscordSdkWithRetry({
       ]);
       return { sdk, attempts: attempt };
     } catch (err) {
+      cleanupFailedSdk(sdk);
       lastErr = err;
       if (attempt < attempts) {
         try {

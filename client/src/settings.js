@@ -798,6 +798,9 @@ export function createSettingsPanel({
   }
 
   function openAdmin() {
+    onSync?.();
+    syncLayout();
+    if (!isExtraActive()) return;
     if (!opened) {
       open({ focusAdmin: true });
       return;
@@ -822,6 +825,9 @@ export function createSettingsPanel({
   }
 
   function toggleAdmin() {
+    onSync?.();
+    syncLayout();
+    if (!isExtraActive()) return;
     if (!opened) {
       open({ focusAdmin: true });
       return;

@@ -3215,18 +3215,17 @@ fn is_inside_expanded_box(x: f64, z: f64, b: StaticBox) -> bool {
     x > min_x && x < max_x && z > min_z && z < max_z
 }
 
-/// (x0, z0) -> (x1, z1) doğru parçasının PLAYER_RADIUS ile genişletilmiş kutuya
-/// ilk giriş parametresi `t ∈ [0, 1)`. Kutuyla kesişmiyorsa veya parça kutunun
-/// içinden başlıyorsa `None` döner.
-fn segment_expanded_box_hit_t(
+fn segment_aabb_hit_t(
     x0: f64,
     z0: f64,
     x1: f64,
     z1: f64,
-    b: StaticBox,
+    min_x: f64,
+    max_x: f64,
+    min_z: f64,
+    max_z: f64,
 ) -> Option<f64> {
     const EPS: f64 = 1e-9;
-    let (min_x, max_x, min_z, max_z) = expanded_box_bounds(b);
     let dx = x1 - x0;
     let dz = z1 - z0;
 
@@ -3265,6 +3264,125 @@ fn segment_expanded_box_hit_t(
     } else {
         None
     }
+}
+
+fn segment_disk_hit_t(
+    x0: f64,
+    z0: f64,
+    x1: f64,
+    z1: f64,
+    cx: f64,
+    cz: f64,
+    r: f64,
+) -> Option<f64> {
+    const EPS: f64 = 1e-9;
+    let dx = x1 - x0;
+    let dz = z1 - z0;
+    let a = dx * dx + dz * dz;
+    if a < 1e-18 {
+        return None;
+    }
+    let ox = x0 - cx;
+    let oz = z0 - cz;
+    let b = 2.0 * (ox * dx + oz * dz);
+    let c = ox * ox + oz * oz - r * r;
+    let disc = b * b - 4.0 * a * c;
+    if disc <= 0.0 {
+        return None;
+    }
+    let sqrt_disc = disc.sqrt();
+    let inv_2a = 0.5 / a;
+    let t_enter = (-b - sqrt_disc) * inv_2a;
+    let t_exit = (-b + sqrt_disc) * inv_2a;
+    if t_exit <= t_enter + EPS || t_exit <= EPS {
+        return None;
+    }
+    if t_enter >= -EPS && t_enter < 1.0 {
+        Some(t_enter.max(0.0))
+    } else {
+        None
+    }
+}
+
+/// (x0, z0) -> (x1, z1) doğru parçasının PLAYER_RADIUS ile yuvarlatılmış kutuya
+/// (`B ⊕ D(PLAYER_RADIUS)`) ilk giriş parametresi `t ∈ [0, 1)`.
+/// Başlangıç noktası yuvarlatılmış kutunun içindeyse (veya sınırında içeri yöneliyorsa)
+/// kutudan uzaklaşmayan itmelerde `Some(0.0)` dönerek ince korkuluktan tünel geçişini ve
+/// köşeden kutu içine dalmayı engeller.
+fn segment_expanded_box_hit_t(
+    x0: f64,
+    z0: f64,
+    x1: f64,
+    z1: f64,
+    b: StaticBox,
+) -> Option<f64> {
+    const EPS: f64 = 1e-9;
+    let x_min = b.x - b.half_w;
+    let x_max = b.x + b.half_w;
+    let z_min = b.z - b.half_d;
+    let z_max = b.z + b.half_d;
+
+    let closest_x = x0.clamp(x_min, x_max);
+    let closest_z = z0.clamp(z_min, z_max);
+    let ox = x0 - closest_x;
+    let oz = z0 - closest_z;
+    let dist_sq = ox * ox + oz * oz;
+
+    let dx = x1 - x0;
+    let dz = z1 - z0;
+    let outward_dot = ox * dx + oz * dz;
+
+    if dist_sq < (PLAYER_RADIUS - EPS) * (PLAYER_RADIUS - EPS) {
+        if dist_sq > 1e-12 && outward_dot > EPS {
+            return None;
+        }
+        return Some(0.0);
+    }
+    if dist_sq <= (PLAYER_RADIUS + EPS) * (PLAYER_RADIUS + EPS) && outward_dot < -EPS {
+        return Some(0.0);
+    }
+
+    let mut best: Option<f64> = None;
+    let mut consider = |cand: Option<f64>| {
+        if let Some(t) = cand {
+            best = Some(match best {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        }
+    };
+
+    // Yuvarlatılmış kutu = yatay şerit ∪ dikey şerit ∪ 4 köşe dairesi
+    consider(segment_aabb_hit_t(
+        x0,
+        z0,
+        x1,
+        z1,
+        x_min - PLAYER_RADIUS,
+        x_max + PLAYER_RADIUS,
+        z_min,
+        z_max,
+    ));
+    consider(segment_aabb_hit_t(
+        x0,
+        z0,
+        x1,
+        z1,
+        x_min,
+        x_max,
+        z_min - PLAYER_RADIUS,
+        z_max + PLAYER_RADIUS,
+    ));
+    for (cx, cz) in [
+        (x_min, z_min),
+        (x_max, z_min),
+        (x_min, z_max),
+        (x_max, z_max),
+    ] {
+        consider(segment_disk_hit_t(x0, z0, x1, z1, cx, cz, PLAYER_RADIUS));
+    }
+
+    best
 }
 
 /// Konum genişletilmiş kutunun (PLAYER_RADIUS dahil) içindeyse, harita sınırları
@@ -3333,8 +3451,8 @@ fn resolve_punch_push(
 ) -> (f64, f64) {
     let sx = start_x.clamp(-MAP_LIMIT, MAP_LIMIT);
     let sz = start_z.clamp(-MAP_LIMIT, MAP_LIMIT);
-    let ex = raw_end_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-    let ez = raw_end_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+    let ex = raw_end_x;
+    let ez = raw_end_z;
 
     let mut best_t = 1.0_f64;
     for_each_static_box(tables, |b| {
@@ -6442,5 +6560,57 @@ mod tests {
         assert!((x2 - (0.6 + 0.6 * PUNCH_PUSH_DIST)).abs() < 1e-9);
         assert!((z2 - (8.8 + 0.8 * PUNCH_PUSH_DIST)).abs() < 1e-9);
         assert_outside_all_boxes_and_in_bounds(&world, x2, z2, "açık alan çapraz itmesi");
+    }
+
+    #[test]
+    fn yumruk_yuvarlatilmis_kose_ve_sinir_kirpma_sonrasi() {
+        let mut world = World::new();
+        let mut t = Instant::now();
+        let (attacker, _rxa) = join_plain(&mut world, "Vuran", t);
+        let (victim, _rxv) = join_plain(&mut world, "Hedef", t);
+
+        // 1) İnce korkuluk (OTHER_STATIC_BOXES[6]: x=-9.5, z=-2.5, half_w=0.25, half_d=5.25)
+        // kuzeydoğu yuvarlatılmış köşesinden batı-güneybatı yönüne itme -> tünel geçişi olmamalı
+        place(&mut world, &attacker, -7.99, -8.33);
+        place(&mut world, &victim, -8.95, -8.05);
+        assert!(world.handle_punch(&attacker, &victim, t).is_some());
+        let (x1, z1) = (world.players[&victim].x, world.players[&victim].z);
+        assert_outside_all_boxes_and_in_bounds(&world, x1, z1, "ince korkuluk köşe itmesi");
+        assert!(
+            x1 > -9.25,
+            "ince korkuluk yuvarlatılmış köşesinden karşı tarafa geçmemeli: x={x1}"
+        );
+
+        // 2) Masa 0 kuzeydoğu yuvarlatılmış köşesinden masa içine itme -> girişte kesilir
+        t += PUNCH_COOLDOWN;
+        place(&mut world, &attacker, -1.10, -5.00);
+        place(&mut world, &victim, -1.80, -4.30);
+        assert!(world.handle_punch(&attacker, &victim, t).is_some());
+        let (x2, z2) = (world.players[&victim].x, world.players[&victim].z);
+        assert_outside_all_boxes_and_in_bounds(&world, x2, z2, "masa köşe itmesi");
+        assert!(
+            x2 >= -2.1 && z2 <= -4.0,
+            "köşeden masa içine dalmamalı: ({x2}, {z2})"
+        );
+        assert!(
+            (x2 - (-1.80)).hypot(z2 - (-4.30)) < 0.3,
+            "köşe itmesi girişte kesilmeli, yana fırlatılmamalı: ({x2}, {z2})"
+        );
+
+        // 3) Köşe bölgesinden kutudan uzağa (kuzeydoğuya) itme -> tam itme mesafesi korunur
+        let (x3, z3) = resolve_punch_push(&world.tables, -8.95, -8.05, -8.05, -9.25);
+        assert_outside_all_boxes_and_in_bounds(&world, x3, z3, "köşeden dışa itme");
+        assert!((x3 - (-8.05)).abs() < 1e-9);
+        assert!((z3 - (-9.25)).abs() < 1e-9);
+
+        // 4) Harita sınırını aşan çapraz itmede hedef kırpması kesişimden sonra yapılır:
+        // (2.90, -16.0) -> (2.70, -18.0) ışını semaver doğu yüzü x=2.82'ye z=-16.8'de çarpar
+        let (x4, z4) = resolve_punch_push(&world.tables, 2.90, -16.0, 2.70, -18.0);
+        assert_outside_all_boxes_and_in_bounds(&world, x4, z4, "sınır aşan çapraz itme");
+        assert!((x4 - 2.82).abs() < 1e-9, "beklenen x=2.82, gelen={x4}");
+        assert!(
+            (z4 - (-16.8)).abs() < 1e-9,
+            "ışın yönü bükülmemeli: beklenen z=-16.8, gelen={z4}"
+        );
     }
 }

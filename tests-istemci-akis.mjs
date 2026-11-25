@@ -34,6 +34,7 @@ import { isSoftwareRendererName } from './client/src/perf.js';
 import {
   DEFAULT_SETTINGS,
   SETTINGS_STORAGE_KEY,
+  createSettingsPanel,
   createSettingsStore,
   loadSettings,
   sanitizeSettings,
@@ -1140,6 +1141,161 @@ test('ikram menüsü açıkken bekleme sayacı canlı güncellenir ve kapanınca
     else delete globalThis.window;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
+  }
+});
+
+// --- 11) Ayarlar paneli yönetici kısayolları (yönetici olmayan kullanıcıda erken çıkış) ---
+test('yönetici olmayan kullanıcıda settingsPanel.openAdmin() ve toggleAdmin() erken çıkar', () => {
+  function createMockEl(tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      id: '',
+      type: '',
+      htmlFor: '',
+      min: '',
+      max: '',
+      step: '',
+      value: '',
+      textContent: '',
+      style: {},
+      children: [],
+      parentElement: null,
+      get className() {
+        return [...classes].join(' ');
+      },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v).split(/\s+/)) {
+          if (c) classes.add(c);
+        }
+      },
+      classList: {
+        add(...names) {
+          for (const n of names) if (n) classes.add(n);
+        },
+        remove(...names) {
+          for (const n of names) classes.delete(n);
+        },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) {
+          return classes.has(name);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(child) {
+        child.parentElement = el;
+        el.children.push(child);
+        return child;
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      querySelector() {
+        return null;
+      },
+      focus() {},
+      scrollIntoView() {},
+    };
+    return el;
+  }
+
+  const head = createMockEl('head');
+  const body = createMockEl('body');
+  const fakeDoc = {
+    head,
+    body,
+    activeElement: null,
+    createElement: (tag) => createMockEl(tag),
+    getElementById: (id) =>
+      head.children.find((el) => el.id === id) || body.children.find((el) => el.id === id) || null,
+  };
+
+  const hadDocument = 'document' in globalThis;
+  const origDocument = globalThis.document;
+  globalThis.document = fakeDoc;
+
+  try {
+    const extraEl = createMockEl('div');
+    extraEl.className = 'admin-section hidden';
+    const openEvents = [];
+    let focusCalls = 0;
+    let syncCalls = 0;
+
+    const panel = createSettingsPanel({
+      store: createSettingsStore(null),
+      extraSectionEl: extraEl,
+      onSync: () => {
+        syncCalls += 1;
+      },
+      onOpenChange: (isOpen) => openEvents.push(isOpen),
+      onFocusExtra: () => {
+        extraEl.classList.add('admin-focused');
+        focusCalls += 1;
+        return true;
+      },
+      onClearExtraFocus: () => {
+        extraEl.classList.remove('admin-focused');
+      },
+    });
+
+    // Yönetici değilken openAdmin / toggleAdmin paneli açmamalı
+    const syncBefore = syncCalls;
+    panel.openAdmin();
+    assert.equal(panel.isOpen(), false);
+    assert.equal(openEvents.length, 0);
+    assert.equal(focusCalls, 0);
+    assert.ok(syncCalls > syncBefore);
+
+    panel.toggleAdmin();
+    assert.equal(panel.isOpen(), false);
+    assert.equal(openEvents.length, 0);
+    assert.equal(focusCalls, 0);
+
+    // Normal ayarlar paneli açıkken yönetici olmayan kullanıcıda toggleAdmin erken çıkar
+    panel.open();
+    assert.equal(panel.isOpen(), true);
+    panel.toggleAdmin();
+    assert.equal(panel.isOpen(), true);
+    assert.equal(focusCalls, 0);
+    panel.close();
+    assert.equal(panel.isOpen(), false);
+
+    // Yönetici olunca openAdmin / toggleAdmin normal çalışır
+    extraEl.classList.remove('hidden');
+    panel.openAdmin();
+    assert.equal(panel.isOpen(), true);
+    assert.equal(focusCalls, 1);
+    assert.equal(extraEl.classList.contains('admin-focused'), true);
+
+    panel.toggleAdmin();
+    assert.equal(panel.isOpen(), false);
+    assert.equal(extraEl.classList.contains('admin-focused'), false);
+
+    panel.toggleAdmin();
+    assert.equal(panel.isOpen(), true);
+    assert.equal(focusCalls, 2);
+  } finally {
+    if (hadDocument) globalThis.document = origDocument;
+    else delete globalThis.document;
   }
 });
 
