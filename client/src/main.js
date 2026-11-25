@@ -246,7 +246,7 @@ const cameraControls = createCameraControls({
   inDiscord,
   onLook(dYaw, dPitch) {
     camYaw -= dYaw;
-    camPitch = clamp(camPitch + dPitch, 0.15, 1.15);
+    camPitch = clamp(camPitch + dPitch, 0.15, 1.45);
   },
   getSensitivity: () => settings.getKey('fareHassasiyeti'),
   onParallax(px, py) {
