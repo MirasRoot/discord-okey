@@ -150,6 +150,7 @@ function ensurePanelStyles() {
       display: flex;
       align-items: center;
       justify-content: center;
+      padding: 12px;
       background: rgba(12, 8, 6, 0.64);
       backdrop-filter: blur(3px);
       pointer-events: auto;
@@ -159,16 +160,80 @@ function ensurePanelStyles() {
     }
     .settings-card {
       width: min(440px, 92vw);
-      max-height: 88vh;
-      overflow-y: auto;
+      max-height: min(92vh, 680px);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
       text-align: left;
-      gap: 8px;
-      padding: 14px 18px 12px;
+      gap: 10px;
+      padding: 16px 18px 12px;
+    }
+    .settings-card.has-admin {
+      width: min(860px, 94vw);
+    }
+    .settings-columns {
+      display: flex;
+      flex-direction: row;
+      align-items: stretch;
+      gap: 16px;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .settings-col-main {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex: 1 1 0;
+      min-width: 0;
+      min-height: 0;
+      padding: 2px 2px 4px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(201, 162, 74, 0.45) rgba(10, 5, 2, 0.25);
+    }
+    .settings-col-main::-webkit-scrollbar {
+      width: 6px;
+    }
+    .settings-col-main::-webkit-scrollbar-track {
+      background: rgba(10, 5, 2, 0.25);
+      border-radius: 3px;
+    }
+    .settings-col-main::-webkit-scrollbar-thumb {
+      background: rgba(201, 162, 74, 0.45);
+      border-radius: 3px;
+    }
+    .settings-col-divider {
+      display: none;
+      flex: 0 0 1px;
+      width: 1px;
+      align-self: stretch;
+      margin: 4px 0;
+      background: linear-gradient(
+        180deg,
+        transparent,
+        rgba(201, 162, 74, 0.65) 12%,
+        rgba(240, 215, 140, 0.48) 50%,
+        rgba(201, 162, 74, 0.65) 88%,
+        transparent
+      );
+      pointer-events: none;
+    }
+    .settings-card.has-admin .settings-col-divider {
+      display: block;
     }
     .settings-card .okey-modal-title {
       text-align: center;
-      padding-bottom: 8px;
+      padding-bottom: 7px;
       border-bottom: 1px solid rgba(201, 162, 74, 0.4);
+      flex-shrink: 0;
+    }
+    .settings-footer {
+      flex-shrink: 0;
+      padding-top: 8px;
+      border-top: 1px solid rgba(201, 162, 74, 0.24);
     }
     .settings-list {
       display: flex;
@@ -176,7 +241,7 @@ function ensurePanelStyles() {
       gap: 4px;
     }
     .settings-group {
-      margin: 6px 2px 1px;
+      margin: 5px 2px 1px;
       font-family: var(--kh-serif, Georgia, serif);
       font-size: 0.74rem;
       font-weight: 700;
@@ -194,14 +259,14 @@ function ensurePanelStyles() {
       background: linear-gradient(90deg, rgba(201, 162, 74, 0.45), transparent);
     }
     .settings-group:first-child {
-      margin-top: 2px;
+      margin-top: 0;
     }
     .settings-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 5px 10px;
+      padding: 4px 10px;
       border-radius: 7px;
       background: rgba(10, 5, 2, 0.32);
       border: 1px solid rgba(201, 162, 74, 0.16);
@@ -221,7 +286,7 @@ function ensurePanelStyles() {
     .settings-row-col {
       flex-direction: column;
       align-items: stretch;
-      gap: 3px;
+      gap: 2px;
     }
     .settings-row-head {
       display: flex;
@@ -244,7 +309,7 @@ function ensurePanelStyles() {
     }
     .settings-range {
       width: 100%;
-      height: 18px;
+      height: 16px;
       background: transparent;
       cursor: pointer;
       -webkit-appearance: none;
@@ -305,6 +370,38 @@ function ensurePanelStyles() {
     .settings-ping-val.ping-bad {
       color: #ff8c7a;
     }
+    @media (max-width: 899px) {
+      .settings-card {
+        max-height: 90vh;
+        overflow-y: auto;
+      }
+      .settings-card.has-admin {
+        width: min(440px, 92vw);
+      }
+      .settings-columns {
+        flex-direction: column;
+        gap: 12px;
+        flex: 0 0 auto;
+        overflow: visible;
+      }
+      .settings-col-main {
+        flex: 0 0 auto;
+        overflow-y: visible;
+      }
+      .settings-card.has-admin .settings-col-divider {
+        width: auto;
+        height: 1px;
+        margin: 2px 0;
+        background: linear-gradient(
+          90deg,
+          transparent,
+          rgba(201, 162, 74, 0.65) 12%,
+          rgba(240, 215, 140, 0.48) 50%,
+          rgba(201, 162, 74, 0.65) 88%,
+          transparent
+        );
+      }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -319,12 +416,16 @@ export function createSettingsPanel({
   onPerfFallback = null,
   extraSectionEl = null,
   onSync = null,
+  onFocusExtra = null,
+  onClearExtraFocus = null,
 } = {}) {
   if (typeof document === 'undefined' || !document.body) {
     return {
       open() {},
+      openAdmin() {},
       close() {},
       toggle() {},
+      toggleAdmin() {},
       isOpen: () => false,
       sync() {},
     };
@@ -342,10 +443,16 @@ export function createSettingsPanel({
   const card = document.createElement('div');
   card.className = 'okey-modal-card settings-card';
 
+  const columns = document.createElement('div');
+  columns.className = 'settings-columns';
+
+  const mainCol = document.createElement('div');
+  mainCol.className = 'settings-col-main';
+
   const title = document.createElement('div');
   title.className = 'okey-modal-title';
   title.textContent = 'Ayarlar';
-  card.appendChild(title);
+  mainCol.appendChild(title);
 
   const list = document.createElement('div');
   list.className = 'settings-list';
@@ -523,14 +630,21 @@ export function createSettingsPanel({
   pingRow.appendChild(pingVal);
   list.appendChild(pingRow);
 
-  card.appendChild(list);
+  mainCol.appendChild(list);
+  columns.appendChild(mainCol);
 
   if (extraSectionEl) {
-    card.appendChild(extraSectionEl);
+    const divider = document.createElement('div');
+    divider.className = 'settings-col-divider';
+    divider.setAttribute('aria-hidden', 'true');
+    columns.appendChild(divider);
+    columns.appendChild(extraSectionEl);
   }
 
+  card.appendChild(columns);
+
   const actions = document.createElement('div');
-  actions.className = 'okey-modal-actions';
+  actions.className = 'okey-modal-actions settings-footer';
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'okey-btn okey-btn-primary';
@@ -546,6 +660,60 @@ export function createSettingsPanel({
   document.body.appendChild(overlay);
 
   let opened = false;
+
+  function isExtraActive() {
+    return Boolean(extraSectionEl && !extraSectionEl.classList.contains('hidden'));
+  }
+
+  function syncLayout() {
+    const active = isExtraActive();
+    card.classList.toggle('has-admin', active);
+    overlay.setAttribute('aria-label', active ? 'Ayarlar ve Yönetici Paneli' : 'Ayarlar');
+  }
+
+  function clearExtraFocus() {
+    onClearExtraFocus?.();
+    if (extraSectionEl) {
+      extraSectionEl.classList.remove('admin-focused');
+    }
+  }
+
+  function focusExtra() {
+    if (!isExtraActive()) return false;
+    if (typeof onFocusExtra === 'function') {
+      return Boolean(onFocusExtra());
+    }
+    extraSectionEl.classList.add('admin-focused');
+    const firstControl = extraSectionEl.querySelector(
+      'button:not(:disabled), select:not(:disabled)'
+    );
+    const target = firstControl || extraSectionEl;
+    if (typeof target.focus === 'function') {
+      target.focus();
+    }
+    if (typeof extraSectionEl.scrollIntoView === 'function') {
+      extraSectionEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+    return true;
+  }
+
+  function isExtraFocused() {
+    if (!isExtraActive()) return false;
+    if (extraSectionEl.classList.contains('admin-focused')) return true;
+    return Boolean(
+      typeof document !== 'undefined' &&
+        document.activeElement &&
+        extraSectionEl.contains(document.activeElement)
+    );
+  }
+
+  mainCol.addEventListener('pointerdown', () => clearExtraFocus());
+  mainCol.addEventListener('focusin', () => clearExtraFocus());
+
+  if (extraSectionEl && typeof MutationObserver !== 'undefined') {
+    const observer = new MutationObserver(() => syncLayout());
+    observer.observe(extraSectionEl, { attributes: true, attributeFilter: ['class'] });
+  }
 
   function sync() {
     const cur = store.get();
@@ -608,23 +776,42 @@ export function createSettingsPanel({
     }
 
     onSync?.();
+    syncLayout();
   }
 
   store.onChange(() => sync());
   onSoundMuteChange(() => sync());
   sync();
 
-  function open() {
-    if (opened) return;
-    opened = true;
+  function open({ focusAdmin = false } = {}) {
+    if (!opened) {
+      opened = true;
+      sync();
+      overlay.classList.remove('hidden');
+      onOpenChange?.(true);
+    }
+    if (focusAdmin && isExtraActive()) {
+      focusExtra();
+    } else if (!focusAdmin) {
+      clearExtraFocus();
+    }
+  }
+
+  function openAdmin() {
+    if (!opened) {
+      open({ focusAdmin: true });
+      return;
+    }
     sync();
-    overlay.classList.remove('hidden');
-    onOpenChange?.(true);
+    if (isExtraActive()) {
+      focusExtra();
+    }
   }
 
   function close() {
     if (!opened) return;
     opened = false;
+    clearExtraFocus();
     overlay.classList.add('hidden');
     onOpenChange?.(false);
   }
@@ -634,10 +821,27 @@ export function createSettingsPanel({
     else open();
   }
 
+  function toggleAdmin() {
+    if (!opened) {
+      open({ focusAdmin: true });
+      return;
+    }
+    if (isExtraFocused()) {
+      close();
+      return;
+    }
+    sync();
+    if (isExtraActive()) {
+      focusExtra();
+    }
+  }
+
   return {
     open,
+    openAdmin,
     close,
     toggle,
+    toggleAdmin,
     isOpen: () => opened,
     sync,
   };

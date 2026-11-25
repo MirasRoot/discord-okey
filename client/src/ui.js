@@ -4,6 +4,25 @@ const NAME_STORAGE_KEY = 'kahvehane_player_name';
 const RECONNECT_BANNER_TEXT = 'Bağlantı koptu, yeniden bağlanılıyor…';
 const REPLACED_BANNER_TEXT = 'Bu oturum başka bir sekmede açıldı.';
 
+export const DISCORD_ERROR_MESSAGES = Object.freeze({
+  ready: 'Discord hazır değil',
+  authorize: 'Yetki verilmedi',
+  token: 'Sunucuya bağlanılamadı (token)',
+  server: 'Oyun sunucusuna bağlanılamadı',
+});
+
+export const DISCORD_FALLBACK_ERROR = 'Discord bağlantısı kurulamadı. Lütfen tekrar deneyin.';
+
+export function getDiscordErrorMessage(stepOrError) {
+  const step =
+    typeof stepOrError === 'string'
+      ? stepOrError
+      : stepOrError && typeof stepOrError.step === 'string'
+        ? stepOrError.step
+        : '';
+  return DISCORD_ERROR_MESSAGES[step] || DISCORD_FALLBACK_ERROR;
+}
+
 export function createUI({ onJoin, discordMode = false }) {
   const loginOverlay = document.getElementById('login-overlay');
   const loginForm = document.getElementById('login-form');
@@ -62,10 +81,10 @@ export function createUI({ onJoin, discordMode = false }) {
     loginOverlay.classList.remove('hidden');
   }
 
-  function setDiscordError(message) {
+  function setDiscordError(stepOrError) {
     loginForm.classList.add('hidden');
     discordStatusBox.classList.remove('hidden');
-    discordStatusText.textContent = message;
+    discordStatusText.textContent = getDiscordErrorMessage(stepOrError);
     discordStatusText.classList.add('error');
     discordRetryBtn.classList.remove('hidden');
     loginOverlay.classList.remove('hidden');

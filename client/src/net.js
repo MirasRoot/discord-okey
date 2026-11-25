@@ -4,9 +4,22 @@ const KEEPALIVE_MOVE_MS = 10000;
 const RECV_TIMEOUT_MS = 15000;
 const WATCHDOG_TICK_MS = 500;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 5000];
-const DISCORD_JOIN_RETRY_DELAYS_MS = [2000, 4000];
+export const DISCORD_JOIN_RETRY_DELAYS_MS = [2000, 4000];
+export const DISCORD_CONNECT_RETRY_DELAYS_MS = [1000, 2000];
 const RESUME_STORAGE_KEY = 'kahvehane_resume_token';
 const DISCORD_RESUME_STORAGE_PREFIX = 'kahvehane_resume_token_d:';
+
+export function getNextRetryDelay(attempt, delays) {
+  if (!Array.isArray(delays) || !Number.isInteger(attempt) || attempt < 1) {
+    return null;
+  }
+  const idx = attempt - 1;
+  if (idx >= delays.length) {
+    return null;
+  }
+  const delay = delays[idx];
+  return typeof delay === 'number' && Number.isFinite(delay) && delay >= 0 ? delay : null;
+}
 
 function loadResumeToken(storageKey) {
   try {
@@ -45,9 +58,11 @@ export function createNetClient(handlers) {
   let resumeStorageKey = RESUME_STORAGE_KEY;
   let started = false;
   let replaced = false;
+  let hasWelcomed = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let joinErrorCount = 0;
+  let initialConnectErrorCount = 0;
   let watchdogTimer = null;
   let myId = null;
   let resumeToken = loadResumeToken(resumeStorageKey);
@@ -85,15 +100,46 @@ export function createNetClient(handlers) {
     }
   }
 
+  function handleSocketFailure() {
+    clearWatchdog();
+    ws = null;
+    if (mode === 'discord' && !hasWelcomed) {
+      initialConnectErrorCount += 1;
+      const retryDelay = getNextRetryDelay(
+        initialConnectErrorCount,
+        DISCORD_CONNECT_RETRY_DELAYS_MS
+      );
+      if (retryDelay !== null) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          openSocket();
+        }, retryDelay);
+      } else {
+        started = false;
+        handlers.onJoinError?.('', {
+          retrying: false,
+          fatal: true,
+          step: 'server',
+          attempt: initialConnectErrorCount,
+        });
+      }
+      return;
+    }
+    handlers.onDisconnected?.();
+    scheduleReconnect();
+  }
+
   function startWatchdog(socket) {
     clearWatchdog();
     watchdogTimer = setInterval(() => {
       if (replaced || ws !== socket || socket.readyState !== WebSocket.OPEN) return;
       const now = Date.now();
       const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const allowHiddenTimeout = mode === 'discord' && !hasWelcomed;
 
-      // Arka planda zamanlayıcılar kısıldığı için yalnızca sekme görünürken zaman aşımı kontrol et
-      if (!isHidden && now - lastRecvAt >= RECV_TIMEOUT_MS) {
+      // Arka planda zamanlayıcılar kısıldığı için normalde yalnız sekme görünürken kontrol et;
+      // ilk Discord katılımı tamamlanmadıysa arka planda da takılı kalmasın.
+      if ((!isHidden || allowHiddenTimeout) && now - lastRecvAt >= RECV_TIMEOUT_MS) {
         clearWatchdog();
         ws = null;
         try {
@@ -101,8 +147,7 @@ export function createNetClient(handlers) {
         } catch {
           // Kapatma hatasını yok say
         }
-        handlers.onDisconnected?.();
-        scheduleReconnect();
+        handleSocketFailure();
         return;
       }
 
@@ -133,8 +178,7 @@ export function createNetClient(handlers) {
     try {
       socket = new WebSocket(buildWsUrl());
     } catch {
-      handlers.onDisconnected?.();
-      scheduleReconnect();
+      handleSocketFailure();
       return;
     }
     ws = socket;
@@ -208,16 +252,26 @@ export function createNetClient(handlers) {
             // Kapatma hatasını yok say
           }
           joinErrorCount += 1;
-          const retryDelay = DISCORD_JOIN_RETRY_DELAYS_MS[joinErrorCount - 1];
-          if (retryDelay !== undefined) {
-            handlers.onJoinError?.(mesaj, { retrying: true, fatal: false, attempt: joinErrorCount });
+          const retryDelay = getNextRetryDelay(joinErrorCount, DISCORD_JOIN_RETRY_DELAYS_MS);
+          if (retryDelay !== null) {
+            handlers.onJoinError?.(mesaj, {
+              retrying: true,
+              fatal: false,
+              step: 'server',
+              attempt: joinErrorCount,
+            });
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
               openSocket();
             }, retryDelay);
           } else {
             started = false;
-            handlers.onJoinError?.(mesaj, { retrying: false, fatal: true, attempt: joinErrorCount });
+            handlers.onJoinError?.(mesaj, {
+              retrying: false,
+              fatal: true,
+              step: 'server',
+              attempt: joinErrorCount,
+            });
           }
           return;
         }
@@ -231,13 +285,15 @@ export function createNetClient(handlers) {
         } catch {
           // Kapatma hatasını yok say
         }
-        handlers.onJoinError?.(mesaj, { retrying: false, fatal: true });
+        handlers.onJoinError?.(mesaj, { retrying: false, fatal: true, step: 'server' });
         return;
       }
 
       if (msg.t === 'welcome') {
+        hasWelcomed = true;
         reconnectAttempt = 0;
         joinErrorCount = 0;
+        initialConnectErrorCount = 0;
         myId = msg.id;
         if (typeof msg.resume === 'string' && msg.resume) {
           resumeToken = msg.resume;
@@ -260,10 +316,7 @@ export function createNetClient(handlers) {
 
     socket.addEventListener('close', () => {
       if (ws !== socket || replaced) return;
-      clearWatchdog();
-      ws = null;
-      handlers.onDisconnected?.();
-      scheduleReconnect();
+      handleSocketFailure();
     });
 
     socket.addEventListener('error', () => {
@@ -279,8 +332,10 @@ export function createNetClient(handlers) {
     resumeToken = loadResumeToken(resumeStorageKey);
     started = true;
     replaced = false;
+    hasWelcomed = false;
     reconnectAttempt = 0;
     joinErrorCount = 0;
+    initialConnectErrorCount = 0;
     openSocket();
   }
 
@@ -292,8 +347,10 @@ export function createNetClient(handlers) {
     resumeToken = loadResumeToken(resumeStorageKey);
     started = true;
     replaced = false;
+    hasWelcomed = false;
     reconnectAttempt = 0;
     joinErrorCount = 0;
+    initialConnectErrorCount = 0;
     openSocket();
   }
 

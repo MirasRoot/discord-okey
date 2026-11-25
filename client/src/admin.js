@@ -12,43 +12,100 @@ function ensureAdminStyles() {
     .admin-section {
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      margin-top: 4px;
-      padding-top: 10px;
-      border-top: 1px solid rgba(255, 200, 120, 0.3);
+      gap: 6px;
+      flex: 1 1 0;
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+      padding: 2px 6px 4px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      outline: none;
+      transition: border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
     }
     .admin-section.hidden {
       display: none;
     }
+    .admin-section.admin-focused {
+      border-color: rgba(240, 215, 140, 0.42);
+      background: rgba(201, 162, 74, 0.05);
+      box-shadow: inset 0 0 0 1px rgba(201, 162, 74, 0.14);
+    }
+    .admin-section:focus-visible {
+      outline: 2px solid var(--kh-cini-hi, #5fb3e6);
+      outline-offset: -2px;
+    }
     .admin-title {
-      font-size: 0.88rem;
-      font-weight: 800;
-      color: #ffd58a;
-      letter-spacing: 0.2px;
       text-align: center;
+      padding-bottom: 7px;
+      border-bottom: 1px solid rgba(201, 162, 74, 0.4);
+      flex-shrink: 0;
+      transition: color 0.16s ease, border-color 0.16s ease;
+    }
+    .admin-section.admin-focused .admin-title {
+      color: #fff6d8;
+      border-bottom-color: var(--kh-brass-hi, #f0d78c);
+    }
+    .admin-body {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding-right: 4px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(201, 162, 74, 0.5) rgba(10, 5, 2, 0.25);
+    }
+    .admin-body::-webkit-scrollbar {
+      width: 6px;
+    }
+    .admin-body::-webkit-scrollbar-track {
+      background: rgba(10, 5, 2, 0.25);
+      border-radius: 3px;
+    }
+    .admin-body::-webkit-scrollbar-thumb {
+      background: rgba(201, 162, 74, 0.52);
+      border-radius: 3px;
+    }
+    .admin-body::-webkit-scrollbar-thumb:hover {
+      background: rgba(240, 215, 140, 0.72);
     }
     .admin-subtitle {
+      margin: 5px 2px 1px;
+      font-family: var(--kh-serif, Georgia, serif);
       font-size: 0.74rem;
       font-weight: 700;
-      color: #e6c69c;
+      letter-spacing: 1.4px;
       text-transform: uppercase;
-      letter-spacing: 0.4px;
-      margin-top: 2px;
+      color: var(--kh-brass, #c9a24a);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .admin-subtitle::after {
+      content: '';
+      flex: 1 1 auto;
+      height: 1px;
+      background: linear-gradient(90deg, rgba(201, 162, 74, 0.45), transparent);
+    }
+    .admin-subtitle:first-child {
+      margin-top: 0;
     }
     .admin-list {
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 4px;
     }
     .admin-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 8px;
-      border-radius: 8px;
-      background: rgba(20, 12, 8, 0.56);
-      border: 1px solid rgba(255, 214, 155, 0.18);
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: rgba(10, 5, 2, 0.32);
+      border: 1px solid rgba(201, 162, 74, 0.16);
     }
     .admin-row-col {
       flex-direction: column;
@@ -64,14 +121,14 @@ function ensureAdminStyles() {
     .admin-name {
       font-size: 0.82rem;
       font-weight: 700;
-      color: #fff3e6;
+      color: var(--kh-cream, #fbf1dc);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
     .admin-meta {
       font-size: 0.72rem;
-      color: #d9c7b3;
+      color: var(--kh-muted, #d8c4a0);
     }
     .admin-actions {
       display: flex;
@@ -88,16 +145,32 @@ function ensureAdminStyles() {
       min-width: 0;
       padding: 4px 6px;
       border-radius: 6px;
-      border: 1px solid rgba(255, 214, 155, 0.35);
-      background: rgba(24, 14, 10, 0.88);
-      color: #fff3e6;
+      border: 1px solid var(--kh-brass-lo, #7a5a22);
+      background: rgba(18, 10, 6, 0.88);
+      color: var(--kh-cream, #fbf1dc);
       font-size: 0.76rem;
+    }
+    .admin-select:focus-visible {
+      outline: 2px solid var(--kh-cini-hi, #5fb3e6);
+      outline-offset: 1px;
+      border-color: var(--kh-brass, #c9a24a);
     }
     .admin-empty {
       font-size: 0.76rem;
-      color: #bfa994;
+      color: var(--kh-muted, #d8c4a0);
       font-style: italic;
       padding: 2px 4px;
+    }
+    @media (max-width: 899px) {
+      .admin-section {
+        flex: 0 0 auto;
+        overflow: visible;
+      }
+      .admin-body {
+        flex: 0 0 auto;
+        overflow-y: visible;
+        padding-right: 0;
+      }
     }
   `;
   document.head.appendChild(style);
@@ -133,6 +206,10 @@ export function createAdminPanel({
       setAdmin() {},
       isAdmin: () => false,
       sync() {},
+      focus() {
+        return false;
+      },
+      clearFocus() {},
     };
   }
 
@@ -140,10 +217,29 @@ export function createAdminPanel({
 
   const root = document.createElement('div');
   root.className = 'admin-section hidden';
+  root.tabIndex = -1;
+  root.setAttribute('role', 'region');
+  root.setAttribute('aria-label', 'Yönetici Paneli');
 
   let adminEnabled = false;
   let lastSig = '';
+  let headerEl = null;
+  let bodyEl = null;
   const selectedCandidates = new Map();
+
+  function ensureShell() {
+    if (headerEl && bodyEl && root.contains(headerEl) && root.contains(bodyEl)) return;
+    headerEl = document.createElement('div');
+    headerEl.className = 'okey-modal-title admin-title';
+    headerEl.textContent = 'Yönetici Paneli (F9)';
+    bodyEl = document.createElement('div');
+    bodyEl.className = 'admin-body';
+    root.replaceChildren(headerEl, bodyEl);
+  }
+
+  function clearFocus() {
+    root.classList.remove('admin-focused');
+  }
 
   function setAdmin(next) {
     const enabled = Boolean(next);
@@ -151,7 +247,10 @@ export function createAdminPanel({
     adminEnabled = enabled;
     if (!adminEnabled) {
       lastSig = '';
+      headerEl = null;
+      bodyEl = null;
       selectedCandidates.clear();
+      clearFocus();
       root.classList.add('hidden');
       root.replaceChildren();
     } else {
@@ -161,13 +260,17 @@ export function createAdminPanel({
 
   function sync() {
     if (!adminEnabled) {
+      clearFocus();
       if (root.childNodes.length > 0) root.replaceChildren();
+      headerEl = null;
+      bodyEl = null;
       root.classList.add('hidden');
       lastSig = '';
       selectedCandidates.clear();
       return;
     }
     root.classList.remove('hidden');
+    ensureShell();
 
     const myId = typeof getMyId === 'function' ? getMyId() : null;
     const rawPlayers = typeof getPlayers === 'function' ? Array.from(getPlayers()) : [];
@@ -232,11 +335,6 @@ export function createAdminPanel({
     const activeSeatKeys = new Set();
 
     const frag = document.createDocumentFragment();
-
-    const title = document.createElement('div');
-    title.className = 'admin-title';
-    title.textContent = 'Yönetici Paneli (F9)';
-    frag.appendChild(title);
 
     // 1) Masalar
     const tablesHeading = document.createElement('div');
@@ -452,7 +550,36 @@ export function createAdminPanel({
       }
     }
 
-    root.replaceChildren(frag);
+    const prevScrollTop = bodyEl ? bodyEl.scrollTop : 0;
+    const hadFocus =
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      root.contains(document.activeElement);
+
+    bodyEl.replaceChildren(frag);
+    bodyEl.scrollTop = prevScrollTop;
+
+    if (hadFocus && typeof document !== 'undefined' && !root.contains(document.activeElement)) {
+      if (typeof root.focus === 'function') {
+        root.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function focus() {
+    if (!adminEnabled) return false;
+    sync();
+    root.classList.add('admin-focused');
+    const firstControl =
+      bodyEl && bodyEl.querySelector('button:not(:disabled), select:not(:disabled)');
+    const target = firstControl || root;
+    if (typeof target.focus === 'function') {
+      target.focus();
+    }
+    if (typeof root.scrollIntoView === 'function') {
+      root.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+    return true;
   }
 
   return {
@@ -460,5 +587,7 @@ export function createAdminPanel({
     setAdmin,
     isAdmin: () => adminEnabled,
     sync,
+    focus,
+    clearFocus,
   };
 }

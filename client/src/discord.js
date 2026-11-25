@@ -5,70 +5,164 @@ export function isInDiscord() {
   return typeof location !== 'undefined' && new URLSearchParams(location.search).has('frame_id');
 }
 
+export const DISCORD_READY_TIMEOUT_MS = 30000;
+export const DISCORD_READY_MAX_ATTEMPTS = 2;
+export const DISCORD_READY_RETRY_DELAY_MS = 400;
+
+export const DISCORD_STEPS = Object.freeze({
+  READY: 'ready',
+  AUTHORIZE: 'authorize',
+  TOKEN: 'token',
+  SERVER: 'server',
+});
+
+export class DiscordStepError extends Error {
+  constructor(step, message) {
+    super(message || step);
+    this.name = 'DiscordStepError';
+    this.step = step;
+  }
+}
+
+export async function initDiscordSdkWithRetry({
+  createSdk,
+  timeoutMs = DISCORD_READY_TIMEOUT_MS,
+  maxAttempts = DISCORD_READY_MAX_ATTEMPTS,
+  retryDelayMs = 0,
+  onRetry = null,
+}) {
+  const attempts = Math.max(1, Math.floor(Number(maxAttempts) || 1));
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    let readyTimer = null;
+    try {
+      const sdk = createSdk();
+      // Discord dışında ?frame_id ile açılırsa ready() hiç çözülmez; sonsuz beklemeyi kes
+      await Promise.race([
+        Promise.resolve().then(() => sdk.ready()),
+        new Promise((_, reject) => {
+          readyTimer = setTimeout(
+            () => reject(new DiscordStepError(DISCORD_STEPS.READY, 'Discord SDK zaman aşımı.')),
+            timeoutMs
+          );
+        }),
+      ]);
+      return { sdk, attempts: attempt };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < attempts) {
+        try {
+          onRetry?.(attempt, err);
+        } catch {
+          // Geri çağırım hatasını sessizce yut
+        }
+        if (retryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        }
+      }
+    } finally {
+      if (readyTimer !== null) {
+        clearTimeout(readyTimer);
+      }
+    }
+  }
+
+  if (lastErr instanceof DiscordStepError) {
+    throw lastErr;
+  }
+  throw new DiscordStepError(
+    DISCORD_STEPS.READY,
+    lastErr instanceof Error ? lastErr.message : 'Discord SDK başlatılamadı.'
+  );
+}
+
 export async function bootDiscord() {
   if (!isInDiscord()) {
     return null;
   }
 
+  const env = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {};
   const clientId =
-    typeof import.meta.env.VITE_DISCORD_CLIENT_ID === 'string'
-      ? import.meta.env.VITE_DISCORD_CLIENT_ID.trim()
+    typeof env.VITE_DISCORD_CLIENT_ID === 'string'
+      ? env.VITE_DISCORD_CLIENT_ID.trim()
       : '';
   if (!clientId) {
-    throw new Error('VITE_DISCORD_CLIENT_ID tanımlı değil.');
+    throw new DiscordStepError(DISCORD_STEPS.READY, 'Discord istemci kimliği eksik.');
   }
 
-  const { DiscordSDK } = await import('@discord/embedded-app-sdk');
-  const sdk = new DiscordSDK(clientId);
-  // Discord dışında ?frame_id ile açılırsa ready() hiç çözülmez; sonsuz beklemeyi kes
-  let readyTimer;
-  await Promise.race([
-    sdk.ready(),
-    new Promise((_, reject) => {
-      readyTimer = setTimeout(() => reject(new Error('Discord SDK zaman aşımı.')), 15000);
-    }),
-  ]).finally(() => clearTimeout(readyTimer));
+  let DiscordSDK;
+  try {
+    ({ DiscordSDK } = await import('@discord/embedded-app-sdk'));
+  } catch {
+    throw new DiscordStepError(DISCORD_STEPS.READY, 'Discord SDK yüklenemedi.');
+  }
 
-  const authz = await sdk.commands.authorize({
-    client_id: clientId,
-    response_type: 'code',
-    state: '',
-    prompt: 'none',
-    scope: ['identify'],
+  const { sdk } = await initDiscordSdkWithRetry({
+    createSdk: () => new DiscordSDK(clientId),
+    timeoutMs: DISCORD_READY_TIMEOUT_MS,
+    maxAttempts: DISCORD_READY_MAX_ATTEMPTS,
+    retryDelayMs: DISCORD_READY_RETRY_DELAY_MS,
+    onRetry(attempt) {
+      console.warn(`Discord SDK ready() başarısız (deneme ${attempt}), yeniden deneniyor.`);
+    },
   });
+
+  let authz;
+  try {
+    authz = await sdk.commands.authorize({
+      client_id: clientId,
+      response_type: 'code',
+      state: '',
+      prompt: 'none',
+      scope: ['identify'],
+    });
+  } catch {
+    throw new DiscordStepError(DISCORD_STEPS.AUTHORIZE, 'Discord yetkilendirmesi başarısız.');
+  }
   const code = authz?.code;
   if (typeof code !== 'string' || !code) {
-    throw new Error('Discord yetkilendirme kodu alınamadı.');
+    throw new DiscordStepError(DISCORD_STEPS.AUTHORIZE, 'Discord yetkilendirme kodu alınamadı.');
   }
 
-  const res = await fetch('/api/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code }),
-  });
+  let res;
+  try {
+    res = await fetch('/api/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+  } catch {
+    throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton sunucusuna ulaşılamadı.');
+  }
   if (!res.ok) {
-    throw new Error(`Jeton takası başarısız (HTTP ${res.status}).`);
+    throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton takası başarısız.');
   }
 
   let tokenData;
   try {
     tokenData = await res.json();
   } catch {
-    throw new Error('Jeton yanıtı geçersiz.');
+    throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton yanıtı geçersiz.');
   }
 
   const accessToken = tokenData?.access_token;
   if (typeof accessToken !== 'string' || !accessToken) {
-    throw new Error('Erişim jetonu alınamadı.');
+    throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Erişim jetonu alınamadı.');
   }
 
-  const auth = await sdk.commands.authenticate({ access_token: accessToken });
+  let auth;
+  try {
+    auth = await sdk.commands.authenticate({ access_token: accessToken });
+  } catch {
+    throw new DiscordStepError(DISCORD_STEPS.AUTHORIZE, 'Discord kimlik doğrulaması başarısız.');
+  }
   if (!auth || !auth.user) {
-    throw new Error('Discord kimlik doğrulaması başarısız.');
+    throw new DiscordStepError(DISCORD_STEPS.AUTHORIZE, 'Discord kimlik doğrulaması başarısız.');
   }
 
   if (typeof sdk.instanceId !== 'string' || !sdk.instanceId) {
-    throw new Error('Discord oturum kimliği bulunamadı.');
+    throw new DiscordStepError(DISCORD_STEPS.READY, 'Discord oturum kimliği bulunamadı.');
   }
 
   return {

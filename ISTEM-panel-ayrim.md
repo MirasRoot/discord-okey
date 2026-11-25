@@ -1,0 +1,3 @@
+# İstem: ayarlar / yönetici paneli iki sütun (Neon)
+Terminal YOK. Kapsam: `client/src/settings.js`, `client/src/admin.js`, `client/index.html` (yalnız ilgili CSS), `main.js`'e en az dokun. Sunucuya dokunma.
+ESC paneli şu an ayarlar + "Yönetici Paneli (F9)" tek uzun sütun; 720 px'de kaydırma çıkıyor. Yap: admin ise panel iki sütun — **solda Ayarlar, sağda Yönetici Paneli** (aynı kahvehane görsel dili, sütunlar arası ince pirinç ayraç); admin değilse yalnız ayarlar sütunu (bugünkü genişlik). F9 doğrudan paneli açıp yönetici sütununa odaklar. 1280×720 ve 1920×1080'de kaydırmasız sığmalı (yönetici listesi uzunsa yalnız o sütun kendi içinde kaysın). Dar ekranda (<900 px) alt alta. Rapor `RAPOR-panel-ayrim.md`. Commit atma.

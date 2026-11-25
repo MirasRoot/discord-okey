@@ -27,34 +27,193 @@ function round3(n) {
   return Math.round(n * 1000) / 1000;
 }
 
-// --- Sahne ve Renderer ---
+// --- Sahne ve Renderer (Discord girişinden bağımsız ve önce kurulur) ---
 const container = document.getElementById('app');
-const scene = new THREE.Scene();
+const WEBGL_RELOAD_STORAGE_KEY = 'kahvehane_webgl_reload_at';
+const WEBGL_RELOAD_COOLDOWN_MS = 60000;
+const WEBGL_RESTORE_WAIT_MS = 5000;
 
-const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 120);
+function getViewportSize() {
+  const rawW = window.innerWidth || (container ? container.clientWidth : 0) || 0;
+  const rawH = window.innerHeight || (container ? container.clientHeight : 0) || 0;
+  return {
+    width: Math.max(1, Math.floor(rawW)),
+    height: Math.max(1, Math.floor(rawH)),
+  };
+}
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-renderer.setSize(window.innerWidth, window.innerHeight);
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
-container.appendChild(renderer.domElement);
+function initSceneWithRetry() {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    let createdRenderer = null;
+    try {
+      const scene = new THREE.Scene();
+      const { width, height } = getViewportSize();
+      const camera = new THREE.PerspectiveCamera(55, width / height, 0.1, 120);
+      const rendererOpts =
+        attempt === 1
+          ? { antialias: true, powerPreference: 'high-performance' }
+          : { antialias: false, powerPreference: 'default' };
+      const renderer = new THREE.WebGLRenderer(rendererOpts);
+      createdRenderer = renderer;
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+      renderer.setSize(width, height);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.05;
+      if (container) {
+        container.replaceChildren(renderer.domElement);
+      }
 
-const world = buildWorld(scene);
+      const world = buildWorld(scene);
+      // Kalite profili (DPR, gölge türü, ışık sayısı) + ?perf=1 / F3 ölçüm katmanı
+      const perf = createPerfAndQuality({
+        renderer,
+        scene,
+        camera,
+        world,
+        isLowEnd: isLowEnd(),
+        initialQuality: settings.getKey('kalite'),
+        initialPerfVisible: settings.getKey('perfKatmani'),
+      });
+      // perf kurulumu 0x0 iframe boyutunda setSize(0,0) yaptıysa güvenli boyuta sabitle
+      renderer.setSize(width, height);
+      const teaFlights = createTeaFlightManager(scene);
+      const targetHighlight = createTargetHighlight(scene);
+
+      return {
+        scene,
+        camera,
+        renderer,
+        world,
+        perf,
+        teaFlights,
+        targetHighlight,
+        lastViewportW: width,
+        lastViewportH: height,
+      };
+    } catch (err) {
+      lastErr = err;
+      console.error(`3D sahne kurulumu başarısız (deneme ${attempt}/2):`, err);
+      if (createdRenderer) {
+        try {
+          if (createdRenderer.domElement && createdRenderer.domElement.parentNode) {
+            createdRenderer.domElement.parentNode.removeChild(createdRenderer.domElement);
+          }
+          createdRenderer.dispose();
+        } catch {
+          // Temizleme hatasını yok say
+        }
+      }
+    }
+  }
+  throw lastErr;
+}
+
+const sceneBoot = initSceneWithRetry();
+const { scene, camera, renderer, world, perf, teaFlights, targetHighlight } = sceneBoot;
+let lastViewportW = sceneBoot.lastViewportW;
+let lastViewportH = sceneBoot.lastViewportH;
+let webglContextLost = false;
+let webglRestoreTimer = null;
+
 setSoundVolume(settings.getKey('sesSeviyesi'));
-// Kalite profili (DPR, gölge türü, ışık sayısı) + ?perf=1 / F3 ölçüm katmanı
-const perf = createPerfAndQuality({
-  renderer,
-  scene,
-  camera,
-  world,
-  isLowEnd: isLowEnd(),
-  initialQuality: settings.getKey('kalite'),
-  initialPerfVisible: settings.getKey('perfKatmani'),
+
+function syncRendererViewport(force = false) {
+  const vp = getViewportSize();
+  const canvasEmpty =
+    !renderer.domElement || renderer.domElement.width === 0 || renderer.domElement.height === 0;
+  if (!force && !canvasEmpty && vp.width === lastViewportW && vp.height === lastViewportH) {
+    return;
+  }
+  lastViewportW = vp.width;
+  lastViewportH = vp.height;
+  camera.aspect = vp.width / vp.height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(vp.width, vp.height);
+}
+
+function tryAutoReloadForWebGL() {
+  const now = Date.now();
+  try {
+    const prevRaw = sessionStorage.getItem(WEBGL_RELOAD_STORAGE_KEY);
+    const prev = prevRaw ? Number(prevRaw) : 0;
+    if (Number.isFinite(prev) && prev > 0 && now - prev < WEBGL_RELOAD_COOLDOWN_MS) {
+      return false;
+    }
+    sessionStorage.setItem(WEBGL_RELOAD_STORAGE_KEY, String(now));
+  } catch {
+    // sessionStorage erişilemezse yenileme döngüsü riskine karşı sayfa yenileme yapma
+    return false;
+  }
+  window.location.reload();
+  return true;
+}
+
+function refreshSceneAfterContextRestore() {
+  const texKeys = [
+    'map',
+    'alphaMap',
+    'aoMap',
+    'bumpMap',
+    'displacementMap',
+    'emissiveMap',
+    'envMap',
+    'lightMap',
+    'metalnessMap',
+    'normalMap',
+    'roughnessMap',
+    'specularMap',
+  ];
+  scene.traverse((obj) => {
+    const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+    for (let i = 0; i < mats.length; i++) {
+      const mat = mats[i];
+      if (!mat) continue;
+      for (let k = 0; k < texKeys.length; k++) {
+        const tex = mat[texKeys[k]];
+        if (tex) tex.needsUpdate = true;
+      }
+      mat.needsUpdate = true;
+    }
+  });
+  if (typeof renderer.resetState === 'function') {
+    renderer.resetState();
+  }
+  if (renderer.shadowMap) {
+    renderer.shadowMap.needsUpdate = true;
+  }
+  syncRendererViewport(true);
+}
+
+renderer.domElement.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  webglContextLost = true;
+  console.warn('WebGL bağlamı kaybedildi.');
+  if (webglRestoreTimer !== null) {
+    clearTimeout(webglRestoreTimer);
+  }
+  webglRestoreTimer = setTimeout(() => {
+    webglRestoreTimer = null;
+    if (webglContextLost) {
+      tryAutoReloadForWebGL();
+    }
+  }, WEBGL_RESTORE_WAIT_MS);
 });
-const teaFlights = createTeaFlightManager(scene);
+
+renderer.domElement.addEventListener('webglcontextrestored', () => {
+  if (webglRestoreTimer !== null) {
+    clearTimeout(webglRestoreTimer);
+    webglRestoreTimer = null;
+  }
+  console.warn('WebGL bağlamı geri yüklendi.');
+  if (tryAutoReloadForWebGL()) {
+    return;
+  }
+  refreshSceneAfterContextRestore();
+  webglContextLost = false;
+});
 
 // --- Oyun Durumu ---
 const players = new Map(); // id -> oyuncu kaydı
@@ -173,7 +332,6 @@ function updatePingLoop(now) {
 // Mevcut crosshair etkileşim hedefi (ayaktayken her karede güncellenir)
 let aimedTarget = null;
 const aimRayDir = new THREE.Vector3();
-const targetHighlight = createTargetHighlight(scene);
 
 // --- Kamera ve Giriş Kontrolleri ---
 const inDiscord = isInDiscord();
@@ -330,9 +488,7 @@ renderer.domElement.addEventListener(
 );
 
 window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
+  syncRendererViewport();
 });
 
 window.addEventListener('blur', () => {
@@ -541,13 +697,19 @@ const net = createNetClient({
     ui.setReplaced(true);
   },
   onJoinError(mesaj, info) {
-    const text = mesaj || 'Sunucuya katılınamadı.';
-    if (inDiscord && info?.fatal) {
-      joined = false;
-      ui.setReconnecting(false);
-      ui.setDiscordError(text);
-      return;
+    if (inDiscord) {
+      if (info?.fatal) {
+        joined = false;
+        ui.setReconnecting(false);
+        ui.setDiscordError(info?.step || 'server');
+        return;
+      }
+      if (!joined && info?.retrying) {
+        // İlk Discord katılımı sessizce yeniden deneniyor
+        return;
+      }
     }
+    const text = mesaj || 'Sunucuya katılınamadı.';
     if (info?.fatal) {
       joined = false;
       ui.setReconnecting(false);
@@ -568,31 +730,6 @@ const ui = createUI({
     net.connect(name);
   },
 });
-
-if (inDiscord) {
-  ui.setDiscordStatus("Discord'a bağlanılıyor…");
-  bootDiscord()
-    .then((session) => {
-      if (!session) return;
-      joined = true;
-      ui.hideLoginOverlay();
-      net.connectDiscord({
-        accessToken: session.accessToken,
-        instanceId: session.instanceId,
-      });
-      onParticipantsUpdate(session.sdk, () => net.notifyParticipantsChanged());
-    })
-    .catch((err) => {
-      const safeErr =
-        err instanceof Error
-          ? `${err.name}: ${err.message}`
-          : typeof err?.message === 'string'
-            ? err.message
-            : 'Bilinmeyen Discord hatası';
-      console.warn('Discord başlatma hatası:', safeErr);
-      ui.setDiscordError('Discord bağlantısı kurulamadı. Lütfen tekrar deneyin.');
-    });
-}
 
 const okeyUI = createOkeyUI({
   send: (payload) => net.send(payload),
@@ -627,6 +764,8 @@ settingsPanel = createSettingsPanel({
   getPingMs: () => currentPingMs,
   extraSectionEl: adminPanel.element,
   onSync: () => adminPanel.sync(),
+  onFocusExtra: () => adminPanel.focus(),
+  onClearExtraFocus: () => adminPanel.clearFocus(),
   onOpenChange(open) {
     if (open) {
       keys.clear();
@@ -650,17 +789,40 @@ settingsPanel = createSettingsPanel({
 });
 
 const tableLamps = [];
-tables3d = OKEY_TABLES.map((table) => {
-  const t3d = createOkeyTable3D({
-    scene,
-    camera,
-    domElement: renderer.domElement,
-    table,
-    onIntent: (intent) => okeyUI.handleIntent(intent, table.id),
-  });
-  adjustTableNameplates(t3d.group);
-  return t3d;
-});
+function buildTables3DWithRetry() {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const built = [];
+    try {
+      for (let i = 0; i < OKEY_TABLES.length; i++) {
+        const table = OKEY_TABLES[i];
+        const t3d = createOkeyTable3D({
+          scene,
+          camera,
+          domElement: renderer.domElement,
+          table,
+          onIntent: (intent) => okeyUI.handleIntent(intent, table.id),
+        });
+        adjustTableNameplates(t3d.group);
+        built.push(t3d);
+      }
+      return built;
+    } catch (err) {
+      console.error(`3D okey masaları kurulumu başarısız (deneme ${attempt}/2):`, err);
+      for (let i = 0; i < built.length; i++) {
+        try {
+          if (built[i] && built[i].group) scene.remove(built[i].group);
+        } catch {
+          // Temizleme hatasını yok say
+        }
+      }
+      if (attempt === 2) {
+        return [];
+      }
+    }
+  }
+  return [];
+}
+tables3d = buildTables3DWithRetry();
 
 ikram = createIkram({
   camera,
@@ -807,6 +969,8 @@ function handleServerMessage(msg) {
 
   if (msg.t === 'welcome') {
     const isResume = msg.resumed === true;
+    joined = true;
+    ui.hideLoginOverlay();
     resetLastSentMove();
     pendingPingId = null;
     lastPingSentAt = -Infinity;
@@ -1129,7 +1293,7 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'F9' && isAdmin && settingsPanel) {
     e.preventDefault();
     if (!e.repeat) {
-      settingsPanel.toggle();
+      settingsPanel.toggleAdmin();
     }
     return;
   }
@@ -1702,9 +1866,35 @@ function animate(now) {
   teaFlights.update(dt, getAvatarById);
   ikram.update(now);
 
-  perf.beginRender();
-  renderer.render(scene, camera);
-  perf.endRender();
+  if (!webglContextLost) {
+    syncRendererViewport();
+    perf.beginRender();
+    renderer.render(scene, camera);
+    perf.endRender();
+  }
 }
 
+function startDiscordAuth() {
+  ui.setDiscordStatus("Discord'a bağlanılıyor…");
+  bootDiscord()
+    .then((session) => {
+      if (!session) return;
+      ui.setDiscordStatus('Oyun sunucusuna bağlanılıyor…');
+      net.connectDiscord({
+        accessToken: session.accessToken,
+        instanceId: session.instanceId,
+      });
+      onParticipantsUpdate(session.sdk, () => net.notifyParticipantsChanged());
+    })
+    .catch((err) => {
+      const safeStep = err && typeof err.step === 'string' ? err.step : 'unknown';
+      console.warn('Discord başlatma hatası (adım):', safeStep);
+      ui.setDiscordError(err);
+    });
+}
+
+// 3D sahne ve render döngüsü Discord girişinden bağımsız ve önce başlar
 requestAnimationFrame(animate);
+if (inDiscord) {
+  startDiscordAuth();
+}
