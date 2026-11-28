@@ -29,7 +29,7 @@ import {
   computeZoneMeldLayout,
 } from './client/src/okey-table3d.js';
 import { TABLE_HALF, TILE_D, TILE_H } from './client/src/okey-tiles.js';
-import { evaluateRackBlocks } from './client/src/okey-ui.js';
+import { evaluateRackBlocks, sortRackAsSeri } from './client/src/okey-ui.js';
 import { isSoftwareRendererName } from './client/src/perf.js';
 import {
   DEFAULT_SETTINGS,
@@ -1297,6 +1297,62 @@ test('yönetici olmayan kullanıcıda settingsPanel.openAdmin() ve toggleAdmin()
     if (hadDocument) globalThis.document = origDocument;
     else delete globalThis.document;
   }
+});
+
+// --- 12) Seri diz (sortRackAsSeri) okey yerleştirme ---
+test('sortRackAsSeri: 11-12 + okey en yüksek seri (11-12-13 = 36) olacak şekilde dizilir', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Sari', sayi: 5 };
+  const hand = [
+    normal(1, 'Mavi', 11),
+    normal(2, 'Mavi', 12),
+    normal(3, 'Sari', 5), // gerçek okey
+    normal(4, 'Kirmizi', 2),
+    normal(5, 'Siyah', 8),
+  ];
+  const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
+  const slots = sortRackAsSeri(hand, okey);
+  const blocks = extractRackBlocks(slots);
+
+  // Okey 11-12'nin sonuna (13 yerine) gelmeli: [1, 2, 3] = 36 puan
+  assert.deepEqual(blocks[0], [1, 2, 3]);
+  const evaluated = evaluateRackBlocks(slots, tilesById, okey);
+  assert.equal(evaluated.blocks.length, 1);
+  assert.equal(evaluated.blocks[0].tur, 'Seri');
+  assert.equal(evaluated.total, 36);
+});
+
+test('sortRackAsSeri: 5-7 + okey boşluğu doldurarak 5-6-7 (= 18) serisini tamamlar ve katkısız okey dışarıda kalır', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Sari', sayi: 5 };
+  const hand = [
+    normal(1, 'Kirmizi', 5),
+    normal(2, 'Kirmizi', 7),
+    normal(3, 'Sari', 5), // gerçek okey
+    normal(4, 'Mavi', 1),
+  ];
+  const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
+  const slots = sortRackAsSeri(hand, okey);
+  const blocks = extractRackBlocks(slots);
+
+  // Okey 5 ile 7 arasına (6 yerine) yerleşmeli: [1, 3, 2] = 18 puan
+  assert.deepEqual(blocks[0], [1, 3, 2]);
+  const evaluated = evaluateRackBlocks(slots, tilesById, okey);
+  assert.equal(evaluated.blocks.length, 1);
+  assert.equal(evaluated.blocks[0].tur, 'Seri');
+  assert.equal(evaluated.total, 18);
+
+  // Hiçbir seriye katkısı olmayan okey dışarıda (ayrı grupta) kalır
+  const noMatchHand = [
+    normal(10, 'Sari', 1),
+    normal(11, 'Mavi', 4),
+    normal(12, 'Siyah', 8),
+    normal(13, 'Kirmizi', 12),
+    normal(14, 'Sari', 5), // gerçek okey
+  ];
+  const noMatchSlots = sortRackAsSeri(noMatchHand, okey);
+  const noMatchBlocks = extractRackBlocks(noMatchSlots);
+  assert.deepEqual(noMatchBlocks[noMatchBlocks.length - 1], [14]);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
