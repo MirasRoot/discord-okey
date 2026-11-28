@@ -191,17 +191,8 @@ fn cift_ic(gercekler: &[TasDegeri], joker_sayisi: usize) -> Option<Dizi> {
                 deger: 2 * t.sayi as u32,
             })
         }
-        0 => {
-            let t = TasDegeri {
-                renk: Renk::Sari,
-                sayi: 13,
-            };
-            Some(Dizi {
-                tur: DiziTuru::Cift,
-                temsil_edilen: vec![t, t],
-                deger: 26,
-            })
-        }
+        // İki gerçek okey (iki joker) tek başına çift oluşturamaz.
+        0 => None,
         _ => None,
     }
 }

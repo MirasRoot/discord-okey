@@ -281,7 +281,157 @@ function placeGroupsIntoRack(groups) {
   return slots;
 }
 
-function sortRackAsSeri(handTiles, okey) {
+function orderSeriGroup(items, jokerFts) {
+  const n = items.length + jokerFts.length;
+  let minS = 13;
+  const byNum = new Map();
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    byNum.set(it.sayi, it.ft.id);
+    if (it.sayi < minS) minS = it.sayi;
+  }
+  const maxBas = Math.min(minS, 14 - n);
+  const ids = [];
+  let ji = 0;
+  for (let s = maxBas; s < maxBas + n; s++) {
+    if (byNum.has(s)) {
+      ids.push(byNum.get(s));
+    } else if (ji < jokerFts.length) {
+      ids.push(jokerFts[ji++].id);
+    }
+  }
+  while (ji < jokerFts.length) ids.push(jokerFts[ji++].id);
+  return ids;
+}
+
+function findBestJokerSeriMove(seriGroups, pool, used, availJokers, okey, exactK) {
+  if (exactK <= 0 || availJokers.length < exactK) return null;
+  const colors = ['Sari', 'Mavi', 'Siyah', 'Kirmizi'];
+  const chosenJokers = availJokers.slice(0, exactK);
+  let best = null;
+
+  for (let ci = 0; ci < colors.length; ci++) {
+    const renk = colors[ci];
+    const freeByNum = new Map();
+    for (let i = 0; i < pool.length; i++) {
+      const item = pool[i];
+      if (used.has(item.ft.id) || item.renk !== renk) continue;
+      if (!freeByNum.has(item.sayi)) freeByNum.set(item.sayi, item);
+    }
+
+    // A) Kullanılmamış taşlar + exactK okey ile yeni seri oluşturma
+    for (let start = 1; start <= 11; start++) {
+      for (let end = start + 2; end <= 13; end++) {
+        const len = end - start + 1;
+        const reals = [];
+        for (let s = start; s <= end; s++) {
+          if (freeByNum.has(s)) reals.push(freeByNum.get(s));
+        }
+        const need = len - reals.length;
+        if (reals.length === 0 || need !== exactK) continue;
+
+        const tasList = reals
+          .map((it) => it.ft.tas)
+          .concat(chosenJokers.map((ft) => ft.tas));
+        const ev = evalSeri(tasList, okey);
+        if (!ev) continue;
+        const gain = ev.deger;
+        if (!best || gain > best.gain || (gain === best.gain && ev.deger > best.deger)) {
+          best = {
+            kind: 'new',
+            renk,
+            items: reals,
+            jokers: chosenJokers,
+            deger: ev.deger,
+            gain,
+          };
+        }
+      }
+    }
+
+    // B) Mevcut aynı renkli bir seriyi exactK okey (ve varsa köprü taşları) ile uzatma
+    for (let gi = 0; gi < seriGroups.length; gi++) {
+      const g = seriGroups[gi];
+      if (g.renk !== renk) continue;
+      const gByNum = new Map();
+      let gMinS = 13;
+      let gMaxS = 1;
+      for (let i = 0; i < g.items.length; i++) {
+        const it = g.items[i];
+        gByNum.set(it.sayi, it);
+        if (it.sayi < gMinS) gMinS = it.sayi;
+        if (it.sayi > gMaxS) gMaxS = it.sayi;
+      }
+
+      for (let start = 1; start <= gMinS; start++) {
+        const minEnd = Math.max(gMaxS, start + 2);
+        for (let end = minEnd; end <= 13; end++) {
+          const len = end - start + 1;
+          if (len > 13) continue;
+          const extraItems = [];
+          let missing = 0;
+          for (let s = start; s <= end; s++) {
+            if (gByNum.has(s)) continue;
+            if (freeByNum.has(s)) extraItems.push(freeByNum.get(s));
+            else missing += 1;
+          }
+          const need = missing - g.jokers.length;
+          if (need !== exactK) continue;
+
+          const allItems = g.items.concat(extraItems);
+          const allJokers = g.jokers.concat(chosenJokers);
+          const tasList = allItems
+            .map((it) => it.ft.tas)
+            .concat(allJokers.map((ft) => ft.tas));
+          const ev = evalSeri(tasList, okey);
+          if (!ev) continue;
+          const gain = ev.deger - g.deger;
+          if (gain <= 0) continue;
+          if (!best || gain > best.gain || (gain === best.gain && ev.deger > best.deger)) {
+            best = {
+              kind: 'extend',
+              groupIdx: gi,
+              extraItems,
+              allItems,
+              allJokers,
+              deger: ev.deger,
+              gain,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return best;
+}
+
+function applyJokerSeriMove(seriGroups, used, move) {
+  if (move.kind === 'new') {
+    for (let i = 0; i < move.items.length; i++) {
+      used.add(move.items[i].ft.id);
+    }
+    seriGroups.push({
+      renk: move.renk,
+      items: move.items.slice(),
+      jokers: move.jokers.slice(),
+      deger: move.deger,
+    });
+  } else {
+    for (let i = 0; i < move.extraItems.length; i++) {
+      used.add(move.extraItems[i].ft.id);
+    }
+    const target = seriGroups[move.groupIdx];
+    seriGroups[move.groupIdx] = {
+      renk: target.renk,
+      items: move.allItems.slice(),
+      jokers: move.allJokers.slice(),
+      deger: move.deger,
+    };
+  }
+}
+
+export function sortRackAsSeri(handTiles, okey) {
   const jokers = [];
   const pool = [];
   for (let i = 0; i < handTiles.length; i++) {
@@ -292,9 +442,9 @@ function sortRackAsSeri(handTiles, okey) {
   }
 
   const used = new Set();
-  const groups = [];
+  const seriGroups = [];
 
-  // 1) Aynı renk ardışık >=3 serileri çıkar
+  // 1a) Aynı renk ardışık >=3 doğal serileri çıkar
   const colors = ['Sari', 'Mavi', 'Siyah', 'Kirmizi'];
   for (let ci = 0; ci < colors.length; ci++) {
     const renk = colors[ci];
@@ -305,7 +455,7 @@ function sortRackAsSeri(handTiles, okey) {
       for (let i = 0; i < pool.length; i++) {
         const item = pool[i];
         if (used.has(item.ft.id) || item.renk !== renk) continue;
-        if (!byNum.has(item.sayi)) byNum.set(item.sayi, item.ft.id);
+        if (!byNum.has(item.sayi)) byNum.set(item.sayi, item);
       }
       let bestRun = [];
       let curRun = [];
@@ -318,12 +468,64 @@ function sortRackAsSeri(handTiles, okey) {
         }
       }
       if (bestRun.length >= 3) {
-        bestRun.forEach((id) => used.add(id));
-        groups.push(bestRun);
+        bestRun.forEach((it) => used.add(it.ft.id));
+        const ev = evalSeri(
+          bestRun.map((it) => it.ft.tas),
+          okey
+        );
+        seriGroups.push({
+          renk,
+          items: bestRun,
+          jokers: [],
+          deger: ev ? ev.deger : 0,
+        });
         found = true;
       }
     }
   }
+
+  // 1b) Eldeki okey(ler)i toplam seri değerini en çok artıracak şekilde serilere kat
+  let availJokers = jokers.slice();
+  while (availJokers.length > 0) {
+    const move1 = findBestJokerSeriMove(seriGroups, pool, used, availJokers, okey, 1);
+    if (availJokers.length >= 2) {
+      let onePlusOneGain = move1 ? move1.gain : 0;
+      if (move1) {
+        const simGroups = seriGroups.map((g) => ({
+          renk: g.renk,
+          items: g.items.slice(),
+          jokers: g.jokers.slice(),
+          deger: g.deger,
+        }));
+        const simUsed = new Set(used);
+        applyJokerSeriMove(simGroups, simUsed, move1);
+        const move1b = findBestJokerSeriMove(
+          simGroups,
+          pool,
+          simUsed,
+          availJokers.slice(1),
+          okey,
+          1
+        );
+        if (move1b) onePlusOneGain += move1b.gain;
+      }
+      const move2 = findBestJokerSeriMove(seriGroups, pool, used, availJokers, okey, 2);
+      const twoGain = move2 ? move2.gain : 0;
+      if (twoGain > onePlusOneGain && twoGain > 0) {
+        applyJokerSeriMove(seriGroups, used, move2);
+        availJokers = availJokers.slice(2);
+        continue;
+      }
+    }
+    if (move1 && move1.gain > 0) {
+      applyJokerSeriMove(seriGroups, used, move1);
+      availJokers = availJokers.slice(1);
+    } else {
+      break;
+    }
+  }
+
+  const groups = seriGroups.map((g) => orderSeriGroup(g.items, g.jokers));
 
   // 2) Kalanlardan aynı sayı farklı renk >=3 perleri çıkar
   for (let s = 13; s >= 1; s--) {
@@ -345,7 +547,7 @@ function sortRackAsSeri(handTiles, okey) {
     }
   }
 
-  // 3) Kalanları renk + sayı sırasıyla diz
+  // 3) Kalanları renk + sayı sırasıyla diz; hiçbir seriye katılmayan okey(ler) dışarıda kalır
   const leftovers = pool
     .filter((item) => !used.has(item.ft.id))
     .sort((a, b) => {
@@ -357,7 +559,7 @@ function sortRackAsSeri(handTiles, okey) {
     .map((item) => item.ft.id);
 
   if (leftovers.length > 0) groups.push(leftovers);
-  if (jokers.length > 0) groups.push(jokers.map((ft) => ft.id));
+  if (availJokers.length > 0) groups.push(availJokers.map((ft) => ft.id));
 
   return placeGroupsIntoRack(groups);
 }
@@ -1121,7 +1323,6 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
   function handleOpenMelds(ts) {
     if (!canTablePlayNow(ts)) return;
     if (ts.gorunum.masa.acilislar[ts.gorunum.oyuncu] !== 'Acilmadi') return;
-    if (ts.gorunum.bu_turda_hatali_acti) return;
     const handMap = getHandMap(ts);
     const sanitizedSlots = ts.rackSlots.map((id) =>
       id !== null && id !== undefined && handMap.has(id) ? id : null
@@ -1540,7 +1741,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     );
     const canPassEmptyDeck = Boolean(playerMode && canDraw && masa && masa.deste_sayisi === 0);
     const canReturnLeft = Boolean(playerMode && ts.gorunum.soldan_geri_birakabilir);
-    const failedOpenThisTurn = Boolean(playerMode && ts.gorunum.bu_turda_hatali_acti);
+    const failedOpenThisTurn = false;
     const leftPendingId =
       playerMode &&
       ts.gorunum.soldan_alinan_bekleyen !== null &&

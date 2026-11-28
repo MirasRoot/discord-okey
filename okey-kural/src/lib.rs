@@ -26,7 +26,7 @@ pub use hata::KuralHatasi;
 pub use oyun::{
     sagdaki, soldaki, takim_arkadasi, AcilisTuru, Bitis, BitisTuru, Ceza, CezaTuru, El, ElDurumu,
     ElKurulum, Hamle, MasaDizisi, Olay, TurAsamasi, ACILIS_BARAJI, CIFT_ACILIS_BARAJI,
-    OYUNCU_SAYISI,
+    OYUNCU_SAYISI, TUR_BASINA_ISLEME_SINIRI,
 };
 pub use puan::{
     el_kalan_puani, el_puanla, ElKaydi, Oyun, OyunAyarlari, GECERLI_EL_SAYILARI,

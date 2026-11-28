@@ -23,31 +23,36 @@ Kaynak: pagat.com/rummy/okey101.html (birincil), tr.wikipedia "Okey 101" (kaynak
 
 ### 6.4 Açma (el açma)
 - **Seriyle/perle açma:** tek turda elden yere konan dizilerin toplam değeri **≥ 101**. Değer = taşların yüz değeri toplamı (okey temsil ettiği değer).
-- **Çiftle açma:** tek turda en az **5 çift** (aynı renk aynı sayı; okey çift tamamlar). Değer önemsiz.
-- Çiftle açan oyuncu sonra per/seri açamaz; yalnız masadaki dizilere işleyebilir.
-- Yetersiz açılış (101 altı): taşlar geri, **+101 ceza**. (Uygulamada istemci yetersiz açılışı göndermeden uyarır; sunucu yine de doğrular ve cezalandırır mı → **v1: istemci engeller, ceza yalnız kural motorunda tanımlı ama arayüzden yapılamaz**.)
+- **Çiftle açma:** tek turda en az **5 çift** (aynı renk aynı sayı; okey çift tamamlar, ancak **iki okey tek başına çift oluşturamaz**). Değer önemsiz.
+- Çiftle açan oyuncu sonra per/seri açamaz; yalnız masadaki dizilere ve çiftlere işleyebilir.
+- Hatalı / yetersiz otomatik açma (`OtomatikAc`): ilk hatalı denemede taşlar elde kalır ve **+101 ceza** (`HataliAcma`) yazılır; oyuncu aynı turda veya sonraki turlarda tekrar açmayı deneyebilir (açma kilidi yoktur). Aynı **el** içinde ikinci ve sonraki hatalı denemelerde ek ceza yazılmaz (el başına en çok bir `HataliAcma` cezası).
 
 ### 6.5 İşleme
-- Açmış oyuncu, kendi turunda masadaki **herkesin** dizilerine uyan taşları ekleyebilir; yeni dizi de açabilir (çift açan hariç).
+- Açmış oyuncu, kendi turunda masadaki dizilere uyan taşları ekleyebilir; yeni dizi de açabilir (çift açan hariç).
+- **İşleme sınırı:** bir turda aynı per/seriye en çok **2 taş** işlenebilir.
+- **Takımlı modda eş sınırı:** takımlı modda oyuncu takım arkadaşının açtığı dizi ve çiftlere `Isle` / `CiftIsle` yapamaz.
+- **Çifte işleme (`CiftIsle`):** çiftle açmış oyuncunun önüne geçerli bir çift (iki okey hariç) işlenebilir; çift sahibine işlenen iki taşın toplam değeri × 10 `Islenen` cezası yazılır (okey temsil ettiği değerle; kendi çiftine cezasız, takımlı modda eşe yasak).
 - Masadaki okey, temsil ettiği gerçek taş elindeyse **değiştirilemez** (pagat: masadaki okey alınamaz).
 - Bir turda birden çok işlenen taştan yalnız sonuncusu geri alınabilir; diğerini geri almak +101 (arayüz geri al düğmesiyle tur bitene kadar serbest bırakılır, kural motoru taahhüt anında doğrular → **v1: tur "Onayla" ile bitene kadar taslak serbest, ceza yok**).
 
 ### 6.6 Cezalar (+ puan, kötü)
-- **İşlek taş atma:** masadaki bir diziye eklenebilecek taşı atmak +101 (açmamış oyuncuya da). Bitişte atılan son taş hariç.
+- **İşlek taş atma:** masadaki bir diziye eklenebilecek taşı atmak +101 (açmamış oyuncuya da; takımlı modda takım arkadaşının dizileri hariç tutulur). Bitişte atılan son taş hariç.
 - **Okey atma:** +101 (bitiş taşı olarak atılması hariç).
-- Yetersiz açılış: +101.
+- **Hatalı açma:** +101 (el başına en çok bir kez).
+- **İşlenen:** başkasının dizisine işlenen tek taşta değer × 10; başkasının çiftine işlenen çiftte iki taşın toplam değeri × 10 (kendi dizi/çiftine cezasız).
 
 ### 6.7 Bitiş
 - Oyuncu elindeki tüm taşları dizip **son taşı atınca** el biter (taş atmadan bitemez).
 - **Okeyle bitme:** son atılan taş okeyse.
 - **Elden bitme:** önceden açmadan, tek turda bütün eli **seri/perle** dizip bitirmek. **Çiftle** tek turda açıp bitirmek elden değil **çiftle bitiş** sayılır (Miraç, 2026-11-24).
-- **Deste biterse:** el puansız biter; yalnız elinde okey tutanlar okey başına +101 alır; el içinde kesilmiş cezalar (işlek, okey atma, soldan alamadı) **geçerli kalır** (Miraç, 2026-11-24: ceza yapıldığı anda yazılır, uyarı gösterilmez); aynı dağıtıcı yeniden dağıtır.
+- **Deste biterse:** son taş desteden çekilip oyuncu taşını attığı anda deste boşsa (zaman aşımı otomatik atışı dahil) sıra devredilmeden el otomatik olarak `DesteBitti` ile biter (oyuncu o atışla kendi elini bitiriyorsa `OyuncuBitti` önceliklidir). Puanlama: açmayanlar `202 + 101×n` (eldeki gerçek okey başına +101), seri/per açanlar kalan × 1, çift açanlar kalan × 2; el içi cezalar korunur; dağıtıcı sıradaki oyuncuya geçer.
 - Dört oyuncu da çiftle açarsa el iptal, puan yok.
 
 ### 6.8 Puanlama (düşük iyi)
-Kalan taş toplamı = eldeki taşların yüz değerleri; eldeki her okey 101 sayılır.
-| Bitiş türü | Biten | Perle/seriyle açmış | Çiftle açmış | Açmamış |
+Kalan taş toplamı = eldeki taşların yüz değerleri; eldeki her okey 101 sayılır. Hiç açmamış oyuncunun elinde kalan her gerçek okey için açamama cezasına **+101** eklenir (`taban + 101×n`, tüm bitiş türlerinde; takımlı modda eş bitirdiyse eşin cezası önce silinerek 0 olur, ek yazılmaz). Çift açmış oyuncunun ıstakada kalan puanı her bitiş türünde (DesteBitti dahil) seri/per açanın **2 katıdır**.
+| Bitiş türü | Biten | Perle/seriyle açmış | Çiftle açmış | Açmamış (+101×n gerçek okey) |
 | --- | --- | --- | --- | --- |
+| Deste bitti | — | kalan × 1 | kalan × 2 | 202 |
 | Normal | −101 | kalan × 1 | kalan × 2 | 202 |
 | Okeyle | −202 | kalan × 2 | kalan × 4 | 404 |
 | Çiftle bitiş (normal taş) | −202 | kalan × 2 | kalan × 4 | 404 |

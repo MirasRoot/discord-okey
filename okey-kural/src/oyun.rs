@@ -30,6 +30,9 @@ pub const ACILIS_BARAJI: u32 = 101;
 /// Çiftle açma için minimum çift sayısı.
 pub const CIFT_ACILIS_BARAJI: usize = 5;
 
+/// Aynı turda tek bir masa dizisine (per/seri) işlenebilecek en fazla taş sayısı.
+pub const TUR_BASINA_ISLEME_SINIRI: usize = 2;
+
 /// Saat yönünün tersine bir sonraki (sağdaki) oyuncunun indeksini döndürür.
 ///
 /// Masa yönü tek kaynak tanımı:
@@ -111,7 +114,8 @@ pub enum CezaTuru {
     SoldanAlamadi,
     /// Soldan atılan taşın sağdaki oyuncu tarafından kullanılması cezası (değer × 10; gerçek okey hariç).
     SoldanKullanilan,
-    /// Masadaki dizisine başka bir oyuncu tarafından tek taş işlenmesi cezası (değer × 10; çift işlemede yazılmaz).
+    /// Masadaki dizisine veya çiftine başka bir oyuncu tarafından işleme yapılması cezası
+    /// (tek taşta değer × 10; çift işlemede işlenen iki taşın toplam değeri × 10).
     Islenen,
     /// `Hamle::OtomatikAc` ile açılış eşiğine ulaşamama cezası (+101).
     HataliAcma,
@@ -283,6 +287,8 @@ pub struct El {
     bu_turda_masaya_oynadi: bool,
     #[serde(default)]
     bu_turda_hatali_acti: bool,
+    #[serde(default)]
+    bu_turda_dizi_isleme: Vec<(usize, usize)>,
 }
 
 /// Bir taşın yer aldığı doğrulanmış dizide temsil ettiği yüz değerini (1..=13) döndürür.
@@ -399,6 +405,7 @@ impl El {
             bu_turda_acti: false,
             bu_turda_masaya_oynadi: false,
             bu_turda_hatali_acti: false,
+            bu_turda_dizi_isleme: Vec::new(),
         }
     }
 
@@ -468,6 +475,7 @@ impl El {
             bu_turda_acti: false,
             bu_turda_masaya_oynadi: false,
             bu_turda_hatali_acti: false,
+            bu_turda_dizi_isleme: Vec::new(),
         })
     }
 
@@ -577,11 +585,20 @@ impl El {
         self.bu_turda_hatali_acti
     }
 
-    /// Verilen taş masadaki mevcut dizilerden en az birine işlenebilir mi?
+    /// Verilen taş belirtilen oyuncu için masadaki mevcut dizilerden en az birine işlenebilir mi?
+    ///
+    /// Takımlı modda oyuncunun takım arkadaşının açtığı diziler hariç tutulur.
+    pub fn tas_oyuncu_icin_islek_mi(&self, oyuncu: usize, tas: Tas) -> bool {
+        self.masa_dizileri.iter().any(|md| {
+            !self.takim_arkadasi_mi(oyuncu, md.sahip) && md.tas_islenebilir_mi(tas, self.okey)
+        })
+    }
+
+    /// Verilen taş sıradaki oyuncu açısından masadaki mevcut dizilerden en az birine işlenebilir mi?
+    ///
+    /// Takımlı modda sıradaki oyuncunun takım arkadaşının açtığı diziler hariç tutulur.
     pub fn tas_masaya_islek_mi(&self, tas: Tas) -> bool {
-        self.masa_dizileri
-            .iter()
-            .any(|md| md.tas_islenebilir_mi(tas, self.okey))
+        self.tas_oyuncu_icin_islek_mi(self.sira, tas)
     }
 
     fn elde_bul(&self, oyuncu: usize, tas_id: TasId) -> Option<FizikselTas> {
@@ -644,6 +661,7 @@ impl El {
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
         self.bu_turda_hatali_acti = false;
+        self.bu_turda_dizi_isleme.clear();
         Ok(vec![Olay::DestedenCekildi { oyuncu, tas: id }])
     }
 
@@ -664,6 +682,7 @@ impl El {
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
         self.bu_turda_hatali_acti = false;
+        self.bu_turda_dizi_isleme.clear();
         Ok(vec![Olay::SoldanAlindi { oyuncu, tas: id }])
     }
 
@@ -704,6 +723,7 @@ impl El {
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
         self.bu_turda_hatali_acti = false;
+        self.bu_turda_dizi_isleme.clear();
 
         let ceza = Ceza {
             oyuncu,
@@ -737,9 +757,6 @@ impl El {
         }
         if self.acilislar[oyuncu] != AcilisTuru::Acilmadi {
             return Err(KuralHatasi::ZatenAcildi);
-        }
-        if self.bu_turda_hatali_acti {
-            return Err(KuralHatasi::HataliAcmaBuTurYapildi);
         }
         if diziler.is_empty() {
             return Err(KuralHatasi::GecersizDizi);
@@ -894,9 +911,6 @@ impl El {
         if self.acilislar[oyuncu] != AcilisTuru::Acilmadi {
             return Err(KuralHatasi::ZatenAcildi);
         }
-        if self.bu_turda_hatali_acti {
-            return Err(KuralHatasi::HataliAcmaBuTurYapildi);
-        }
 
         let mut gorulen = HashSet::new();
         let mut seri_per_bloklari: Vec<(Vec<TasId>, u32)> = Vec::new();
@@ -937,15 +951,24 @@ impl El {
             return self.ac(oyuncu, cift_bloklari);
         }
 
-        // Ne seri/per eşiğine ne de çift eşiğine ulaşıldı: hatalı açma (+101), taşlar elde kalır.
+        // Ne seri/per eşiğine ne de çift eşiğine ulaşıldı: taşlar elde kalır.
+        // El başına en çok bir HataliAcma (+101) cezası yazılır; oyuncu yeniden açmayı deneyebilir.
         self.bu_turda_hatali_acti = true;
-        let ceza = Ceza {
-            oyuncu,
-            tur: CezaTuru::HataliAcma,
-            puan: 101,
-        };
-        self.cezalar.push(ceza);
-        Ok(vec![Olay::CezaKesildi(ceza)])
+        let daha_once_hatali_acti = self
+            .cezalar
+            .iter()
+            .any(|c| c.oyuncu == oyuncu && c.tur == CezaTuru::HataliAcma);
+        if daha_once_hatali_acti {
+            Ok(Vec::new())
+        } else {
+            let ceza = Ceza {
+                oyuncu,
+                tur: CezaTuru::HataliAcma,
+                puan: 101,
+            };
+            self.cezalar.push(ceza);
+            Ok(vec![Olay::CezaKesildi(ceza)])
+        }
     }
 
     fn yeni_dizi(&mut self, oyuncu: usize, taslar: Vec<TasId>) -> Result<Vec<Olay>, KuralHatasi> {
@@ -1038,6 +1061,18 @@ impl El {
         if masa_dizi >= self.masa_dizileri.len() {
             return Err(KuralHatasi::GecersizMasaDizisi(masa_dizi));
         }
+        let sahip = self.masa_dizileri[masa_dizi].sahip;
+        if self.takim_arkadasi_mi(oyuncu, sahip) {
+            return Err(KuralHatasi::TakimArkadasinaIslenemez);
+        }
+        let mevcut_isleme = self
+            .bu_turda_dizi_isleme
+            .iter()
+            .find_map(|&(idx, adet)| (idx == masa_dizi).then_some(adet))
+            .unwrap_or(0);
+        if mevcut_isleme >= TUR_BASINA_ISLEME_SINIRI {
+            return Err(KuralHatasi::IslemeSiniriAsildi);
+        }
 
         let ft = self
             .elde_bul(oyuncu, tas_id)
@@ -1049,7 +1084,6 @@ impl El {
 
         let eski_dizi = self.masa_dizileri[masa_dizi].dizi.clone();
         let yeni_dizi = self.masa_dizileri[masa_dizi].islemeyi_degerlendir(ft.tas, self.okey)?;
-        let sahip = self.masa_dizileri[masa_dizi].sahip;
         let tas_degeri = islenen_tasin_degeri(ft.tas, &eski_dizi, &yeni_dizi, self.okey);
 
         // Doğrulama geçti, uygula.
@@ -1058,6 +1092,15 @@ impl El {
         self.masa_dizileri[masa_dizi].dizi = yeni_dizi.clone();
 
         self.bu_turda_masaya_oynadi = true;
+        if let Some((_, adet)) = self
+            .bu_turda_dizi_isleme
+            .iter_mut()
+            .find(|(idx, _)| *idx == masa_dizi)
+        {
+            *adet += 1;
+        } else {
+            self.bu_turda_dizi_isleme.push((masa_dizi, 1));
+        }
 
         let mut olaylar = vec![Olay::Islendi {
             oyuncu,
@@ -1108,6 +1151,9 @@ impl El {
         if hedef_oyuncu >= OYUNCU_SAYISI {
             return Err(KuralHatasi::GecersizOyuncu(hedef_oyuncu));
         }
+        if self.takim_arkadasi_mi(oyuncu, hedef_oyuncu) {
+            return Err(KuralHatasi::TakimArkadasinaIslenemez);
+        }
         if self.acilislar[hedef_oyuncu] != AcilisTuru::Cift {
             return Err(KuralHatasi::HedefCiftAcmamis(hedef_oyuncu));
         }
@@ -1127,6 +1173,7 @@ impl El {
         }
 
         let dizi = cift_olarak_degerlendir(&[ft0.tas, ft1.tas], self.okey)?;
+        let cift_degeri = dizi.deger as i32;
         let fiziksel = vec![ft0, ft1];
 
         let mut soldan_ceza: Option<Ceza> = None;
@@ -1166,6 +1213,16 @@ impl El {
         }];
 
         if let Some(ceza) = soldan_ceza {
+            self.cezalar.push(ceza);
+            olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
+        if hedef_oyuncu != oyuncu && !self.takim_arkadasi_mi(oyuncu, hedef_oyuncu) {
+            let ceza = Ceza {
+                oyuncu: hedef_oyuncu,
+                tur: CezaTuru::Islenen,
+                puan: cift_degeri * 10,
+            };
             self.cezalar.push(ceza);
             olaylar.push(Olay::CezaKesildi(ceza));
         }
@@ -1299,7 +1356,7 @@ impl El {
             };
             self.cezalar.push(ceza);
             olaylar.push(Olay::CezaKesildi(ceza));
-        } else if self.tas_masaya_islek_mi(ft.tas) {
+        } else if self.tas_oyuncu_icin_islek_mi(oyuncu, ft.tas) {
             let ceza = Ceza {
                 oyuncu,
                 tur: CezaTuru::IslekTasAtma,
@@ -1307,6 +1364,15 @@ impl El {
             };
             self.cezalar.push(ceza);
             olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
+        // Deste boşsa sıra devredilmeden el otomatik olarak DesteBitti ile biter.
+        if self.deste.is_empty() {
+            self.durum = ElDurumu::Bitti(Bitis::DesteBitti);
+            olaylar.push(Olay::ElBitti {
+                bitis: Bitis::DesteBitti,
+            });
+            return Ok(olaylar);
         }
 
         // Sırayı sağdaki oyuncuya geçir.
@@ -1318,6 +1384,7 @@ impl El {
         self.bu_turda_acti = false;
         self.bu_turda_masaya_oynadi = false;
         self.bu_turda_hatali_acti = false;
+        self.bu_turda_dizi_isleme.clear();
 
         Ok(olaylar)
     }

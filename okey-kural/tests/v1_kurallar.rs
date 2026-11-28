@@ -895,7 +895,7 @@ fn test_v1_03_soldan_kullanilan_yeni_dizi_ve_isle() {
 
 #[test]
 fn test_v1_04_islenen_cezasi_ve_takim_arkadasi_cezasiz() {
-    let kur_ve_isle = |takimli: bool| -> (Vec<Olay>, Vec<Olay>, Vec<Olay>) {
+    let kur_ve_isle = |takimli: bool| -> (Vec<Olay>, Vec<Olay>, Result<Vec<Olay>, KuralHatasi>) {
         let mut h = Havuz::yeni();
         let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
 
@@ -1022,15 +1022,13 @@ fn test_v1_04_islenen_cezasi_ve_takim_arkadasi_cezasiz() {
             },
         )
         .unwrap();
-        let ol_es = el
-            .uygula(
-                3,
-                Hamle::Isle {
-                    masa_dizi: 0,
-                    tas: o3_kirmizi_13.id,
-                },
-            )
-            .unwrap();
+        let ol_es = el.uygula(
+            3,
+            Hamle::Isle {
+                masa_dizi: 0,
+                tas: o3_kirmizi_13.id,
+            },
+        );
 
         (ol_kendi, ol_rakip, ol_es)
     };
@@ -1043,13 +1041,13 @@ fn test_v1_04_islenen_cezasi_ve_takim_arkadasi_cezasiz() {
         tur: CezaTuru::Islenen,
         puan: 120,
     })));
-    assert!(es_tek.contains(&Olay::CezaKesildi(Ceza {
+    assert!(es_tek.unwrap().contains(&Olay::CezaKesildi(Ceza {
         oyuncu: 1,
         tur: CezaTuru::Islenen,
         puan: 130,
     })));
 
-    // Takımlı mod: kendi cezasız, rakip +120, takım arkadaşı (3 -> 1) CEZASIZ!
+    // Takımlı mod: kendi cezasız, rakip +120, takım arkadaşı (3 -> 1) yasak (TakimArkadasinaIslenemez)!
     let (kendi_tak, rakip_tak, es_tak) = kur_ve_isle(true);
     assert!(kendi_tak.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
     assert!(rakip_tak.contains(&Olay::CezaKesildi(Ceza {
@@ -1057,7 +1055,7 @@ fn test_v1_04_islenen_cezasi_ve_takim_arkadasi_cezasiz() {
         tur: CezaTuru::Islenen,
         puan: 120,
     })));
-    assert!(es_tak.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
+    assert_eq!(es_tak, Err(KuralHatasi::TakimArkadasinaIslenemez));
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,7 +1232,7 @@ fn test_v1_05_cift_isleme_ve_takimli() {
             Err(KuralHatasi::GecersizDizi)
         );
 
-        // Geçerli çift işleme [Mavi 7, Mavi 7] -> hedef oyuncu 1 (çift işlemede Islenen cezası YAZILMAZ).
+        // Geçerli çift işleme [Mavi 7, Mavi 7] -> hedef oyuncu 1'e toplam değer 14 × 10 = +140 Islenen cezası.
         let ol_c7 = el
             .uygula(
                 2,
@@ -1253,9 +1251,13 @@ fn test_v1_05_cift_isleme_ve_takimli() {
                 ..
             } if dizi.tur == DiziTuru::Cift && dizi.deger == 14
         ));
-        assert!(ol_c7.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
+        assert!(ol_c7.contains(&Olay::CezaKesildi(Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::Islenen,
+            puan: 140,
+        })));
 
-        // Okeyli çift işleme [Mavi 11, okey] -> hedef oyuncu 1 (Islenen cezası YAZILMAZ).
+        // Okeyli çift işleme [Mavi 11, okey] -> hedef oyuncu 1'e toplam değer 22 × 10 = +220 Islenen cezası.
         let ol_cok = el
             .uygula(
                 2,
@@ -1265,7 +1267,11 @@ fn test_v1_05_cift_isleme_ve_takimli() {
                 },
             )
             .unwrap();
-        assert!(ol_cok.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
+        assert!(ol_cok.contains(&Olay::CezaKesildi(Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::Islenen,
+            puan: 220,
+        })));
         let son_dizi = el.masa_dizileri().last().unwrap();
         assert_eq!(son_dizi.sahip, 1);
         assert_eq!(son_dizi.dizi.tur, DiziTuru::Cift);
@@ -1273,7 +1279,8 @@ fn test_v1_05_cift_isleme_ve_takimli() {
 
         el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
 
-        // Oyuncu 3 (oyuncu 1'in eşi) çiftle açar ve oyuncu 1'in önüne [Mavi 8, Mavi 8] işler -> her iki modda da cezasız.
+        // Oyuncu 3 (takımlı modda oyuncu 1'in eşi) çiftle açar ve oyuncu 1'in önüne [Mavi 8, Mavi 8] işler:
+        // takımsızda +160 Islenen, takımlıda TakimArkadasinaIslenemez hatası!
         el.uygula(3, Hamle::DestedenCek).unwrap();
         el.uygula(
             3,
@@ -1282,27 +1289,67 @@ fn test_v1_05_cift_isleme_ve_takimli() {
             },
         )
         .unwrap();
-        let ol_es = el
-            .uygula(
-                3,
-                Hamle::CiftIsle {
-                    hedef_oyuncu: 1,
-                    taslar: [o3_cift_8[0].id, o3_cift_8[1].id],
-                },
-            )
-            .unwrap();
-        assert!(ol_es.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
+        let ol_es = el.uygula(
+            3,
+            Hamle::CiftIsle {
+                hedef_oyuncu: 1,
+                taslar: [o3_cift_8[0].id, o3_cift_8[1].id],
+            },
+        );
+        if takimli {
+            assert_eq!(ol_es, Err(KuralHatasi::TakimArkadasinaIslenemez));
+        } else {
+            assert!(ol_es.unwrap().contains(&Olay::CezaKesildi(Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 160,
+            })));
+        }
 
         tas_korunumu_dogrula(&el);
         el
     };
 
-    // Çift işlemede hiç kimseye Islenen cezası yazılmaz (takımsız ve takımlı).
+    // Takımsız mod: rakip 2 (+140, +220) ve oyuncu 3 (+160) Islenen cezaları oyuncu 1'e yazılır.
     let el_tek = kur(false);
-    assert!(el_tek.cezalar().is_empty());
+    assert_eq!(
+        el_tek.cezalar(),
+        &[
+            Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 140,
+            },
+            Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 220,
+            },
+            Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 160,
+            },
+        ]
+    );
 
+    // Takımlı mod: rakip 2 (+140, +220) yazılır, eşin CiftIsle denemesi reddedildi.
     let el_tak = kur(true);
-    assert!(el_tak.cezalar().is_empty());
+    assert_eq!(
+        el_tak.cezalar(),
+        &[
+            Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 140,
+            },
+            Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 220,
+            },
+        ]
+    );
 }
 
 #[test]
@@ -1461,7 +1508,7 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
     el.uygula(0, Hamle::At { tas: o0_at_1.id }).unwrap();
 
     // Tur 2: Oyuncu 1 Mavi 7 atar; Oyuncu 2 soldan alıp oyuncu 1'e CiftIsle yapar.
-    // Beklenen: yalnız Oyuncu 1'e +70 SoldanKullanilan; Islenen YOK.
+    // Beklenen: Oyuncu 1'e +70 SoldanKullanilan ve +140 Islenen.
     el.uygula(1, Hamle::DestedenCek).unwrap();
     el.uygula(1, Hamle::At { tas: o1_at_2.id }).unwrap();
 
@@ -1475,7 +1522,7 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
             },
         )
         .unwrap();
-    assert_eq!(ol2.len(), 2);
+    assert_eq!(ol2.len(), 3);
     assert!(matches!(ol2[0], Olay::CiftIslendi { .. }));
     assert_eq!(
         ol2[1],
@@ -1485,9 +1532,17 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
             puan: 70,
         })
     );
+    assert_eq!(
+        ol2[2],
+        Olay::CezaKesildi(Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::Islenen,
+            puan: 140,
+        })
+    );
 
     // Oyuncu 2 sahte okey atar; Oyuncu 3 soldan alıp oyuncu 1'e CiftIsle yapar.
-    // Beklenen: yalnız Oyuncu 2'ye +20 SoldanKullanilan; Islenen YOK.
+    // Beklenen: Oyuncu 2'ye +20 SoldanKullanilan ve oyuncu 1'e +40 Islenen.
     el.uygula(2, Hamle::At { tas: o2_sahte.id }).unwrap();
     el.uygula(3, Hamle::SoldanAl).unwrap();
     let ol3 = el
@@ -1499,7 +1554,7 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
             },
         )
         .unwrap();
-    assert_eq!(ol3.len(), 2);
+    assert_eq!(ol3.len(), 3);
     assert!(matches!(ol3[0], Olay::CiftIslendi { .. }));
     assert_eq!(
         ol3[1],
@@ -1509,9 +1564,17 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
             puan: 20,
         })
     );
+    assert_eq!(
+        ol3[2],
+        Olay::CezaKesildi(Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::Islenen,
+            puan: 40,
+        })
+    );
 
     // Oyuncu 3 gerçek okey atar (+101 OkeyAtma); Oyuncu 0 soldan alıp oyuncu 1'e CiftIsle yapar.
-    // Beklenen: ne SoldanKullanilan ne Islenen yazılır; Oyuncu 3'te yalnız [OkeyAtma 101] kalır.
+    // Beklenen: Oyuncu 3'e SoldanKullanilan YOK (gerçek okey); oyuncu 1'e +180 Islenen (9+9=18 × 10) yazılır.
     el.uygula(3, Hamle::At { tas: o3_okey.id }).unwrap();
     el.uygula(0, Hamle::SoldanAl).unwrap();
     let ol0 = el
@@ -1523,8 +1586,16 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
             },
         )
         .unwrap();
-    assert_eq!(ol0.len(), 1);
+    assert_eq!(ol0.len(), 2);
     assert!(matches!(ol0[0], Olay::CiftIslendi { .. }));
+    assert_eq!(
+        ol0[1],
+        Olay::CezaKesildi(Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::Islenen,
+            puan: 180,
+        })
+    );
     assert!(el.soldan_alinan_kullanildi_mi(0));
     el.uygula(0, Hamle::At { tas: o0_kalan.id }).unwrap();
 
@@ -1537,14 +1608,29 @@ fn test_v1_05_cift_isleme_soldan_alinan_ve_okey_istisnasi() {
                 puan: 70,
             },
             Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 140,
+            },
+            Ceza {
                 oyuncu: 2,
                 tur: CezaTuru::SoldanKullanilan,
                 puan: 20,
             },
             Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 40,
+            },
+            Ceza {
                 oyuncu: 3,
                 tur: CezaTuru::OkeyAtma,
                 puan: 101,
+            },
+            Ceza {
+                oyuncu: 1,
+                tur: CezaTuru::Islenen,
+                puan: 180,
             },
         ]
     );
@@ -1754,7 +1840,7 @@ fn test_v1_06_otomatik_acma_ve_hatali_acma() {
     assert!(gorunum(&el, 3).unwrap().bu_turda_hatali_acti);
     assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
 
-    // Aynı turda tekrar OtomatikAc veya Ac reddedilir, ek ceza yazılmaz.
+    // Hatalı açma kilidi yoktur: aynı turda Hamle::Ac yine normal baraj kontrolüne girer, ek ceza yazılmaz.
     assert_eq!(
         el.uygula(
             3,
@@ -1762,7 +1848,10 @@ fn test_v1_06_otomatik_acma_ve_hatali_acma() {
                 diziler: vec![idleri(&o3_p13), idleri(&o3_p10)],
             },
         ),
-        Err(KuralHatasi::HataliAcmaBuTurYapildi)
+        Err(KuralHatasi::YetersizAcilis {
+            toplam: 69,
+            gereken: 101,
+        })
     );
     assert_eq!(el.cezalar().len(), 1);
 
@@ -1871,21 +1960,21 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     assert!(!gorunum(&el, 2).unwrap().bu_turda_hatali_acti);
     assert_eq!(el.cezalar().len(), 1);
 
-    // Aynı turda 2. OtomatikAc denemesi -> HataliAcmaBuTurYapildi, ceza sayısı 1, durum değişmez.
+    // Aynı turda 2. hatalı OtomatikAc denemesi kilitlenmez ama ek ceza yazılmaz, durum değişmez.
     let onceki = el.clone();
-    assert_eq!(
-        el.uygula(
+    let ol1_tekrar = el
+        .uygula(
             1,
             Hamle::OtomatikAc {
                 bloklar: vec![idleri(&o1_p13)],
             },
-        ),
-        Err(KuralHatasi::HataliAcmaBuTurYapildi)
-    );
+        )
+        .unwrap();
+    assert!(ol1_tekrar.is_empty());
     assert_eq!(el, onceki);
     assert_eq!(el.cezalar().len(), 1);
 
-    // Aynı turda Hamle::Ac da reddedilir ve durum değişmez.
+    // Aynı turda yetersiz Hamle::Ac normal YetersizAcilis hatasını döner ve durum değişmez.
     assert_eq!(
         el.uygula(
             1,
@@ -1893,7 +1982,10 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
                 diziler: vec![idleri(&o1_p13), idleri(&o1_p10)],
             },
         ),
-        Err(KuralHatasi::HataliAcmaBuTurYapildi)
+        Err(KuralHatasi::YetersizAcilis {
+            toplam: 69,
+            gereken: 101,
+        })
     );
     assert_eq!(el, onceki);
     assert_eq!(el.cezalar().len(), 1);
@@ -1903,7 +1995,7 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     assert!(!el.bu_turda_hatali_acti());
     assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
 
-    // Oyuncu 2 tur 1'de hatalı açma yapar (+101), 2. deneme reddedilir, atar.
+    // Oyuncu 2 tur 1'de hatalı açma yapar (+101), aynı turda 2. denemede ek ceza yazılmaz, atar.
     el.uygula(2, Hamle::DestedenCek).unwrap();
     el.uygula(
         2,
@@ -1913,15 +2005,15 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     )
     .unwrap();
     assert_eq!(el.cezalar().len(), 2);
-    assert_eq!(
-        el.uygula(
+    let ol_o2_tekrar = el
+        .uygula(
             2,
             Hamle::OtomatikAc {
                 bloklar: vec![vec![o2_t1.id, o2_t2.id]],
             },
-        ),
-        Err(KuralHatasi::HataliAcmaBuTurYapildi)
-    );
+        )
+        .unwrap();
+    assert!(ol_o2_tekrar.is_empty());
     assert_eq!(el.cezalar().len(), 2);
     el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
 
@@ -1931,7 +2023,7 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     el.uygula(0, Hamle::DestedenCek).unwrap();
     el.uygula(0, Hamle::At { tas: o0_at.id }).unwrap();
 
-    // Tur 2 (Oyuncu 1): Kirmizi 11 çeker, bayrak false; tekrar OtomatikAc deneyip başarıyla açabilir!
+    // Tur 2 (Oyuncu 1): Kirmizi 11 çeker, tekrar OtomatikAc deneyip başarıyla açabilir!
     el.uygula(1, Hamle::DestedenCek).unwrap();
     assert!(!el.bu_turda_hatali_acti());
     assert!(!gorunum(&el, 1).unwrap().bu_turda_hatali_acti);
@@ -1958,7 +2050,7 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     ));
     el.uygula(1, Hamle::At { tas: o1_at_2.id }).unwrap();
 
-    // Tur 2 (Oyuncu 2): sonraki turunda tekrar hatalı açma deneyebilir -> 2. kez +101 yazılır.
+    // Tur 2 (Oyuncu 2): aynı el içinde sonraki turda tekrar hatalı açma denemesi cezasızdır (el başına en çok 1).
     el.uygula(2, Hamle::DestedenCek).unwrap();
     assert!(!el.bu_turda_hatali_acti());
     let ol_o2_2 = el
@@ -1969,15 +2061,8 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
             },
         )
         .unwrap();
-    assert_eq!(
-        ol_o2_2,
-        vec![Olay::CezaKesildi(Ceza {
-            oyuncu: 2,
-            tur: CezaTuru::HataliAcma,
-            puan: 101,
-        })]
-    );
-    assert_eq!(el.cezalar().len(), 3);
+    assert!(ol_o2_2.is_empty());
+    assert_eq!(el.cezalar().len(), 2);
     assert!(gorunum(&el, 2).unwrap().bu_turda_hatali_acti);
 
     tas_korunumu_dogrula(&el);
@@ -2087,35 +2172,34 @@ fn test_v1_07_deste_bos_soldan_alma_puan_ve_dagitici() {
             },
         )
         .unwrap();
-        // Çektiği tek_deste'yi atar; elinde o2_kalan_9 (9) + o2_kalan_sahte (2) = 11 kalır.
-        el.uygula(2, Hamle::At { tas: tek_deste.id }).unwrap();
-
-        // Sıra oyuncu 3'te ve deste boş: DestedenCek -> DesteBos hatası!
-        assert_eq!(
-            el.uygula(3, Hamle::DestedenCek),
-            Err(KuralHatasi::DesteBos)
-        );
-        assert!(!el.bitti_mi());
-
-        // SoldanAlma ile el DesteBitti olarak biter.
-        let ol = el.uygula(3, Hamle::SoldanAlma).unwrap();
+        // Çektiği tek_deste'yi atar; deste boş olduğu için sıra devredilmeden el otomatik DesteBitti ile biter!
+        // Elinde o2_kalan_9 (9) + o2_kalan_sahte (2) = 11 kalır; çift açtığı için ×2 = 22.
+        let ol = el.uygula(2, Hamle::At { tas: tek_deste.id }).unwrap();
         assert_eq!(
             ol,
-            vec![Olay::ElBitti {
-                bitis: Bitis::DesteBitti,
-            }]
+            vec![
+                Olay::Atildi {
+                    oyuncu: 2,
+                    tas: tek_deste.id,
+                },
+                Olay::ElBitti {
+                    bitis: Bitis::DesteBitti,
+                },
+            ]
         );
         assert_eq!(el.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
+        assert_eq!(el.sira(), 2);
+        assert_eq!(el.uygula(3, Hamle::SoldanAl), Err(KuralHatasi::ElBitti));
         el
     };
 
-    // Takımsız: açmayan 202 (0, 3), açan kalan×1: o1=106, o2=11 (çift açsa da ×1!).
+    // Takımsız: açmayan 202 (0, 3), seri/per açan kalan×1: o1=106, çift açan kalan×2: o2=22.
     let el_tek = kur_deste_bitisi(false);
-    assert_eq!(el_puanla(&el_tek), [202, 106, 11, 202]);
+    assert_eq!(el_puanla(&el_tek), [202, 106, 22, 202]);
 
     // Takımlı: DesteBitti'de takım silme YOK!
     let el_tak = kur_deste_bitisi(true);
-    assert_eq!(el_puanla(&el_tak), [202, 106, 11, 202]);
+    assert_eq!(el_puanla(&el_tak), [202, 106, 22, 202]);
 
     // Dağıtıcı deste bitişinde bir sonraki oyuncuya (sagdaki(0) == 1) geçer!
     let mut oyun = Oyun::bos(5, 0).unwrap();
@@ -2387,12 +2471,13 @@ fn test_v1_08_zaman_asimi_yalniz_okey_ve_deste_bos() {
     );
     assert_eq!(el_ok.sira(), 2);
 
-    // 2) Deste boşken Cekme aşamasında ZamanAsimi -> +202 SureAsimi + DesteBitti, atış yok!
+    // 2) Destede 1 taş varken Cekme aşamasında ZamanAsimi -> +202 SureAsimi, son taşı çeker, atar ve DesteBitti!
     let mut h2 = Havuz::yeni();
     let g2 = h2.al_normal(Renk::Sari, 1);
     let o1_at = h2.al_normal(Renk::Mavi, 4);
     let o1_kal = h2.al_normal(Renk::Mavi, 5);
     let o2_kal = h2.al_normal(Renk::Mavi, 6);
+    let son_deste = h2.al_normal(Renk::Mavi, 9);
 
     let mut el_bos = El::kurulumdan(ElKurulum {
         dagitici: 0,
@@ -2409,7 +2494,7 @@ fn test_v1_08_zaman_asimi_yalniz_okey_ve_deste_bos() {
             vec![o2_kal],
             vec![h2.al_normal(Renk::Mavi, 3)],
         ],
-        deste: Vec::new(),
+        deste: vec![son_deste],
     })
     .unwrap();
 
@@ -2423,23 +2508,32 @@ fn test_v1_08_zaman_asimi_yalniz_okey_ve_deste_bos() {
                 tur: CezaTuru::SureAsimi,
                 puan: 202,
             }),
+            Olay::DestedenCekildi {
+                oyuncu: 2,
+                tas: son_deste.id,
+            },
+            Olay::Atildi {
+                oyuncu: 2,
+                tas: son_deste.id,
+            },
             Olay::ElBitti {
                 bitis: Bitis::DesteBitti,
             },
         ]
     );
     assert_eq!(el_bos.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
+    assert_eq!(el_bos.sira(), 2);
     // Açmayan 202 + oyuncu 2'ye +202 SureAsimi = 404.
     assert_eq!(el_puanla(&el_bos), [202, 202, 404, 202]);
 
-    // 3) Deste boşken SoldanAl + ZamanAsimi -> +202 SureAsimi, soldan geri bırak (+101 SoldanAlamadi), DesteBitti!
+    // 3) Deste boşken Oynama aşamasında ZamanAsimi -> +202 SureAsimi, en büyük taşı atar ve DesteBitti!
     let mut h3 = Havuz::yeni();
     let g3 = h3.al_normal(Renk::Sari, 1);
-    let o1_at3 = h3.al_normal(Renk::Mavi, 4);
+    let o1_at3 = h3.al_normal(Renk::Mavi, 8);
     let o1_kal3 = h3.al_normal(Renk::Mavi, 5);
     let o2_kal3 = h3.al_normal(Renk::Mavi, 6);
 
-    let mut el_bos_sol = El::kurulumdan(ElKurulum {
+    let mut el_bos_oyn = El::kurulumdan(ElKurulum {
         dagitici: 0,
         gosterge: (
             g3.id,
@@ -2458,32 +2552,25 @@ fn test_v1_08_zaman_asimi_yalniz_okey_ve_deste_bos() {
     })
     .unwrap();
 
-    el_bos_sol.uygula(1, Hamle::At { tas: o1_at3.id }).unwrap();
-    el_bos_sol.uygula(2, Hamle::SoldanAl).unwrap();
-    let ol_bos_sol = el_bos_sol.uygula(2, Hamle::ZamanAsimi).unwrap();
+    let ol_bos_oyn = el_bos_oyn.uygula(1, Hamle::ZamanAsimi).unwrap();
     assert_eq!(
-        ol_bos_sol,
+        ol_bos_oyn,
         vec![
             Olay::CezaKesildi(Ceza {
-                oyuncu: 2,
+                oyuncu: 1,
                 tur: CezaTuru::SureAsimi,
                 puan: 202,
             }),
-            Olay::SoldanGeriBirakildi {
-                oyuncu: 2,
+            Olay::Atildi {
+                oyuncu: 1,
                 tas: o1_at3.id,
             },
-            Olay::CezaKesildi(Ceza {
-                oyuncu: 2,
-                tur: CezaTuru::SoldanAlamadi,
-                puan: 101,
-            }),
             Olay::ElBitti {
                 bitis: Bitis::DesteBitti,
             },
         ]
     );
-    assert_eq!(el_bos_sol.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
-    // Açmayan 202 + oyuncu 2'ye +202 SureAsimi + 101 SoldanAlamadi = 505.
-    assert_eq!(el_puanla(&el_bos_sol), [202, 202, 505, 202]);
+    assert_eq!(el_bos_oyn.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
+    // Açmayan 202 + oyuncu 1'e +202 SureAsimi = 404.
+    assert_eq!(el_puanla(&el_bos_oyn), [202, 404, 202, 202]);
 }

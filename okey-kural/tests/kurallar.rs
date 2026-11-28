@@ -1802,40 +1802,42 @@ fn test_11_deste_bitisi() {
     // Dağıtıcı 2 -> ilk oyuncu 3 atar.
     el.uygula(3, Hamle::At { tas: o3_norm[0].id }).unwrap();
     // Oyuncu 0 son deste taşını çeker ve geri atar (okey elinde kalır).
+    // Deste boşaldığı için atış anında sıra devredilmeden el otomatik DesteBitti ile biter.
     el.uygula(0, Hamle::DestedenCek).unwrap();
     assert!(el.deste().is_empty());
-    el.uygula(
-        0,
-        Hamle::At {
-            tas: son_deste_tasi[0].id,
-        },
-    )
-    .unwrap();
-    assert!(!el.bitti_mi());
-
-    // Sıra oyuncu 1'de, deste boş; DestedenCek hata verir, SoldanAlma eli DesteBitti ile bitirir!
-    assert_eq!(
-        el.uygula(1, Hamle::DestedenCek),
-        Err(KuralHatasi::DesteBos)
-    );
-    assert!(!el.bitti_mi());
-
-    let olaylar = el.uygula(1, Hamle::SoldanAlma).unwrap();
+    let olaylar = el
+        .uygula(
+            0,
+            Hamle::At {
+                tas: son_deste_tasi[0].id,
+            },
+        )
+        .unwrap();
     assert_eq!(el.durum(), ElDurumu::Bitti(Bitis::DesteBitti));
+    assert_eq!(el.sira(), 0);
     assert_eq!(
         olaylar,
-        vec![Olay::ElBitti {
-            bitis: Bitis::DesteBitti
-        }]
+        vec![
+            Olay::Atildi {
+                oyuncu: 0,
+                tas: son_deste_tasi[0].id,
+            },
+            Olay::ElBitti {
+                bitis: Bitis::DesteBitti,
+            },
+        ]
     );
+    assert_eq!(el.uygula(1, Hamle::SoldanAl), Err(KuralHatasi::ElBitti));
+    assert_eq!(el.uygula(1, Hamle::SoldanAlma), Err(KuralHatasi::ElBitti));
 
-    // Hiçbir oyuncu açmadığı için DesteBitti puanı herkese 202.
-    assert_eq!(el_puanla(&el), [202, 202, 202, 202]);
+    // Hiçbir oyuncu açmadı: 202 taban + elinde gerçek okey tutan açmamış oyunculara (0 ve 2) +101.
+    // Oyuncu 1'deki sahte okey gerçek okey sayılmaz -> 202.
+    assert_eq!(el_puanla(&el), [303, 202, 303, 202]);
 
     // Oyun içinde kaydedilince dağıtıcı bir sonraki oyuncuya (sagdaki(2) == 3) geçer; el sayacı artmaz.
     let mut oyun = Oyun::bos(5, 2).unwrap();
     oyun.biten_el_kaydet(&el).unwrap();
-    assert_eq!(oyun.toplamlar(), &[202, 202, 202, 202]);
+    assert_eq!(oyun.toplamlar(), &[303, 202, 303, 202]);
     assert_eq!(oyun.sonraki_dagitici(), 3);
     assert_eq!(oyun.tamamlanan_el_sayisi(), 0);
 }
@@ -2017,21 +2019,14 @@ fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
     })
     .unwrap();
 
-    el_bos.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
-    el_bos.uygula(2, Hamle::SoldanAl).unwrap();
-    let geri_ol = el_bos.uygula(2, Hamle::SoldanGeriBirak).unwrap();
+    let at_ol = el_bos.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
     assert_eq!(
-        geri_ol,
+        at_ol,
         vec![
-            Olay::SoldanGeriBirakildi {
-                oyuncu: 2,
-                tas: o1_at.id
+            Olay::Atildi {
+                oyuncu: 1,
+                tas: o1_at.id,
             },
-            Olay::CezaKesildi(Ceza {
-                oyuncu: 2,
-                tur: CezaTuru::SoldanAlamadi,
-                puan: 101,
-            }),
             Olay::ElBitti {
                 bitis: Bitis::DesteBitti,
             },
@@ -2043,8 +2038,8 @@ fn test_12_soldan_geri_birakma_deste_bos_ve_isleme_engeli() {
         el_bos.uygula(2, Hamle::DestedenCek),
         Err(KuralHatasi::ElBitti)
     );
-    // Açmayan 202 + oyuncu 2'ye +101 SoldanAlamadi = 303.
-    assert_eq!(el_puanla(&el_bos), [202, 202, 303, 202]);
+    // Herkes açmadı, elde okey yok -> 202.
+    assert_eq!(el_puanla(&el_bos), [202, 202, 202, 202]);
 
     // 2) Bu turda başka bir işleme yapıldıysa SoldanGeriBirak reddedilir.
     let mut h = Havuz::yeni();

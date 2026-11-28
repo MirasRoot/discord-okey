@@ -242,6 +242,9 @@ fn test_12_iki_bin_el_rastgele_bot_simulasyonu() {
         while !el.bitti_mi() {
             adim += 1;
             assert!(adim < 500, "el {} 500 adımda bitmedi", el_no);
+            // K1 #14: aynı turda aynı diziye en çok 2 taş işlenir.
+            let mut dizi_isleme_sayisi: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
 
             let o = el.sira();
 
@@ -290,6 +293,7 @@ fn test_12_iki_bin_el_rastgele_bot_simulasyonu() {
                     },
                 )
                 .expect("soldan alınan işleme geçerli olmalı");
+                *dizi_isleme_sayisi.entry(hedef).or_insert(0) += 1;
                 toplam_isleme += 1;
                 assert_tas_korunumu(&el);
             }
@@ -319,7 +323,10 @@ fn test_12_iki_bin_el_rastgele_bot_simulasyonu() {
             // 4) Açmışsa rastgele geçerli işlemeler ve yeni diziler
             if el.acilislar()[o] != AcilisTuru::Acilmadi {
                 loop {
-                    let adaylar = isleme_adaylari(&el, o);
+                    let adaylar: Vec<_> = isleme_adaylari(&el, o)
+                        .into_iter()
+                        .filter(|a| dizi_isleme_sayisi.get(&a.0).copied().unwrap_or(0) < 2)
+                        .collect();
                     if adaylar.is_empty() {
                         break;
                     }
@@ -332,6 +339,7 @@ fn test_12_iki_bin_el_rastgele_bot_simulasyonu() {
                         },
                     )
                     .expect("geçerli işleme başarısız olmamalı");
+                    *dizi_isleme_sayisi.entry(sec.0).or_insert(0) += 1;
                     toplam_isleme += 1;
                     assert_tas_korunumu(&el);
                 }
