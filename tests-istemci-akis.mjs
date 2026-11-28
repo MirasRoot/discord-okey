@@ -1803,9 +1803,11 @@ test('effectiveGain: gizli sekme, kapalı kanal ve etkin kazanç hesabı', () =>
   assert.equal(effectiveGain({ master: 1, kanal: 0.35, enabled: false, hidden: false }), 0);
   assert.equal(effectiveGain({ master: 0.8, kanal: 0.8, enabled: false, hidden: false }), 0);
 
-  // Normal çalışma: volumeToGain(master) * volumeToGain(kanal)
-  assert.equal(effectiveGain({ master: 1, kanal: 0.5, enabled: true, hidden: false }), 0.25);
-  assert.equal(effectiveGain({ master: 0.5, kanal: 0.5, enabled: true, hidden: false }), 0.0625);
+  // Normal çalışma: volumeToGain(master) (kuadratik) * kanal (doğrusal)
+  assert.equal(effectiveGain({ master: 1, kanal: 0.5, enabled: true, hidden: false }), 0.5);
+  assert.equal(effectiveGain({ master: 0.5, kanal: 0.5, enabled: true, hidden: false }), 0.125);
+  // Varsayılan ayarlar (0.8/0.8): 0.64 * 0.8 = 0.512 (S1 öncesi ~0.8'e yakın, kuadratik çift 0.41 idi)
+  assert.ok(Math.abs(effectiveGain({ master: 0.8, kanal: 0.8, enabled: true, hidden: false }) - 0.512) < 1e-9);
   assert.equal(effectiveGain({ master: 1, kanal: 1, enabled: true, hidden: false }), 1);
   assert.equal(effectiveGain({ master: NaN, kanal: 0.8, enabled: true, hidden: false }), 0);
   assert.equal(effectiveGain({ master: 0.8, kanal: -0.2, enabled: true, hidden: false }), 0);
