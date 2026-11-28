@@ -1281,6 +1281,11 @@ impl World {
         koltuk: usize,
         now: Instant,
     ) -> Vec<Delivery> {
+        // Aktif bir okey elinde koltuğu olan (ör. admin tarafından kaldırılıp eli korunan) oyuncu
+        // yancı olamaz: başka oyuncunun elini görüp kendi koltuğuna dönmesi hile olur.
+        if self.is_active_okey_participant(player_id) {
+            return Vec::new();
+        }
         let seat_def = {
             let Some(table) = self.tables.get(masa) else {
                 return Vec::new();
@@ -1894,10 +1899,22 @@ impl World {
                 return Err("Yeni el için oyuncuların hazır olması bekleniyor.".to_owned());
             }
             let prev_sira = session.el.sira();
-            let olaylar = session
-                .oyun
-                .hamle_uygula(seat, hamle.clone())
-                .map_err(|err| err.to_string())?;
+            // Okey taşının üstüne bırakılan taş okeyin yerine geçemiyorsa (ör. seri ucuna uzatma)
+            // istemcinin isabet kutusu normal işlemeyi gölgelemesin: aynı taş Isle olarak denenir.
+            let ilk = session.oyun.hamle_uygula(seat, hamle.clone());
+            let sonuc = match (&hamle, ilk) {
+                (Hamle::OkeyAl { masa_dizi, tas }, Err(okey_kural::KuralHatasi::IslemeBasarisiz)) => {
+                    session.oyun.hamle_uygula(
+                        seat,
+                        Hamle::Isle {
+                            masa_dizi: *masa_dizi,
+                            tas: *tas,
+                        },
+                    )
+                }
+                (_, r) => r,
+            };
+            let olaylar = sonuc.map_err(|err| err.to_string())?;
 
             // Oyuncu kendi bir hamlesini yaptı: ardışık zaman aşımı sayacı sıfırlanır.
             session.ardisik_zaman_asimi[seat] = 0;
@@ -6488,6 +6505,14 @@ mod tests {
         dispatch_deliveries(world.handle_okey_hamle(&pids[sira], Hamle::At { tas: tas0 }, t1));
         assert!(drain_json(&mut rxs[sira]).iter().any(|m| m["t"] == "okey_hata"));
         assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), sira);
+
+        // Kaldırılan oyuncu (eli korunuyor) başka koltuğun yancısı olup o eli göremez
+        let diger = (sira + 1) % 4;
+        let ydef = world.tables[0].yanci_seats[diger];
+        place(&mut world, &pids[sira], ydef.stand_x, ydef.stand_z);
+        assert!(world.handle_yanci_otur(&pids[sira], 0, diger, t1).is_empty());
+        assert_eq!(world.players[&pids[sira]].yanci, None);
+        assert!(world.tables[0].yanci.is_none());
 
         // Admin olmayan üçüncü kişi bu rezerve koltuğa oturamaz
         place(&mut world, &outsider, seat_def.stand_x, seat_def.stand_z);

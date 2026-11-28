@@ -1308,6 +1308,15 @@ impl El {
         if self.takim_arkadasi_mi(oyuncu, sahip) {
             return Err(KuralHatasi::TakimArkadasinaIslenemez);
         }
+        // Okey alma da diziye taş koymaktır: tur başına diziye 2 taş sınırına sayılır.
+        let mevcut_isleme = self
+            .bu_turda_dizi_isleme
+            .iter()
+            .find_map(|&(idx, adet)| (idx == masa_dizi).then_some(adet))
+            .unwrap_or(0);
+        if mevcut_isleme >= TUR_BASINA_ISLEME_SINIRI {
+            return Err(KuralHatasi::IslemeSiniriAsildi);
+        }
 
         let ft = self
             .elde_bul(oyuncu, tas_id)
@@ -1325,6 +1334,15 @@ impl El {
         self.eller[oyuncu].push(alinan_okey);
 
         self.bu_turda_masaya_oynadi = true;
+        if let Some((_, adet)) = self
+            .bu_turda_dizi_isleme
+            .iter_mut()
+            .find(|(idx, _)| *idx == masa_dizi)
+        {
+            *adet += 1;
+        } else {
+            self.bu_turda_dizi_isleme.push((masa_dizi, 1));
+        }
 
         let mut olaylar = vec![Olay::OkeyAlindi {
             oyuncu,
