@@ -859,6 +859,7 @@ settingsPanel = createSettingsPanel({
     if (open) {
       keys.clear();
       if (ikram) ikram.close();
+      if (okeyUI) okeyUI.closeRulesPanel();
       if (document.pointerLockElement === renderer.domElement && document.exitPointerLock) {
         ignoreNextPointerUnlock = true;
         document.exitPointerLock();
@@ -1427,6 +1428,9 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (okeyUI.closeModal()) {
+      return;
+    }
+    if (okeyUI.closeRulesPanel()) {
       return;
     }
     if (tables3d.some((t) => t.cancelDrag())) {

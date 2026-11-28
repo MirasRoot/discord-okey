@@ -2,6 +2,7 @@
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
 import { computeRemainingSeconds } from './okey-flow.js';
 import { isSoundMuted, onSoundMuteChange, playOkeySound, toggleSoundMuted } from './okey-sound.js';
+import { createRulesPanel } from './okey-kurallar.js';
 
 const STYLE_ID = 'okey-v1-flow-styles';
 
@@ -335,6 +336,7 @@ function makeIcon(paths) {
 const ICON_SOUND_ON = ['M4 9.5v5h3.5L12 18V6L7.5 9.5H4z', 'M15.5 9a4 4 0 0 1 0 6', 'M18 6.5a7.5 7.5 0 0 1 0 11'];
 const ICON_SOUND_OFF = ['M4 9.5v5h3.5L12 18V6L7.5 9.5H4z', 'M16 9.5l5 5', 'M21 9.5l-5 5'];
 const ICON_LEAVE = ['M13 4h6v16h-6', 'M10 8l-4 4 4 4', 'M6 12h10'];
+const ICON_RULES = ['M6 4h9a3 3 0 0 1 3 3v13H9a3 3 0 0 1-3-3V4z', 'M6 17a3 3 0 0 1 3-3h9', 'M9.5 8h5', 'M9.5 11h3'];
 
 function soundLabel() {
   return isSoundMuted() ? 'Taş sesleri kapalı (aç)' : 'Taş sesleri açık (kapat)';
@@ -374,6 +376,16 @@ export function createOkeyHUD({ onIntent }) {
   const hudEl = document.getElementById('okey-hud');
   let lastHudKey = '';
   let currentSoundBtn = null;
+  let currentRulesBtn = null;
+
+  // "Bu masanın kuralları" paneli (#okey-hud dışında; HUD yeniden çizilse de açık kalır)
+  const rulesPanel = createRulesPanel();
+  rulesPanel.onChange((open) => {
+    if (currentRulesBtn) {
+      currentRulesBtn.setAttribute('aria-pressed', open ? 'true' : 'false');
+      currentRulesBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+  });
 
   onSoundMuteChange(() => {
     if (!currentSoundBtn) return;
@@ -528,6 +540,8 @@ export function createOkeyHUD({ onIntent }) {
       stopTimerLoop();
       clearPenaltyNotices();
       currentSoundBtn = null;
+      currentRulesBtn = null;
+      rulesPanel.close();
       if (lastHudKey !== 'empty') {
         lastHudKey = 'empty';
         hudEl.className = 'hidden';
@@ -545,6 +559,8 @@ export function createOkeyHUD({ onIntent }) {
       stopTimerLoop();
       clearPenaltyNotices();
       currentSoundBtn = null;
+      currentRulesBtn = null;
+      rulesPanel.close();
       hudEl.className = 'hidden';
       hudEl.replaceChildren();
       return;
@@ -611,6 +627,16 @@ export function createOkeyHUD({ onIntent }) {
 
     const icons = document.createElement('div');
     icons.className = 'okey-hud-icons';
+
+    // Bu masanın kuralları (oyuncu/yancı/izleyici üst durum levhasında)
+    rulesPanel.setTable({ takimli: vm.takimli, elSayisi: vm.elSayisi });
+    const rulesBtn = makeIconBtn(ICON_RULES, 'Bu masanın kuralları', () => rulesPanel.toggle());
+    rulesBtn.classList.add('okey-rules-btn');
+    rulesBtn.setAttribute('aria-controls', 'okey-rules-panel');
+    rulesBtn.setAttribute('aria-pressed', rulesPanel.isOpen() ? 'true' : 'false');
+    rulesBtn.setAttribute('aria-expanded', rulesPanel.isOpen() ? 'true' : 'false');
+    currentRulesBtn = rulesBtn;
+    icons.appendChild(rulesBtn);
 
     // Taş sesleri aç/kapa (tercih localStorage'da; HUD yeniden çizilse de korunur)
     const soundBtn = makeIconBtn(ICON_SOUND_ON, soundLabel(), () => {
@@ -947,5 +973,11 @@ export function createOkeyHUD({ onIntent }) {
     hudEl.appendChild(bottomBar);
   }
 
-  return { update, showPenaltyNotice, clearPenaltyNotices };
+  return {
+    update,
+    showPenaltyNotice,
+    clearPenaltyNotices,
+    closeRulesPanel: () => rulesPanel.close(),
+    isRulesPanelOpen: () => rulesPanel.isOpen(),
+  };
 }
