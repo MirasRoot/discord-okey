@@ -47,8 +47,9 @@ function applyMasterGain({ rampSec = 0 } = {}) {
         param.cancelAndHoldAtTime(now);
       } else {
         param.cancelScheduledValues(now);
-        param.setValueAtTime(param.value, now);
       }
+      // Rampa başlangıcını her zaman şimdiye sabitle (önceki rampa bitmişse ani sıçrama olmasın)
+      param.setValueAtTime(param.value, now);
       param.linearRampToValueAtTime(target, now + rampSec);
     } else {
       param.cancelScheduledValues(now);
