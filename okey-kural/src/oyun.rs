@@ -266,7 +266,10 @@ impl MasaDizisi {
                 else {
                     return Err(KuralHatasi::IslemeBasarisiz);
                 };
-                if konan_deger.sayi != per_sayi
+                // Okey yalnız 3 farklı gerçek renk + okeyden oluşan 4'lü perden, eksik (4.) renk
+                // konunca alınır (Miraç, 11-28). 3'lü perde eksik renk konması normal 3->4 işlemedir.
+                if gercekler.len() != 3
+                    || konan_deger.sayi != per_sayi
                     || gercekler.iter().any(|d| d.renk == konan_deger.renk)
                 {
                     return Err(KuralHatasi::IslemeBasarisiz);

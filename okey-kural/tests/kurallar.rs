@@ -2998,7 +2998,7 @@ fn test_17_okey_al_per_3_ve_4_tasli() {
     assert!(el.eller()[1].iter().any(|ft| ft.id == okey_2.id));
     tas_korunumu_dogrula(&el);
 
-    // 3'lü perde doğrudan OkeyAl ile eksik iki renkten herhangi biri (ikinci eksik renk Kirmizi 10) okeyi alır
+    // 3'lü perde (2 gerçek renk + okey) doğrudan OkeyAl reddedilir: okey yalnız 3 renk + okey olan 4'lü perden alınır
     let mut h2 = Havuz::yeni();
     let g2 = h2.al_normal(Renk::Sari, 1);
     let ok = h2.al_normal(Renk::Sari, 2);
@@ -3053,24 +3053,31 @@ fn test_17_okey_al_per_3_ve_4_tasli() {
         },
     )
     .unwrap();
-    let ol_p3 = el_b
-        .uygula(
+    assert_eq!(
+        el_b.uygula(
             1,
             Hamle::OkeyAl {
                 masa_dizi: 0,
                 tas: kirmizi_10.id,
             },
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+    assert_eq!(el_b.masa_dizileri()[0].taslar.len(), 3);
+    assert!(!el_b.eller()[1].iter().any(|ft| ft.id == ok.id));
+    // Aynı taş Isle ile gönderilince normal 3->4 işleme olur, okey masada kalır
+    let ol_p3 = el_b
+        .uygula(
+            1,
+            Hamle::Isle {
+                masa_dizi: 0,
+                tas: kirmizi_10.id,
+            },
         )
         .unwrap();
-    assert!(matches!(
-        ol_p3[0],
-        Olay::OkeyAlindi {
-            alinan_okey,
-            ..
-        } if alinan_okey == ok.id
-    ));
-    assert_eq!(el_b.masa_dizileri()[0].taslar.len(), 3);
-    assert!(el_b.eller()[1].iter().any(|ft| ft.id == ok.id));
+    assert!(matches!(ol_p3[0], Olay::Islendi { .. }));
+    assert_eq!(el_b.masa_dizileri()[0].taslar.len(), 4);
+    assert!(!el_b.eller()[1].iter().any(|ft| ft.id == ok.id));
     tas_korunumu_dogrula(&el_b);
 }
 
