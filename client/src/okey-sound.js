@@ -1,16 +1,25 @@
 // Okey taş sesleri: WebAudio ile sentezlenen kısa "tak"lar (ses dosyası yok).
-// AudioContext ilk kullanıcı jestinde oluşturulur/sürdürülür (Discord iframe otomatik oynatma kuralı).
+// Ortak AudioContext ve ilk-jest açma mantığı audio-engine.js'dedir; çıkış sfx kanalına bağlanır.
 // Sessiz tercihi localStorage'da tutulur; erişim her zaman try/catch içinde.
+
+import {
+  getAudioContext,
+  getChannel,
+  getVolume,
+  installAudioUnlock,
+  resume,
+  setEnabled,
+  setVolume,
+} from './audio-engine.js';
 
 const MUTE_KEY = 'kahvehane.okey.sesKapali';
 
-let ctx = null;
-let master = null;
 let noiseBuf = null;
-let unlockInstalled = false;
+let noiseBufCtx = null;
 let muted = readMuted();
-let masterVolume = 0.8;
 const listeners = new Set();
+
+setEnabled('sfx', !muted);
 
 function readMuted() {
   try {
@@ -28,42 +37,20 @@ function writeMuted(value) {
   }
 }
 
-function ensureContext() {
-  if (ctx) return ctx;
-  const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) return null;
-  try {
-    ctx = new AC();
-  } catch {
-    ctx = null;
-    return null;
-  }
-  master = ctx.createGain();
-  master.gain.value = masterVolume;
-  master.connect(ctx.destination);
-
+function ensureNoiseBuffer(ctx) {
+  if (noiseBuf && noiseBufCtx === ctx) return noiseBuf;
   // 0.12 sn beyaz gürültü tamponu (tüm tıklar paylaşır)
   const len = Math.floor(ctx.sampleRate * 0.12);
   noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
   const data = noiseBuf.getChannelData(0);
   for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-  return ctx;
+  noiseBufCtx = ctx;
+  return noiseBuf;
 }
 
-function onGesture() {
-  if (muted) return;
-  const c = ensureContext();
-  if (c && c.state !== 'running') {
-    c.resume().catch(() => {});
-  }
-}
-
-// İlk (ve sonraki) jestlerde bağlamı açar; tekrar çağrılması zararsızdır.
+// İlk (ve sonraki) jestlerde ortak bağlamı açar; tekrar çağrılması zararsızdır.
 export function installSoundUnlock() {
-  if (unlockInstalled || typeof window === 'undefined') return;
-  unlockInstalled = true;
-  window.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
-  window.addEventListener('keydown', onGesture, { capture: true, passive: true });
+  installAudioUnlock();
 }
 
 export function isSoundMuted() {
@@ -73,7 +60,8 @@ export function isSoundMuted() {
 export function setSoundMuted(value) {
   muted = Boolean(value);
   writeMuted(muted);
-  if (!muted) onGesture();
+  setEnabled('sfx', !muted);
+  if (!muted) resume();
   for (const fn of listeners) fn(muted);
 }
 
@@ -88,23 +76,25 @@ export function onSoundMuteChange(fn) {
 }
 
 export function getSoundVolume() {
-  return masterVolume;
+  return getVolume('sfx');
 }
 
 export function setSoundVolume(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return masterVolume;
-  masterVolume = Math.max(0, Math.min(1, num));
-  if (master) master.gain.value = masterVolume;
-  return masterVolume;
+  return setVolume('sfx', value);
 }
 
 // Tek "tak": kısa bant geçiren gürültü + aşağı kayan üçgen ton (+ isteğe bağlı alçak gövde vuruşu)
-function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneMs = 80, toneVol = 0.12, thump = 0 }) {
+function tak(
+  ctx,
+  out,
+  buf,
+  t,
+  { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneMs = 80, toneVol = 0.12, thump = 0 }
+) {
   const detune = 1 + (Math.random() - 0.5) * 0.08;
 
   const src = ctx.createBufferSource();
-  src.buffer = noiseBuf;
+  src.buffer = buf;
   const filt = ctx.createBiquadFilter();
   filt.type = 'bandpass';
   filt.frequency.value = bp * detune;
@@ -115,7 +105,7 @@ function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneM
   ng.gain.exponentialRampToValueAtTime(0.0008, t + nDur);
   src.connect(filt);
   filt.connect(ng);
-  ng.connect(master);
+  ng.connect(out);
   src.start(t, Math.random() * 0.05, nDur + 0.01);
 
   if (toneVol > 0) {
@@ -128,7 +118,7 @@ function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneM
     og.gain.setValueAtTime(toneVol * vol, t);
     og.gain.exponentialRampToValueAtTime(0.0005, t + tDur);
     osc.connect(og);
-    og.connect(master);
+    og.connect(out);
     osc.start(t);
     osc.stop(t + tDur + 0.02);
   }
@@ -143,7 +133,7 @@ function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneM
     g2.gain.setValueAtTime(thump * vol, t);
     g2.gain.exponentialRampToValueAtTime(0.0005, t + 0.11);
     o2.connect(g2);
-    g2.connect(master);
+    g2.connect(out);
     o2.start(t);
     o2.stop(t + 0.13);
   }
@@ -151,30 +141,58 @@ function tak(t, { vol = 1, bp = 1800, q = 1.2, noiseMs = 25, toneHz = 520, toneM
 
 // kind: 'place' | 'discard' | 'draw' | 'meld' | 'select' | 'tick'
 export function playOkeySound(kind, { volume = 1, delay = 0 } = {}) {
-  if (muted || masterVolume <= 0.0001 || !ctx || ctx.state !== 'running' || !noiseBuf) return;
+  if (muted) return;
+  const ctx = getAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+  if (getVolume('master') <= 0.0001 || getVolume('sfx') <= 0.0001) return;
+  const out = getChannel('sfx');
+  if (!out) return;
+  const buf = ensureNoiseBuffer(ctx);
   const t = ctx.currentTime + Math.max(0, delay) + 0.005;
   const v = Math.max(0, Math.min(1.5, volume));
   try {
     switch (kind) {
       case 'place':
-        tak(t, { vol: 0.6 * v, bp: 1700, toneHz: 480, toneVol: 0.10 });
+        tak(ctx, out, buf, t, { vol: 0.6 * v, bp: 1700, toneHz: 480, toneVol: 0.10 });
         break;
       case 'discard':
-        tak(t, { vol: 1.0 * v, bp: 1400, q: 1.0, noiseMs: 34, toneHz: 420, toneMs: 90, toneVol: 0.12, thump: 0.20 });
+        tak(ctx, out, buf, t, {
+          vol: 1.0 * v,
+          bp: 1400,
+          q: 1.0,
+          noiseMs: 34,
+          toneHz: 420,
+          toneMs: 90,
+          toneVol: 0.12,
+          thump: 0.20,
+        });
         break;
       case 'draw':
-        tak(t, { vol: 0.75 * v, bp: 2400, toneHz: 660, toneMs: 70, toneVol: 0.10 });
+        tak(ctx, out, buf, t, { vol: 0.75 * v, bp: 2400, toneHz: 660, toneMs: 70, toneVol: 0.10 });
         break;
       case 'meld':
         for (let i = 0; i < 3; i++) {
-          tak(t + i * 0.06, { vol: 0.7 * v, bp: 1600 + i * 180, toneHz: 500 + i * 40, toneVol: 0.09 });
+          tak(ctx, out, buf, t + i * 0.06, {
+            vol: 0.7 * v,
+            bp: 1600 + i * 180,
+            toneHz: 500 + i * 40,
+            toneVol: 0.09,
+          });
         }
         break;
       case 'select':
-        tak(t, { vol: 0.35 * v, bp: 3000, q: 1.6, noiseMs: 12, toneVol: 0 });
+        tak(ctx, out, buf, t, { vol: 0.35 * v, bp: 3000, q: 1.6, noiseMs: 12, toneVol: 0 });
         break;
       case 'tick':
-        tak(t, { vol: 0.32 * v, bp: 2800, q: 2.2, noiseMs: 10, toneHz: 880, toneMs: 28, toneVol: 0.08 });
+        tak(ctx, out, buf, t, {
+          vol: 0.32 * v,
+          bp: 2800,
+          q: 2.2,
+          noiseMs: 10,
+          toneHz: 880,
+          toneMs: 28,
+          toneVol: 0.08,
+        });
         break;
       default:
         break;

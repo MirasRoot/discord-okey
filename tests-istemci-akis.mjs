@@ -36,6 +36,7 @@ import {
   sortRackAsSeri,
 } from './client/src/okey-ui.js';
 import { isSoftwareRendererName } from './client/src/perf.js';
+import { effectiveGain, volumeToGain } from './client/src/audio-engine.js';
 import {
   DEFAULT_SETTINGS,
   SETTINGS_STORAGE_KEY,
@@ -470,6 +471,9 @@ test('ayarlar okunamazsa veya bozuksa varsayılan değerler döner', () => {
   assert.deepEqual(loadSettings(null), {
     puanGostergesi: false,
     sesSeviyesi: 0.8,
+    muzikSeviyesi: 0.35,
+    muzikAcik: true,
+    efektSeviyesi: 0.8,
     fareHassasiyeti: 1.0,
     kalite: 'otomatik',
     perfKatmani: false,
@@ -503,6 +507,9 @@ test('ayarlar okunamazsa veya bozuksa varsayılan değerler döner', () => {
     {
       puanGostergesi: true,
       sesSeviyesi: 1,
+      muzikSeviyesi: 0.35,
+      muzikAcik: true,
+      efektSeviyesi: 0.8,
       fareHassasiyeti: 0.2,
       kalite: 'otomatik',
       perfKatmani: false,
@@ -537,6 +544,9 @@ test('ayar deposu localStorage yazar ve onChange olayını doğru tetikler', () 
   assert.deepEqual(reloaded, {
     puanGostergesi: true,
     sesSeviyesi: 0.45,
+    muzikSeviyesi: 0.35,
+    muzikAcik: true,
+    efektSeviyesi: 0.8,
     fareHassasiyeti: 1.0,
     kalite: 'dusuk',
     perfKatmani: true,
@@ -1766,6 +1776,104 @@ test('mergeYanciRackSlots: kısa, uzun ve boş/null yuvalar 30 yuvaya normalize 
   assert.equal(emptyOut[15], 11);
   assert.equal(emptyOut[16], 22);
   assert.equal(emptyOut[0], null);
+});
+
+// --- 17) Ses motoru saf yardımcıları ve ses ayarları normalizasyonu (S1) ---
+test('volumeToGain: kuadratik eğri, kıstırma ve geçersiz değerler', () => {
+  assert.equal(volumeToGain(0), 0);
+  assert.equal(volumeToGain(1), 1);
+  assert.equal(volumeToGain(0.5), 0.25);
+  assert.equal(volumeToGain(NaN), 0);
+  assert.equal(volumeToGain(-0.5), 0);
+  assert.equal(volumeToGain(-10), 0);
+  assert.equal(volumeToGain(1.5), 1);
+  assert.equal(volumeToGain(99), 1);
+  assert.equal(volumeToGain(Infinity), 0);
+  assert.equal(volumeToGain(-Infinity), 0);
+  assert.equal(volumeToGain(undefined), 0);
+  assert.equal(volumeToGain('0.5'), 0);
+});
+
+test('effectiveGain: gizli sekme, kapalı kanal ve etkin kazanç hesabı', () => {
+  // Sekme gizliyse her zaman 0
+  assert.equal(effectiveGain({ master: 0.8, kanal: 0.5, enabled: true, hidden: true }), 0);
+  assert.equal(effectiveGain({ master: 1, kanal: 1, enabled: true, hidden: true }), 0);
+
+  // Kanal kapalıysa (ör. müzik kapalı) 0
+  assert.equal(effectiveGain({ master: 1, kanal: 0.35, enabled: false, hidden: false }), 0);
+  assert.equal(effectiveGain({ master: 0.8, kanal: 0.8, enabled: false, hidden: false }), 0);
+
+  // Normal çalışma: volumeToGain(master) * volumeToGain(kanal)
+  assert.equal(effectiveGain({ master: 1, kanal: 0.5, enabled: true, hidden: false }), 0.25);
+  assert.equal(effectiveGain({ master: 0.5, kanal: 0.5, enabled: true, hidden: false }), 0.0625);
+  assert.equal(effectiveGain({ master: 1, kanal: 1, enabled: true, hidden: false }), 1);
+  assert.equal(effectiveGain({ master: NaN, kanal: 0.8, enabled: true, hidden: false }), 0);
+  assert.equal(effectiveGain({ master: 0.8, kanal: -0.2, enabled: true, hidden: false }), 0);
+});
+
+test('ses ayarları normalizasyonu: eski kayıtta yeni alanlar varsayılanla gelir, geçersiz değer kıstırılır', () => {
+  // Eski kayıtta yalnız sesSeviyesi bulunur; yeni alanlar varsayılanla doldurulur, sesSeviyesi korunur
+  const legacyStorage = {
+    getItem(key) {
+      if (key !== SETTINGS_STORAGE_KEY) return null;
+      return JSON.stringify({
+        puanGostergesi: true,
+        sesSeviyesi: 0.6,
+        fareHassasiyeti: 1.25,
+        kalite: 'orta',
+        perfKatmani: false,
+      });
+    },
+  };
+  assert.deepEqual(loadSettings(legacyStorage), {
+    puanGostergesi: true,
+    sesSeviyesi: 0.6,
+    muzikSeviyesi: 0.35,
+    muzikAcik: true,
+    efektSeviyesi: 0.8,
+    fareHassasiyeti: 1.25,
+    kalite: 'orta',
+    perfKatmani: false,
+  });
+
+  // Sınır dışı değerler 0..1 kıstırılır ve 2 ondalığa yuvarlanır; sayı/boolean dışılar varsayılana döner
+  assert.deepEqual(
+    sanitizeSettings({
+      sesSeviyesi: -0.4,
+      muzikSeviyesi: 1.8,
+      muzikAcik: 'hayir',
+      efektSeviyesi: 0.336,
+    }),
+    {
+      puanGostergesi: false,
+      sesSeviyesi: 0,
+      muzikSeviyesi: 1,
+      muzikAcik: true,
+      efektSeviyesi: 0.34,
+      fareHassasiyeti: 1.0,
+      kalite: 'otomatik',
+      perfKatmani: false,
+    }
+  );
+
+  assert.deepEqual(
+    sanitizeSettings({
+      sesSeviyesi: '0.5',
+      muzikSeviyesi: NaN,
+      muzikAcik: false,
+      efektSeviyesi: -3,
+    }),
+    {
+      puanGostergesi: false,
+      sesSeviyesi: 0.8,
+      muzikSeviyesi: 0.35,
+      muzikAcik: false,
+      efektSeviyesi: 0,
+      fareHassasiyeti: 1.0,
+      kalite: 'otomatik',
+      perfKatmani: false,
+    }
+  );
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

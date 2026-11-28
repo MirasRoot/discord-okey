@@ -21,7 +21,8 @@ import {
 } from './okey-tiles.js';
 import { createOkeyUI } from './okey-ui.js';
 import { adjustTableNameplates } from './okey-hud.js';
-import { isSoundMuted, setSoundMuted, setSoundVolume } from './okey-sound.js';
+import { installAudioUnlock } from './audio-engine.js';
+import { isSoundMuted, setSoundMuted } from './okey-sound.js';
 import { createSettingsPanel, settings } from './settings.js';
 import { createTeaFlightManager } from './tea.js';
 import { createUI } from './ui.js';
@@ -168,7 +169,7 @@ let lastViewportH = sceneBoot.lastViewportH;
 let webglContextLost = false;
 let webglRestoreTimer = null;
 
-setSoundVolume(settings.getKey('sesSeviyesi'));
+installAudioUnlock();
 
 function syncRendererViewport(force = false) {
   const vp = getViewportSize();
@@ -828,7 +829,6 @@ const okeyUI = createOkeyUI({
 });
 
 settings.onChange((next, changed) => {
-  if (changed.includes('sesSeviyesi')) setSoundVolume(next.sesSeviyesi);
   if (changed.includes('kalite')) perf.setQuality(next.kalite);
   if (changed.includes('perfKatmani')) perf.setPerfVisible(next.perfKatmani);
   if (changed.includes('puanGostergesi')) okeyUI.setScoreIndicator(next.puanGostergesi);

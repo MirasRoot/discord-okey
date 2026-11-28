@@ -1,5 +1,6 @@
 // İstemci ayarlar deposu (localStorage, try/catch, değişim olayı) + ESC ayarlar paneli.
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
+import { setEnabled, setVolume } from './audio-engine.js';
 import { isSoundMuted, onSoundMuteChange, toggleSoundMuted } from './okey-sound.js';
 
 export const SETTINGS_STORAGE_KEY = 'kahvehane.ayarlar';
@@ -8,6 +9,9 @@ export const QUALITY_OPTIONS = Object.freeze(['otomatik', 'dusuk', 'orta', 'yuks
 export const DEFAULT_SETTINGS = Object.freeze({
   puanGostergesi: false,
   sesSeviyesi: 0.8,
+  muzikSeviyesi: 0.35,
+  muzikAcik: true,
+  efektSeviyesi: 0.8,
   fareHassasiyeti: 1.0,
   kalite: 'otomatik',
   perfKatmani: false,
@@ -34,9 +38,13 @@ function getDefaultStorage() {
   }
 }
 
+function sanitizeUnitVolume(val, fallback) {
+  const num = typeof val === 'number' ? val : NaN;
+  return Number.isFinite(num) ? Math.round(clamp(num, 0, 1) * 100) / 100 : fallback;
+}
+
 export function sanitizeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const ses = typeof src.sesSeviyesi === 'number' ? src.sesSeviyesi : NaN;
   const fare = typeof src.fareHassasiyeti === 'number' ? src.fareHassasiyeti : NaN;
   const kalite = QUALITY_OPTIONS.includes(src.kalite) ? src.kalite : DEFAULT_SETTINGS.kalite;
 
@@ -45,9 +53,10 @@ export function sanitizeSettings(raw) {
       typeof src.puanGostergesi === 'boolean'
         ? src.puanGostergesi
         : DEFAULT_SETTINGS.puanGostergesi,
-    sesSeviyesi: Number.isFinite(ses)
-      ? Math.round(clamp(ses, 0, 1) * 100) / 100
-      : DEFAULT_SETTINGS.sesSeviyesi,
+    sesSeviyesi: sanitizeUnitVolume(src.sesSeviyesi, DEFAULT_SETTINGS.sesSeviyesi),
+    muzikSeviyesi: sanitizeUnitVolume(src.muzikSeviyesi, DEFAULT_SETTINGS.muzikSeviyesi),
+    muzikAcik: typeof src.muzikAcik === 'boolean' ? src.muzikAcik : DEFAULT_SETTINGS.muzikAcik,
+    efektSeviyesi: sanitizeUnitVolume(src.efektSeviyesi, DEFAULT_SETTINGS.efektSeviyesi),
     fareHassasiyeti: Number.isFinite(fare)
       ? Math.round(clamp(fare, 0.2, 3.0) * 100) / 100
       : DEFAULT_SETTINGS.fareHassasiyeti,
@@ -131,7 +140,22 @@ export function createSettingsStore(storage = getDefaultStorage()) {
   return { get, getKey, set, reset, onChange };
 }
 
+export function applyAudioSettings(state) {
+  if (!state || typeof state !== 'object') return;
+  if (typeof state.sesSeviyesi === 'number') setVolume('master', state.sesSeviyesi);
+  if (typeof state.muzikSeviyesi === 'number') setVolume('music', state.muzikSeviyesi);
+  if (typeof state.muzikAcik === 'boolean') setEnabled('music', state.muzikAcik);
+  if (typeof state.efektSeviyesi === 'number') setVolume('sfx', state.efektSeviyesi);
+}
+
 export const settings = createSettingsStore();
+applyAudioSettings(settings.get());
+settings.onChange((next, changed) => {
+  if (changed.includes('sesSeviyesi')) setVolume('master', next.sesSeviyesi);
+  if (changed.includes('muzikSeviyesi')) setVolume('music', next.muzikSeviyesi);
+  if (changed.includes('muzikAcik')) setEnabled('music', next.muzikAcik);
+  if (changed.includes('efektSeviyesi')) setVolume('sfx', next.efektSeviyesi);
+});
 export const getSettings = () => settings.get();
 export const setSetting = (key, value) => settings.set(key, value);
 export const updateSettings = (patch) => settings.set(patch);
@@ -293,6 +317,11 @@ function ensurePanelStyles() {
       align-items: center;
       justify-content: space-between;
       gap: 10px;
+    }
+    .settings-row-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
     }
     .settings-label {
       font-size: 0.86rem;
@@ -482,7 +511,7 @@ export function createSettingsPanel({
   puanRow.appendChild(puanBtn);
   list.appendChild(puanRow);
 
-  // 2) Ses seviyesi
+  // 2) Ses (Ana ses, Müzik, Efektler)
   addGroup('Ses');
   const sesRow = document.createElement('div');
   sesRow.className = 'settings-row settings-row-col';
@@ -491,7 +520,7 @@ export function createSettingsPanel({
   const sesLabel = document.createElement('label');
   sesLabel.className = 'settings-label';
   sesLabel.htmlFor = 'settings-ses-range';
-  sesLabel.textContent = 'Ses seviyesi';
+  sesLabel.textContent = 'Ana ses';
   const sesVal = document.createElement('span');
   sesVal.className = 'settings-val';
   sesHead.appendChild(sesLabel);
@@ -505,19 +534,63 @@ export function createSettingsPanel({
   sesRange.step = '5';
   sesRange.addEventListener('input', () => {
     const vol = Math.round(Number(sesRange.value)) / 100;
-    onVolumeInput?.(vol);
     store.set('sesSeviyesi', vol);
   });
   sesRow.appendChild(sesHead);
   sesRow.appendChild(sesRange);
   list.appendChild(sesRow);
 
-  // 2b) Taş sesleri aç/kapa (üst levhadaki hoparlör ikonuyla aynı tercih)
-  const muteRow = document.createElement('div');
-  muteRow.className = 'settings-row';
-  const muteLabel = document.createElement('span');
-  muteLabel.className = 'settings-label';
-  muteLabel.textContent = 'Taş sesleri';
+  // 2b) Müzik kaydırıcı + aç/kapa
+  const muzikRow = document.createElement('div');
+  muzikRow.className = 'settings-row settings-row-col';
+  const muzikHead = document.createElement('div');
+  muzikHead.className = 'settings-row-head';
+  const muzikLabel = document.createElement('label');
+  muzikLabel.className = 'settings-label';
+  muzikLabel.htmlFor = 'settings-muzik-range';
+  muzikLabel.textContent = 'Müzik';
+  const muzikActions = document.createElement('div');
+  muzikActions.className = 'settings-row-actions';
+  const muzikVal = document.createElement('span');
+  muzikVal.className = 'settings-val';
+  const muzikBtn = document.createElement('button');
+  muzikBtn.type = 'button';
+  muzikBtn.className = 'okey-btn settings-toggle';
+  muzikBtn.addEventListener('click', () => {
+    store.set('muzikAcik', !store.getKey('muzikAcik'));
+  });
+  muzikActions.appendChild(muzikVal);
+  muzikActions.appendChild(muzikBtn);
+  muzikHead.appendChild(muzikLabel);
+  muzikHead.appendChild(muzikActions);
+  const muzikRange = document.createElement('input');
+  muzikRange.id = 'settings-muzik-range';
+  muzikRange.type = 'range';
+  muzikRange.className = 'settings-range';
+  muzikRange.min = '0';
+  muzikRange.max = '100';
+  muzikRange.step = '5';
+  muzikRange.addEventListener('input', () => {
+    const vol = Math.round(Number(muzikRange.value)) / 100;
+    store.set('muzikSeviyesi', vol);
+  });
+  muzikRow.appendChild(muzikHead);
+  muzikRow.appendChild(muzikRange);
+  list.appendChild(muzikRow);
+
+  // 2c) Efektler kaydırıcı + sessize alma düğmesi (üst levhadaki hoparlör ikonuyla aynı tercih)
+  const efektRow = document.createElement('div');
+  efektRow.className = 'settings-row settings-row-col';
+  const efektHead = document.createElement('div');
+  efektHead.className = 'settings-row-head';
+  const efektLabel = document.createElement('label');
+  efektLabel.className = 'settings-label';
+  efektLabel.htmlFor = 'settings-efekt-range';
+  efektLabel.textContent = 'Efektler';
+  const efektActions = document.createElement('div');
+  efektActions.className = 'settings-row-actions';
+  const efektVal = document.createElement('span');
+  efektVal.className = 'settings-val';
   const muteBtn = document.createElement('button');
   muteBtn.type = 'button';
   muteBtn.className = 'okey-btn settings-toggle';
@@ -525,9 +598,25 @@ export function createSettingsPanel({
     toggleSoundMuted();
     sync();
   });
-  muteRow.appendChild(muteLabel);
-  muteRow.appendChild(muteBtn);
-  list.appendChild(muteRow);
+  efektActions.appendChild(efektVal);
+  efektActions.appendChild(muteBtn);
+  efektHead.appendChild(efektLabel);
+  efektHead.appendChild(efektActions);
+  const efektRange = document.createElement('input');
+  efektRange.id = 'settings-efekt-range';
+  efektRange.type = 'range';
+  efektRange.className = 'settings-range';
+  efektRange.min = '0';
+  efektRange.max = '100';
+  efektRange.step = '5';
+  efektRange.addEventListener('input', () => {
+    const vol = Math.round(Number(efektRange.value)) / 100;
+    onVolumeInput?.(vol);
+    store.set('efektSeviyesi', vol);
+  });
+  efektRow.appendChild(efektHead);
+  efektRow.appendChild(efektRange);
+  list.appendChild(efektRow);
 
   // 3) Fare hassasiyeti
   addGroup('Kontrol');
@@ -736,14 +825,25 @@ export function createSettingsPanel({
     puanBtn.className = cur.puanGostergesi ? 'okey-btn settings-toggle on' : 'okey-btn settings-toggle';
     puanBtn.setAttribute('aria-pressed', cur.puanGostergesi ? 'true' : 'false');
 
+    const pct = Math.round(cur.sesSeviyesi * 100);
+    sesRange.value = String(pct);
+    sesVal.textContent = `${pct}%`;
+
+    const muzikPct = Math.round(cur.muzikSeviyesi * 100);
+    muzikRange.value = String(muzikPct);
+    muzikVal.textContent = `${muzikPct}%`;
+    muzikBtn.textContent = cur.muzikAcik ? 'Açık' : 'Kapalı';
+    muzikBtn.className = cur.muzikAcik ? 'okey-btn settings-toggle on' : 'okey-btn settings-toggle';
+    muzikBtn.setAttribute('aria-pressed', cur.muzikAcik ? 'true' : 'false');
+
+    const efektPct = Math.round(cur.efektSeviyesi * 100);
+    efektRange.value = String(efektPct);
+    efektVal.textContent = `${efektPct}%`;
+
     const muted = isSoundMuted();
     muteBtn.textContent = muted ? 'Kapalı' : 'Açık';
     muteBtn.className = muted ? 'okey-btn settings-toggle' : 'okey-btn settings-toggle on';
     muteBtn.setAttribute('aria-pressed', muted ? 'false' : 'true');
-
-    const pct = Math.round(cur.sesSeviyesi * 100);
-    sesRange.value = String(pct);
-    sesVal.textContent = `${pct}%`;
 
     fareRange.value = String(cur.fareHassasiyeti);
     fareVal.textContent = `${cur.fareHassasiyeti.toFixed(2)}x`;
