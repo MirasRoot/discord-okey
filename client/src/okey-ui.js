@@ -1044,6 +1044,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
   }
 
   function openConfirmModal(title, message, confirmLabel, onConfirm) {
+    hud.closeRulesPanel();
     modalKind = 'confirm';
     pendingModalConfirm = onConfirm;
     modalEl.replaceChildren();
@@ -1089,6 +1090,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
   }
 
   function openBrokenSummaryModal(message, defter, isTakimli) {
+    hud.closeRulesPanel();
     modalKind = 'broken';
     pendingModalConfirm = null;
     modalEl.replaceChildren();
@@ -1963,6 +1965,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     return {
       tableId: ts.id,
       takimli: isTakimli,
+      elSayisi: defter && Number.isInteger(defter.el_sayisi) ? defter.el_sayisi : null,
       selectedTakimli: Boolean(ts.selectedTakimli),
       version: ts.vmVersion,
       handKey: active ? ts.activeHandKey : '',
@@ -2291,7 +2294,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
   }
 
   function handleShortcut(code) {
-    if (hasOpenModal() || isEditableElementFocused()) return false;
+    if (hasOpenModal() || hud.isRulesPanelOpen() || isEditableElementFocused()) return false;
     // Enter odaktaki düğmenin kendi tıklamasını ezmesin
     if (
       (code === 'Enter' || code === 'NumpadEnter') &&
@@ -2807,6 +2810,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     lastScorebookSig = '';
     clearPendingMeldTimers();
     closeModal();
+    hud.closeRulesPanel();
     for (let ti = 0; ti < tables.length; ti++) {
       tables[ti].lobbySeats = [null, null, null, null];
       tables[ti].yanci = null;
@@ -2884,6 +2888,8 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     isOpen,
     hasOpenModal,
     closeModal,
+    isRulesPanelOpen: () => hud.isRulesPanelOpen(),
+    closeRulesPanel: () => hud.closeRulesPanel(),
     requestStand,
     requestSync,
   };

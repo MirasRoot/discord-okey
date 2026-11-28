@@ -43,6 +43,7 @@ import { LOUNGE_SEATS, OKEY_TABLES } from './client/src/constants.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
 import { makeTileable } from './client/src/world-textures.js';
+import { buildTableRules } from './client/src/okey-kurallar.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -1607,6 +1608,61 @@ test('makeTileable: düz renkli görüntü işlem sonrası değişmeden kalır',
       assert.ok(diff <= 2, `düz renkte piksel sapması fazla (indeks ${i}): ${diff}`);
     }
   }
+});
+
+// --- 15) Kurallar paneli içerik üreticisi (buildTableRules) ---
+test('buildTableRules: takımsız ve takımlı mod satırını ve bölümleri doğru üretir', () => {
+  const solo = buildTableRules({ takimli: false, elSayisi: 5 });
+  assert.equal(solo.modLine, 'Takımsız · 5 el');
+  assert.ok(Array.isArray(solo.sections) && solo.sections.length > 0);
+  assert.equal(
+    solo.sections.some((s) => s.baslik === 'Takım'),
+    false
+  );
+  for (const sec of solo.sections) {
+    assert.equal(typeof sec.baslik, 'string');
+    assert.ok(sec.baslik.length > 0);
+    assert.ok(Array.isArray(sec.maddeler) && sec.maddeler.length > 0);
+    for (const m of sec.maddeler) {
+      assert.equal(typeof m, 'string');
+      assert.ok(m.trim().length > 0);
+    }
+  }
+
+  const team = buildTableRules({ takimli: true, elSayisi: 7 });
+  assert.equal(team.modLine, 'Takımlı · 7 el');
+  const teamSec = team.sections.find((s) => s.baslik === 'Takım');
+  assert.ok(teamSec && teamSec.maddeler.length > 0);
+  const teamText = teamSec.maddeler.join(' ');
+  assert.ok(teamText.includes('eşin dizisine işlenmez'));
+  assert.ok(teamText.includes('eşe ceza yazılmaz'));
+  assert.ok(teamText.includes('el cezası silinir'));
+
+  // Geçersiz/eksik el sayısında yalnız mod etiketi üretilir
+  assert.equal(buildTableRules().modLine, 'Takımsız');
+  assert.equal(buildTableRules({ takimli: true, elSayisi: null }).modLine, 'Takımlı');
+  assert.equal(buildTableRules({ takimli: false, elSayisi: 0 }).modLine, 'Takımsız');
+  assert.equal(buildTableRules({ takimli: false, elSayisi: -3 }).modLine, 'Takımsız');
+
+  // Dönen kopyalar değiştirilse de kaynak liste etkilenmez
+  const prevLen = solo.sections[0].maddeler.length;
+  solo.sections[0].maddeler.push('deneme');
+  assert.equal(buildTableRules({ takimli: false, elSayisi: 5 }).sections[0].maddeler.length, prevLen);
+
+  // Kural doğrulaması: okey alma, süre, puanlama değerleri mevcut ve el tutma yok
+  const allText = solo.sections.flatMap((s) => s.maddeler).join('\n');
+  assert.ok(allText.includes("4'lü perden eksik renkle"));
+  assert.ok(allText.includes('elde tek taş varken alınamaz'));
+  assert.ok(allText.includes('45 sn'));
+  assert.ok(allText.includes('+5 sn'));
+  assert.ok(allText.includes('+10 sn'));
+  assert.ok(allText.includes('+202'));
+  assert.ok(allText.includes('ikinci ardışık süre aşımında'));
+  assert.ok(allText.includes('−101'));
+  assert.ok(allText.includes('−202'));
+  assert.ok(allText.includes('−404'));
+  assert.ok(allText.includes('808'));
+  assert.equal(allText.includes('Okey:'), false);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
