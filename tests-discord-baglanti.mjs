@@ -276,7 +276,7 @@ test('getDiscordErrorMessage: bilinmeyen veya düz hatalarda güvenli varsayıla
   }
 });
 
-test('initDiscordSdkWithRetry: başarısız denemede önceki SDK message dinleyicisi ve olay yayıcısı sökülür, close() çağrılmaz', async () => {
+test('initDiscordSdkWithRetry: başarısız deneme sonrası gelen gecikmeli READY eski SDK dinleyicisini tetiklemez, close() çağrılmaz', async () => {
   const hadWindow = 'window' in globalThis;
   const origWindow = globalThis.window;
   const messageListeners = new Set();
@@ -287,38 +287,108 @@ test('initDiscordSdkWithRetry: başarısız denemede önceki SDK message dinleyi
     removeEventListener(type, fn) {
       if (type === 'message') messageListeners.delete(fn);
     },
+    dispatchMessage(event) {
+      for (const listener of [...messageListeners]) {
+        listener(event);
+      }
+    },
   };
 
   let closeCalled = 0;
   let busCleared = 0;
+  let onRetrySnapshot = null;
   const sdks = [];
+
+  function createEventBus() {
+    const listeners = new Map();
+    return {
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, new Set());
+        listeners.get(event).add(fn);
+      },
+      emit(event, payload) {
+        const set = listeners.get(event);
+        if (!set) return;
+        for (const fn of [...set]) {
+          fn(payload);
+        }
+      },
+      removeAllListeners() {
+        busCleared += 1;
+        listeners.clear();
+      },
+      listenerCount(event) {
+        return listeners.get(event)?.size ?? 0;
+      },
+    };
+  }
 
   try {
     const result = await initDiscordSdkWithRetry({
       createSdk: () => {
         const idx = sdks.length + 1;
-        const handleMessage = () => {};
+        const eventBus = createEventBus();
+        let handleMessageCalls = 0;
+        let readyEventCalls = 0;
+        let readyResolved = false;
+
+        const handleMessage = (ev) => {
+          handleMessageCalls += 1;
+          if (ev?.data?.evt === 'READY') {
+            eventBus.emit('READY', ev.data);
+          }
+        };
         globalThis.window.addEventListener('message', handleMessage);
+
         const pendingCommands = new Map([['nonce-1', { resolve() {}, reject() {} }]]);
         const sdk = {
           id: `sdk-${idx}`,
           handleMessage,
           pendingCommands,
-          eventBus: {
-            removeAllListeners() {
-              busCleared += 1;
-            },
+          eventBus,
+          get handleMessageCalls() {
+            return handleMessageCalls;
+          },
+          get readyEventCalls() {
+            return readyEventCalls;
+          },
+          get readyResolved() {
+            return readyResolved;
           },
           close() {
             closeCalled += 1;
           },
-          ready: () => (idx === 1 ? new Promise(() => {}) : Promise.resolve()),
+          ready() {
+            const p = new Promise((resolve) => {
+              eventBus.on('READY', () => {
+                readyEventCalls += 1;
+                readyResolved = true;
+                resolve();
+              });
+            });
+            if (idx === 2) {
+              queueMicrotask(() => {
+                globalThis.window.dispatchMessage({ data: { evt: 'READY', attempt: 2 } });
+              });
+            }
+            return p;
+          },
         };
         sdks.push(sdk);
         return sdk;
       },
       timeoutMs: 20,
       maxAttempts: 2,
+      onRetry: () => {
+        // İlk deneme başarısız olduktan hemen sonra gelen gecikmeli READY (hem window hem eventBus üzerinden)
+        globalThis.window.dispatchMessage({ data: { evt: 'READY', attempt: 1, delayed: true } });
+        sdks[0].eventBus.emit('READY', { evt: 'READY', attempt: 1, delayed: true });
+        onRetrySnapshot = {
+          handleMessageCalls: sdks[0].handleMessageCalls,
+          readyEventCalls: sdks[0].readyEventCalls,
+          readyResolved: sdks[0].readyResolved,
+        };
+      },
     });
 
     assert.equal(sdks.length, 2);
@@ -329,6 +399,32 @@ test('initDiscordSdkWithRetry: başarısız denemede önceki SDK message dinleyi
     assert.equal(sdks[1].pendingCommands.size, 1);
     assert.equal(messageListeners.has(sdks[0].handleMessage), false);
     assert.equal(messageListeners.has(sdks[1].handleMessage), true);
+
+    // Başarısız ilk denemeden hemen sonra gelen gecikmeli READY eski SDK'yı tetiklememiş olmalı
+    assert.deepEqual(onRetrySnapshot, {
+      handleMessageCalls: 0,
+      readyEventCalls: 0,
+      readyResolved: false,
+    });
+    assert.equal(sdks[0].handleMessageCalls, 0);
+    assert.equal(sdks[0].readyEventCalls, 0);
+    assert.equal(sdks[0].readyResolved, false);
+    assert.equal(sdks[0].eventBus.listenerCount('READY'), 0);
+    assert.equal(sdks[1].handleMessageCalls, 1);
+    assert.equal(sdks[1].readyEventCalls, 1);
+    assert.equal(sdks[1].readyResolved, true);
+    assert.equal(sdks[1].eventBus.listenerCount('READY'), 1);
+
+    // İkinci deneme tamamlandıktan sonra gelen ek gecikmeli READY de eski SDK'yı tetiklemez
+    globalThis.window.dispatchMessage({ data: { evt: 'READY', attempt: 1, delayed: true } });
+    sdks[0].eventBus.emit('READY', { evt: 'READY', attempt: 1, delayed: true });
+    await Promise.resolve();
+
+    assert.equal(sdks[0].handleMessageCalls, 0);
+    assert.equal(sdks[0].readyEventCalls, 0);
+    assert.equal(sdks[0].readyResolved, false);
+    assert.equal(sdks[1].handleMessageCalls, 2);
+    assert.equal(sdks[1].readyEventCalls, 2);
   } finally {
     if (hadWindow) globalThis.window = origWindow;
     else delete globalThis.window;

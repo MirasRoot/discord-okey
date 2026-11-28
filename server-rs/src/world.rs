@@ -3752,23 +3752,9 @@ fn resolve_punch_push(
 }
 
 fn resolve_box(rx: &mut f64, rz: &mut f64, b: StaticBox) {
-    let closest_x = (*rx).clamp(b.x - b.half_w, b.x + b.half_w);
-    let closest_z = (*rz).clamp(b.z - b.half_d, b.z + b.half_d);
-    let dx = *rx - closest_x;
-    let dz = *rz - closest_z;
-    let dist_sq = dx * dx + dz * dz;
-
-    if dist_sq < PLAYER_RADIUS * PLAYER_RADIUS {
-        if dist_sq > 1e-6 {
-            let dist = dist_sq.sqrt();
-            let push = PLAYER_RADIUS - dist;
-            *rx += (dx / dist) * push;
-            *rz += (dz / dist) * push;
-        } else {
-            // Tam kutu içindeyse harita sınırını koruyan en yakın dış kenara it
-            eject_from_expanded_box(rx, rz, b);
-        }
-    }
+    // İstemcideki ejectFromExpandedBox ile tutarlı: radyal itme MAP_LIMIT'i aşacaksa
+    // harita sınırları içinde kalan en yakın dış kenara çıkar.
+    eject_from_expanded_box(rx, rz, b);
 }
 
 fn resolve_boxes_and_clamp(tables: &[OkeyTable], x: f64, z: f64) -> (f64, f64) {
@@ -7191,5 +7177,73 @@ mod tests {
         let (mx2, mz2) = resolve_boxes_and_clamp(&world.tables, 2.35, -17.3);
         assert_outside_all_boxes_and_in_bounds(&world, mx2, mz2, "semaver köşesi clamp");
         assert!(mx2 >= semaver_east_x - 1e-9);
+    }
+
+    #[test]
+    fn resolve_box_duvar_dibindeki_sentetik_kutuda_sinir_disina_cikmaz() {
+        // Doğu duvarı dibine yakın sentetik kutu: x ∈ [16.2, 16.8], z ∈ [-1.0, 1.0].
+        // Genişletilmiş doğu yüzü 16.8 + PLAYER_RADIUS (17.22) > MAP_LIMIT (17.0).
+        let east_wall_box = StaticBox {
+            x: 16.5,
+            z: 0.0,
+            half_w: 0.3,
+            half_d: 1.0,
+        };
+
+        // 1) Kutu çekirdeği dışında ama doğu yüzüne yakın nokta: radyal itme MAP_LIMIT'i
+        // aşacağı için sınır içindeki en yakın dış kenara (batı yüzü: 16.2 - PLAYER_RADIUS) çıkar.
+        let mut rx = 16.9;
+        let mut rz = 0.0;
+        resolve_box(&mut rx, &mut rz, east_wall_box);
+        assert!(
+            (-MAP_LIMIT..=MAP_LIMIT).contains(&rx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&rz),
+            "radyal itme MAP_LIMIT dışına çıkmamalı: ({rx}, {rz})"
+        );
+        assert!(
+            !is_inside_expanded_box(rx, rz, east_wall_box),
+            "itilen konum genişletilmiş kutunun dışında kalmalı: ({rx}, {rz})"
+        );
+        let expected_west_x = east_wall_box.x - east_wall_box.half_w - PLAYER_RADIUS;
+        assert!((rx - expected_west_x).abs() < 1e-9);
+        assert!((rz - 0.0).abs() < 1e-9);
+
+        // 2) Aynı kutunun duvar tarafındaki köşesi: çapraz radyal itme de MAP_LIMIT'i aşar;
+        // en yakın geçerli dış kenar (güney yüzü: 1.0 + PLAYER_RADIUS) seçilir.
+        let mut cx = 16.9;
+        let mut cz = 1.1;
+        resolve_box(&mut cx, &mut cz, east_wall_box);
+        assert!(
+            (-MAP_LIMIT..=MAP_LIMIT).contains(&cx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&cz),
+            "köşe itmesi MAP_LIMIT dışına çıkmamalı: ({cx}, {cz})"
+        );
+        assert!(
+            !is_inside_expanded_box(cx, cz, east_wall_box),
+            "köşe itmesi sonucu kutu dışında kalmalı: ({cx}, {cz})"
+        );
+        let expected_south_z = east_wall_box.z + east_wall_box.half_d + PLAYER_RADIUS;
+        assert!((cx - 16.9).abs() < 1e-9);
+        assert!((cz - expected_south_z).abs() < 1e-9);
+
+        // 3) Negatif sınır (-MAP_LIMIT) dibine yakın sentetik kutu: z ∈ [-16.9, -16.3]
+        let north_wall_box = StaticBox {
+            x: 0.0,
+            z: -16.6,
+            half_w: 1.0,
+            half_d: 0.3,
+        };
+        let mut nx = 0.0;
+        let mut nz = -16.95;
+        resolve_box(&mut nx, &mut nz, north_wall_box);
+        assert!(
+            (-MAP_LIMIT..=MAP_LIMIT).contains(&nx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&nz),
+            "kuzey duvarı dibinde itme -MAP_LIMIT dışına çıkmamalı: ({nx}, {nz})"
+        );
+        assert!(
+            !is_inside_expanded_box(nx, nz, north_wall_box),
+            "kuzey duvarı dibinde konum kutu dışında kalmalı: ({nx}, {nz})"
+        );
+        let expected_front_z = north_wall_box.z + north_wall_box.half_d + PLAYER_RADIUS;
+        assert!((nx - 0.0).abs() < 1e-9);
+        assert!((nz - expected_front_z).abs() < 1e-9);
     }
 }
