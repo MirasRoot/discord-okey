@@ -3418,3 +3418,69 @@ fn test_17_okey_al_cift_soldan_alinan_ve_takimli_es_yasagi() {
     )));
     tas_korunumu_dogrula(&tel);
 }
+
+#[test]
+fn test_17_okey_al_son_tasla_alinamaz() {
+    // Elde tek taş varken okey alınamaz (son taşla okeyi alıp okeyle bitirmenin dayanağı yok, Miraç 11-28)
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let okey = h.al_normal(Renk::Sari, 2);
+    let kirmizi_8a = h.al_normal(Renk::Kirmizi, 8);
+    let kirmizi_8b = h.al_normal(Renk::Kirmizi, 8);
+    let ciftler = vec![
+        vec![h.al_normal(Renk::Mavi, 3), h.al_normal(Renk::Mavi, 3)],
+        vec![h.al_normal(Renk::Mavi, 4), h.al_normal(Renk::Mavi, 4)],
+        vec![h.al_normal(Renk::Siyah, 5), h.al_normal(Renk::Siyah, 5)],
+        vec![h.al_normal(Renk::Siyah, 6), h.al_normal(Renk::Siyah, 6)],
+        vec![okey, kirmizi_8a],
+    ];
+    let mut el1 = Vec::new();
+    for c in &ciftler {
+        el1.extend_from_slice(c);
+    }
+    el1.push(kirmizi_8b);
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![h.al_normal(Renk::Siyah, 2)],
+            el1,
+            vec![h.al_normal(Renk::Siyah, 3)],
+            vec![h.al_normal(Renk::Siyah, 4)],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: ciftler.iter().map(|c| idleri(c)).collect(),
+        },
+    )
+    .unwrap();
+    assert_eq!(el.eller()[1].len(), 1);
+    let okeyli = el
+        .masa_dizileri()
+        .iter()
+        .position(|md| md.taslar.iter().any(|ft| ft.id == okey.id))
+        .expect("okeyli çift masada");
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: okeyli,
+                tas: kirmizi_8b.id,
+            },
+        ),
+        Err(KuralHatasi::AtilacakTasKalmadi)
+    );
+    assert_eq!(el.eller()[1].len(), 1);
+    assert!(el.masa_dizileri()[okeyli].taslar.iter().any(|ft| ft.id == okey.id));
+    tas_korunumu_dogrula(&el);
+}

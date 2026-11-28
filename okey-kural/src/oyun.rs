@@ -1324,12 +1324,16 @@ impl El {
         let ft = self
             .elde_bul(oyuncu, tas_id)
             .ok_or(KuralHatasi::TasEldeYok(tas_id))?;
+        // Elde tek taş varken okey alınamaz (işlemedeki gibi atacak taş kalmalı): son taşla okeyi
+        // alıp okeyle bitirmenin kural dayanağı yok (Miraç, 11-28).
+        if self.eller[oyuncu].len() <= 1 {
+            return Err(KuralHatasi::AtilacakTasKalmadi);
+        }
 
         let (okey_pos, yeni_dizi, tas_degeri) =
             self.masa_dizileri[masa_dizi].okey_almayi_degerlendir(ft.tas, self.okey)?;
 
         // Doğrulama geçti: gerçek taşı okeyin yerine koy, okeyi oyuncunun eline al.
-        // El boyutu değişmediği için son taşla bile okey alınıp elde kalan okey atılabilir.
         self.elden_cikar(oyuncu, tas_id);
         let alinan_okey =
             std::mem::replace(&mut self.masa_dizileri[masa_dizi].taslar[okey_pos], ft);
