@@ -629,10 +629,11 @@ const TABLE_PEER_SIDE_OPACITY = 0.3;
 const TABLE_PEER_ACROSS_OPACITY = 0.6;
 
 // İzleyen koltuğa göre aynı masadaki başka oyuncunun avatar opaklığı (masada değilse 1)
-function tablePeerOpacity(p, viewTable, viewSeat) {
+function tablePeerOpacity(p, viewTable, viewSeat, viewerIsYanci = false) {
   if (viewTable === null || !p || !Number.isInteger(p.seat) || p.tableId !== viewTable) return 1;
   const rel = (p.seat - viewSeat + 4) % 4;
-  if (rel === 0) return 1;
+  // Yancı, izlediği oyuncunun omzundan bakar: o oyuncu ıstakanın önüne girmesin diye hafif soluk
+  if (rel === 0) return viewerIsYanci ? TABLE_PEER_ACROSS_OPACITY : 1;
   return rel === 2 ? TABLE_PEER_ACROSS_OPACITY : TABLE_PEER_SIDE_OPACITY;
 }
 
@@ -1974,12 +1975,14 @@ function animate(now) {
   // Masada oturan/izleyen için aynı masadaki diğer avatarlar soluklaşır (UI-2)
   let peerViewTable = null;
   let peerViewSeat = 0;
+  let peerViewerIsYanci = false;
   if (me && me.salon === null && me.seat !== null && Number.isInteger(me.tableId)) {
     peerViewTable = me.tableId;
     peerViewSeat = me.seat;
   } else if (me && me.salon === null && me.yanci !== null && Number.isInteger(me.yanciTableId)) {
     peerViewTable = me.yanciTableId;
     peerViewSeat = me.yanci;
+    peerViewerIsYanci = true;
   }
 
   // Tüm oyuncuların konum, zaman damgalı ara değerleme ve prosedürel animasyonlarını güncelle
@@ -1998,7 +2001,7 @@ function animate(now) {
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
     if (p.id !== myId) {
-      p.avatar.setVisibility(true, tablePeerOpacity(p, peerViewTable, peerViewSeat));
+      p.avatar.setVisibility(true, tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci));
     }
     p.avatar.update(dt, p.anim, p.speed);
   }

@@ -127,7 +127,9 @@ export function getSeatedCameraPose(
   viewportH = 0
 ) {
   const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
-  const k = Math.min(SEAT_CAM_MAX_K, Math.max(1, SEAT_CAM_RACK_SPAN / (a * SEAT_CAM_MAX_RACK_FRAC)));
+  // Dikey (portre) pencerede üst sınır en-boy oranıyla büyür ki ıstaka kenarlardan taşmasın
+  const maxK = a < 1 ? Math.min(4, SEAT_CAM_MAX_K / a) : SEAT_CAM_MAX_K;
+  const k = Math.min(maxK, Math.max(1, SEAT_CAM_RACK_SPAN / (a * SEAT_CAM_MAX_RACK_FRAC)));
   const camY = SEAT_CAM_ANCHOR_Y + SEAT_CAM_OFF_Y * k;
   const camZ = RACK_CENTER_Z + SEAT_CAM_OFF_Z * k;
   // Bakış eğimi: ıstakanın ön alt kenarı ekranın (1 - pay) yüksekliğine otursun
@@ -375,11 +377,6 @@ function drawCell(ctx, cell, bump) {
     const label = String(sayi);
     ctx.font = `bold ${sayi >= 10 ? 98 : 116}px Georgia, "Times New Roman", serif`;
     const baseY = y + 112;
-    if (!bump) {
-      // Oyma hissi: üst-sol iç kenarda koyu gölge, sonra asıl renk
-      ctx.fillStyle = COLOR_EDGE[renk];
-      ctx.fillText(label, cx - 1.4, baseY - 1.4, CELL_W - 6);
-    }
     ctx.fillStyle = col;
     ctx.fillText(label, cx, baseY, CELL_W - 6);
     if (!bump) {

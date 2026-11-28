@@ -2350,6 +2350,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   // yan koltuk adları kenarda kesilmez ("an 21", "Bot-V" sorunu). Ayakta eski baş üstü konuma döner.
   // Her karede 3-4 sprite için birkaç matris çarpımı; yeni nesne yok.
   let platesCompact = false;
+  // Plaka boyutu için görünüm yüksekliği: her karede DOM okumamak için yalnız en-boy değişince güncellenir
+  let plateViewH = 600;
+  let plateViewAspect = 0;
   function layoutSeatPlates(compact) {
     if (!compact) {
       if (platesCompact) {
@@ -2362,7 +2365,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       return;
     }
     platesCompact = true;
-    const viewH = Math.max(240, (domElement && domElement.clientHeight) || 600);
+    if (camera.aspect !== plateViewAspect) {
+      plateViewAspect = camera.aspect;
+      plateViewH = (domElement && domElement.clientHeight) || 600;
+    }
+    const viewH = Math.max(240, plateViewH);
     const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
     const aspect = camera.aspect > 0 ? camera.aspect : 16 / 9;
     // Plaka ekran genişliği (px): 625 px yükseklikte ~170 px (ad ~14 px), küçük pencerede 130 px altına inmez
