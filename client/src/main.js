@@ -4,7 +4,7 @@ import { createAvatar } from './avatar.js';
 import { createCameraControls } from './camera-controls.js';
 import { INTERACT, LOUNGE_SEATS, MAP_LIMIT, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
-import { createTargetHighlight, pickCrosshairTarget } from './hedef.js';
+import { createTargetHighlight, pickCrosshairTarget, pickProximitySeat } from './hedef.js';
 import { createIkram } from './ikram.js';
 import { createRemoteInterp, lerpAngle } from './interp.js';
 import { createNetClient } from './net.js';
@@ -386,6 +386,27 @@ function updatePingLoop(now) {
 // Mevcut crosshair etkileşim hedefi (ayaktayken her karede güncellenir)
 let aimedTarget = null;
 const aimRayDir = new THREE.Vector3();
+
+// Ayaktaki WASD kontrol ipucu yalnız bir kez gösterilir
+const STANDING_HINT_STORAGE_KEY = 'kahvehane.kontrolIpucu';
+let standingHintDone = false;
+try {
+  standingHintDone = localStorage.getItem(STANDING_HINT_STORAGE_KEY) === '1';
+} catch {
+  standingHintDone = false;
+}
+let standingHintJoinedAt = null;
+let standingWalkAccumSec = 0;
+
+function markStandingHintDone() {
+  if (standingHintDone) return;
+  standingHintDone = true;
+  try {
+    localStorage.setItem(STANDING_HINT_STORAGE_KEY, '1');
+  } catch {
+    // Depolama yazılamazsa yok say
+  }
+}
 
 // --- Kamera ve Giriş Kontrolleri ---
 const inDiscord = isInDiscord();
@@ -1035,6 +1056,9 @@ function handleServerMessage(msg) {
   if (msg.t === 'welcome') {
     const isResume = msg.resumed === true;
     joined = true;
+    if (standingHintJoinedAt === null) {
+      standingHintJoinedAt = performance.now();
+    }
     ui.hideLoginOverlay();
     resetLastSentMove();
     pendingPingId = null;
@@ -1165,6 +1189,7 @@ function handleServerMessage(msg) {
           if (me.seat !== null || me.salon !== null || me.yanci !== null) {
             me.ry = sp.ry;
             me.anim = 'sit';
+            markStandingHintDone();
           } else {
             me.anim = 'idle';
             resetLastSentMove();
@@ -1403,6 +1428,18 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (
+    me.seat !== null &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !(ikram && ikram.isOpen()) &&
+    okeyUI.handleShortcut(e.code)
+  ) {
+    e.preventDefault();
+    return;
+  }
+
   if (e.code === 'KeyQ') {
     if (okeyUI.hasOpenModal()) {
       return;
@@ -1525,6 +1562,12 @@ function updateLocalMovement(me, dt, now) {
     me.ry = lerpAngle(me.ry, targetYaw, 1 - Math.exp(-15 * dt));
     me.anim = 'walk';
     me.speed = moveSpeed;
+    if (!standingHintDone && isPlayerStanding(me)) {
+      standingWalkAccumSec += dt;
+      if (standingWalkAccumSec >= 1.5) {
+        markStandingHintDone();
+      }
+    }
   } else {
     me.anim = 'idle';
     me.speed = 0;
@@ -1598,6 +1641,17 @@ function updateInteractions(me) {
     }
   }
 
+  if (!standingHintDone) {
+    if (
+      me.seat !== null ||
+      me.salon !== null ||
+      me.yanci !== null ||
+      (standingHintJoinedAt !== null && performance.now() - standingHintJoinedAt >= 12000)
+    ) {
+      markStandingHintDone();
+    }
+  }
+
   const standing = isPlayerStanding(me);
   const settingsOpen = Boolean(settingsPanel && settingsPanel.isOpen());
   if (standing && !settingsOpen) {
@@ -1615,6 +1669,15 @@ function updateInteractions(me) {
       hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
       isGameFinished: (ti) => okeyUI.isGameFinished(ti),
     });
+    if (!aimedTarget) {
+      aimedTarget = pickProximitySeat({
+        me,
+        tables: OKEY_TABLES,
+        tableSeatsOccupied,
+        loungeSeats: LOUNGE_SEATS,
+        loungeOccupied,
+      });
+    }
   }
 
   const aimedPlayerId =
@@ -1671,10 +1734,10 @@ function updateInteractions(me) {
     } else if (aimedTarget.kind === 'player') {
       ui.setHint(aimedTarget.canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);
     } else {
-      ui.setHint(cameraControls.getStandingHint(), true);
+      ui.setHint(standingHintDone ? '' : cameraControls.getStandingHint(), !standingHintDone);
     }
   } else {
-    ui.setHint(cameraControls.getStandingHint(), true);
+    ui.setHint(standingHintDone ? '' : cameraControls.getStandingHint(), !standingHintDone);
   }
 }
 

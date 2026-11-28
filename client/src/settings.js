@@ -558,6 +558,20 @@ export function createSettingsPanel({
   fareRow.appendChild(fareRange);
   list.appendChild(fareRow);
 
+  const controlsHelpRow = document.createElement('div');
+  controlsHelpRow.className = 'settings-row settings-row-col';
+  const controlsHelp1 = document.createElement('span');
+  controlsHelp1.className = 'settings-sub';
+  controlsHelp1.textContent =
+    'WASD yürü · Shift koş · E etkileşim · F yumruk · Q kalk · Alt / tık: kamera · ESC ayarlar';
+  const controlsHelp2 = document.createElement('span');
+  controlsHelp2.className = 'settings-sub';
+  controlsHelp2.textContent =
+    'Masada: D desteden çek · A soldan al · Enter seçili taşı at';
+  controlsHelpRow.appendChild(controlsHelp1);
+  controlsHelpRow.appendChild(controlsHelp2);
+  list.appendChild(controlsHelpRow);
+
   // 4) Kalite seçimi
   addGroup('Görüntü');
   const qualRow = document.createElement('div');

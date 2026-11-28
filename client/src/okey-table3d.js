@@ -42,7 +42,7 @@ const T_DRAW = 0.32;
 const T_DISCARD = 0.28;
 const T_MELD = 0.2;
 const T_MELD_STAGGER = 0.04;
-const LIFT_SELECTED = 0.025;
+const LIFT_SELECTED = 0.04;
 const LIFT_HOVER = 0.011;
 // Bırakılan taş sunucu yanıtını bu kadar bekler (sonra yuvasına döner)
 const DROP_HOLD_MS = 700;
@@ -588,6 +588,17 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     opacity: 0.78,
     depthWrite: false,
   });
+  const selectedGlowMat = new THREE.MeshStandardMaterial({
+    color: 0x000000,
+    emissive: 0x553300,
+    emissiveIntensity: 1.0,
+    roughness: 1.0,
+    metalness: 0.0,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
   const invisMat = getTileMaterial('invisible');
   const tileGeo = getTileGeometry();
   const backMat = getTileMaterial('back');
@@ -799,6 +810,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       slotHighlightMat,
       meldTrayNormalMat,
       meldTrayHoverMat,
+      selectedGlowMat,
       leftLabel.mat,
       leftLabelIdle.mat,
       discardLabel.mat,
@@ -1616,9 +1628,15 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       if (!entry) {
         const mesh = tileRender.track(createTileMesh(ft, vm.okey, { interactive: true }));
         mesh.castShadow = true;
+        const selGlow = new THREE.Mesh(tileGeo, selectedGlowMat);
+        selGlow.scale.set(1.03, 1.025, 1.06);
+        selGlow.visible = false;
+        selGlow.raycast = () => {};
+        mesh.add(selGlow);
         myRackGroup.add(mesh);
         entry = {
           mesh,
+          selGlow,
           hitBox: mesh.userData._hitBox,
           slot,
           holdUntil: 0,
@@ -1638,6 +1656,9 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         isLeftPending,
         isFaceDown,
       });
+      if (entry.selGlow) {
+        entry.selGlow.visible = Boolean(isSelected);
+      }
       if (!isNew && (entry.wasSelected !== isSelected || (isInteractiveRack && entry.wasFaceDown !== isFaceDown))) {
         selectChanged = true;
       }
@@ -2380,6 +2401,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     slotHighlightMat.dispose();
     meldTrayNormalMat.dispose();
     meldTrayHoverMat.dispose();
+    selectedGlowMat.dispose();
     deckCountTex.dispose();
     deckCountMat.dispose();
 

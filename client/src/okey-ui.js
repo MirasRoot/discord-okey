@@ -1842,6 +1842,16 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         return;
       }
 
+      case 'discardSelected': {
+        if (!ts || !canTablePlayNow(ts)) return;
+        const handMap = getHandMap(ts);
+        const selectedInHand = Array.from(ts.selectedIds).filter((id) => handMap.has(id));
+        if (selectedInHand.length !== 1) return;
+        const ft = handMap.get(selectedInHand[0]);
+        if (ft) attemptDiscard(ts, ft);
+        return;
+      }
+
       case 'meldToTable': {
         if (!ts || !isTablePlayerMode(ts)) return;
         const masaDizi = intent.masaDizi;
@@ -2003,6 +2013,45 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       default:
         return;
     }
+  }
+
+  function isEditableElementFocused() {
+    if (typeof document === 'undefined') return false;
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+  }
+
+  function handleShortcut(code) {
+    if (hasOpenModal() || isEditableElementFocused()) return false;
+    const ts = myTableId !== null ? tables[myTableId] : null;
+    if (!ts || !isTablePlayerMode(ts)) return false;
+
+    if (code === 'KeyD') {
+      if (!canTableDrawNow(ts)) return false;
+      handleIntent({ type: 'drawDeck' }, ts.id);
+      return true;
+    }
+
+    if (code === 'KeyA') {
+      if (!canTableDrawNow(ts) || ts.gorunum.soldan_geri_birakti) return false;
+      const leftSeat = (ts.gorunum.oyuncu + 3) % 4;
+      if (!ts.gorunum.masa.son_atiklar[leftSeat]) return false;
+      handleIntent({ type: 'takeLeft' }, ts.id);
+      return true;
+    }
+
+    if (code === 'Enter' || code === 'NumpadEnter') {
+      if (!canTablePlayNow(ts)) return false;
+      const handMap = getHandMap(ts);
+      const selectedInHand = Array.from(ts.selectedIds).filter((id) => handMap.has(id));
+      if (selectedInHand.length !== 1) return false;
+      handleIntent({ type: 'discardSelected' }, ts.id);
+      return true;
+    }
+
+    return false;
   }
 
   function hasSelection() {
@@ -2540,6 +2589,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     resetOnDisconnect,
     buildViewModel,
     handleIntent,
+    handleShortcut,
     hasSelection,
     clearSelection,
     hasActiveGame,

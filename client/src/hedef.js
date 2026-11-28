@@ -109,6 +109,18 @@ function isPlayerSeated(p) {
   return p.seat != null || p.salon != null || p.yanci != null;
 }
 
+function finalizeSitTarget(candidate, playerDist, maxRange) {
+  if (playerDist > maxRange) return null;
+  return {
+    ...candidate,
+    playerDist,
+    canTea: false,
+    canPunch: false,
+    canSit: true,
+    canWatch: false,
+  };
+}
+
 /**
  * Ekran ortası ışınından isabet eden İLK hedefi seçer (oyuncu / sandalye / yancı / salon koltuğu / aktif masa).
  * İlk isabet eden hedef menzil dışındaysa null döner (en yakına düşme yoktur).
@@ -349,15 +361,7 @@ export function pickCrosshairTarget({
   }
 
   if (best.kind === 'seat' || best.kind === 'yanci' || best.kind === 'salon') {
-    if (playerDist > sitRange) return null;
-    return {
-      ...best,
-      playerDist,
-      canTea: false,
-      canPunch: false,
-      canSit: true,
-      canWatch: false,
-    };
+    return finalizeSitTarget(best, playerDist, sitRange);
   }
 
   if (best.kind === 'watch') {
@@ -373,6 +377,84 @@ export function pickCrosshairTarget({
   }
 
   return null;
+}
+
+/**
+ * Nişangâh şartı olmadan oyuncunun yakınındaki (radius içindeki) en yakın boş okey sandalyesini
+ * veya boş salon koltuğunu seçer. Yancı tabureleri dahil değildir.
+ * Dönüş nesnesi pickCrosshairTarget ile birebir aynı biçimdedir.
+ */
+export function pickProximitySeat({
+  me,
+  tables = OKEY_TABLES,
+  tableSeatsOccupied = [],
+  loungeSeats = LOUNGE_SEATS,
+  loungeOccupied = [],
+  radius = 1.6,
+} = {}) {
+  if (!me || !Number.isFinite(me.x) || !Number.isFinite(me.z)) return null;
+  if (!(typeof radius === 'number' && Number.isFinite(radius) && radius >= 0)) return null;
+  const maxRange = Math.min(radius, DEFAULT_TARGET_RANGES.sit);
+
+  let best = null;
+  let bestDist = Infinity;
+
+  if (Array.isArray(tables)) {
+    for (let ti = 0; ti < tables.length; ti++) {
+      const tbl = tables[ti];
+      if (!tbl || !Array.isArray(tbl.seats)) continue;
+      const tableId = tbl.id ?? ti;
+      const occ = tableSeatsOccupied[ti] || [];
+
+      for (let si = 0; si < tbl.seats.length; si++) {
+        const s = tbl.seats[si];
+        if (!s) continue;
+        const seatIndex = s.index ?? si;
+        if (occ[seatIndex] != null) continue;
+
+        const dist = Math.hypot(s.x - me.x, s.z - me.z);
+        if (dist <= maxRange && dist < bestDist) {
+          bestDist = dist;
+          best = {
+            kind: 'seat',
+            tableId,
+            index: seatIndex,
+            seat: s,
+            x: s.x,
+            z: s.z,
+            ry: s.ry || 0,
+            rayDist: dist,
+          };
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(loungeSeats)) {
+    for (let i = 0; i < loungeSeats.length; i++) {
+      const ls = loungeSeats[i];
+      if (!ls) continue;
+      const idx = ls.index ?? i;
+      if (loungeOccupied[idx] != null) continue;
+
+      const dist = Math.hypot(ls.x - me.x, ls.z - me.z);
+      if (dist <= maxRange && dist < bestDist) {
+        bestDist = dist;
+        best = {
+          kind: 'salon',
+          index: idx,
+          seat: ls,
+          x: ls.x,
+          z: ls.z,
+          ry: ls.ry || 0,
+          rayDist: dist,
+        };
+      }
+    }
+  }
+
+  if (!best) return null;
+  return finalizeSitTarget(best, bestDist, maxRange);
 }
 
 /**

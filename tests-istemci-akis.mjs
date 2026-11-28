@@ -40,7 +40,7 @@ import {
   sanitizeSettings,
 } from './client/src/settings.js';
 import { LOUNGE_SEATS, OKEY_TABLES } from './client/src/constants.js';
-import { intersectRayOrientedBox, pickCrosshairTarget } from './client/src/hedef.js';
+import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
 
 let passed = 0;
@@ -904,6 +904,112 @@ test('omuz kamerası gerideyken oyuncunun arkasındaki hedefleri yok sayar', () 
   const rotBox = { x: 0, z: -2, ry: Math.PI / 4, halfW: 0.5, halfD: 0.1, minY: 0, maxY: 1 };
   const tHit = intersectRayOrientedBox({ x: 0, y: 0.5, z: 0 }, { x: 0, y: 0, z: -1 }, rotBox, 0);
   assert.ok(tHit !== null && tHit > 1.8 && tHit < 2.0);
+});
+
+// --- 9b) Yakınlık tabanlı oturma seçimi (pickProximitySeat) ---
+test('pickProximitySeat yakın boş okey sandalyesini ve salon koltuğunu doğru biçimde seçer', () => {
+  const s0 = OKEY_TABLES[0].seats[0];
+  const hitSeat = pickProximitySeat({
+    me: { id: 'p1', x: s0.x, z: s0.z - 1.1 },
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [[null, null, null, null], [null, null, null, null]],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: new Array(LOUNGE_SEATS.length).fill(null),
+  });
+  assert.equal(hitSeat?.kind, 'seat');
+  assert.equal(hitSeat.tableId, 0);
+  assert.equal(hitSeat.index, 0);
+  assert.equal(hitSeat.seat, s0);
+  assert.equal(hitSeat.canSit, true);
+  assert.equal(hitSeat.canTea, false);
+  assert.equal(hitSeat.canPunch, false);
+  assert.equal(hitSeat.canWatch, false);
+  assert.ok(Math.abs(hitSeat.playerDist - 1.1) < 1e-9);
+
+  const ls4 = LOUNGE_SEATS[4];
+  const hitSalon = pickProximitySeat({
+    me: { id: 'p1', x: ls4.standX, z: ls4.standZ },
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [[null, null, null, null], [null, null, null, null]],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: new Array(LOUNGE_SEATS.length).fill(null),
+  });
+  assert.equal(hitSalon?.kind, 'salon');
+  assert.equal(hitSalon.index, 4);
+  assert.equal(hitSalon.seat, ls4);
+  assert.equal(hitSalon.canSit, true);
+});
+
+test('pickProximitySeat dolu sandalyeyi atlar', () => {
+  const s0 = OKEY_TABLES[0].seats[0];
+  const hit = pickProximitySeat({
+    me: { id: 'p1', x: s0.x, z: s0.z - 0.8 },
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [['p2', null, null, null], [null, null, null, null]],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: new Array(LOUNGE_SEATS.length).fill(null),
+  });
+  assert.equal(hit, null);
+
+  const ls0 = LOUNGE_SEATS[0];
+  const loungeOcc = new Array(LOUNGE_SEATS.length).fill(null);
+  loungeOcc[0] = 'p9';
+  const hitSalon = pickProximitySeat({
+    me: { id: 'p1', x: ls0.x + 0.5, z: ls0.z },
+    tables: [],
+    loungeSeats: [ls0],
+    loungeOccupied: loungeOcc,
+  });
+  assert.equal(hitSalon, null);
+});
+
+test('pickProximitySeat radius dışındaysa null döner ve yancı taburesini seçmez', () => {
+  const s0 = OKEY_TABLES[0].seats[0];
+  const far = pickProximitySeat({
+    me: { id: 'p1', x: s0.x, z: s0.z - 1.65 },
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [[null, null, null, null], [null, null, null, null]],
+    loungeSeats: LOUNGE_SEATS,
+    loungeOccupied: new Array(LOUNGE_SEATS.length).fill(null),
+    radius: 1.6,
+  });
+  assert.equal(far, null);
+
+  // Yancı taburesi üstünde durup tüm normal sandalyeler doluyken null dönmeli
+  const ys0 = OKEY_TABLES[0].yanciSeats[0];
+  const onYanci = pickProximitySeat({
+    me: { id: 'p1', x: ys0.x, z: ys0.z },
+    tables: OKEY_TABLES,
+    tableSeatsOccupied: [['p2', 'p3', 'p4', 'p5'], [null, null, null, null]],
+    loungeSeats: [],
+  });
+  assert.equal(onYanci, null);
+});
+
+test('pickProximitySeat iki boş sandalyeden en yakını seçer', () => {
+  const customTables = [
+    {
+      id: 0,
+      x: 0,
+      z: 0,
+      seats: [
+        { tableId: 0, index: 0, x: 1.4, z: 0, ry: 0 },
+        { tableId: 0, index: 1, x: -0.9, z: 0, ry: Math.PI / 2 },
+      ],
+    },
+  ];
+  const closest = pickProximitySeat({
+    me: { id: 'p1', x: 0, z: 0 },
+    tables: customTables,
+    tableSeatsOccupied: [[null, null]],
+    loungeSeats: [{ index: 0, x: 0, z: 1.2, ry: 0 }],
+    loungeOccupied: [null],
+    radius: 1.6,
+  });
+  assert.equal(closest?.kind, 'seat');
+  assert.equal(closest.tableId, 0);
+  assert.equal(closest.index, 1);
+  assert.ok(Math.abs(closest.playerDist - 0.9) < 1e-9);
 });
 
 // --- 10) İkram menüsü canlı bekleme sayacı ve zamanlayıcı temizliği ---

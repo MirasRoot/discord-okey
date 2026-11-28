@@ -873,6 +873,12 @@ export function createOkeyHUD({ onIntent }) {
       );
     }
 
+    if (vm.canPlay && vm.selectedIds.size === 1) {
+      midGroup.appendChild(
+        makeBtn('At', 'okey-btn okey-btn-gold', () => emit({ type: 'discardSelected' }))
+      );
+    }
+
     if (!vm.myOpened) {
       midGroup.appendChild(
         makeBtn(

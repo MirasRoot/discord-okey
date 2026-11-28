@@ -3585,7 +3585,7 @@ fn pick_spawn_position() -> (f64, f64, f64) {
     // Salonun güneyinde, giriş ile okey masaları arasındaki açık alan (kuzeye dönük)
     let mut rng = rand::thread_rng();
     let x = (rng.gen::<f64>() - 0.5) * 5.0;
-    let z = 8.0 + rng.gen::<f64>() * 3.0;
+    let z = 4.0 + rng.gen::<f64>() * 2.5;
     (round3(x), round3(z), PI)
 }
 
@@ -3717,7 +3717,7 @@ mod tests {
             }
         }
         // Spawn alanının köşeleri de açık olmalı
-        for (x, z) in [(-2.5, 8.0), (2.5, 8.0), (-2.5, 11.0), (2.5, 11.0)] {
+        for (x, z) in [(-2.5, 4.0), (2.5, 4.0), (-2.5, 6.5), (2.5, 6.5)] {
             let (rx, rz) = resolve_boxes_and_clamp(&world.tables, x, z);
             assert!((rx - x).abs() < 1e-9 && (rz - z).abs() < 1e-9);
         }
