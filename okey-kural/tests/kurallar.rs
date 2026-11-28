@@ -3488,3 +3488,235 @@ fn test_17_okey_al_son_tasla_alinamaz() {
     assert!(el.masa_dizileri()[okeyli].taslar.iter().any(|ft| ft.id == okey.id));
     tas_korunumu_dogrula(&el);
 }
+
+#[test]
+fn test_17_okey_al_iki_okeyli_dortlu_perde_reddedilir() {
+    // 2 gerçek renk + 2 okeyden oluşan 4'lü perde eksik renkle OkeyAl reddedilir,
+    // okeyler masada kalır ve tas_islenebilir_mi false döner.
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let okey_1 = h.al_normal(Renk::Sari, 2);
+    let okey_2 = h.al_normal(Renk::Sari, 2);
+
+    // 2 gerçek renk + 2 okey (40) + 13x3 (39) + 12x3 (36) = 115 >= 101
+    let p4_iki_okey = vec![
+        h.al_normal(Renk::Sari, 10),
+        h.al_normal(Renk::Mavi, 10),
+        okey_1,
+        okey_2,
+    ];
+    let p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let p12 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        h.al_normal(Renk::Siyah, 12),
+    ];
+    let siyah_10 = h.al_normal(Renk::Siyah, 10);
+    let kirmizi_10 = h.al_normal(Renk::Kirmizi, 10);
+    let kalan = h.al_normal(Renk::Mavi, 1);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&p4_iki_okey);
+    el1.extend_from_slice(&p13);
+    el1.extend_from_slice(&p12);
+    el1.push(siyah_10);
+    el1.push(kirmizi_10);
+    el1.push(kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![h.al_normal(Renk::Mavi, 3)],
+            el1,
+            vec![h.al_normal(Renk::Mavi, 4)],
+            vec![h.al_normal(Renk::Mavi, 5)],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p4_iki_okey), idleri(&p13), idleri(&p12)],
+        },
+    )
+    .unwrap();
+
+    assert_eq!(el.masa_dizileri()[0].dizi.tur, DiziTuru::Per);
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 4);
+
+    // Eksik renklerle OkeyAl reddedilir; okeyler masada kalır ve taş işlenebilir sayılmaz.
+    for eksik in [siyah_10, kirmizi_10] {
+        assert!(!el.masa_dizileri()[0].tas_islenebilir_mi(eksik.tas, el.okey()));
+        assert_eq!(
+            el.uygula(
+                1,
+                Hamle::OkeyAl {
+                    masa_dizi: 0,
+                    tas: eksik.id,
+                },
+            ),
+            Err(KuralHatasi::IslemeBasarisiz)
+        );
+    }
+
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 4);
+    assert!(el.masa_dizileri()[0]
+        .taslar
+        .iter()
+        .any(|ft| ft.id == okey_1.id));
+    assert!(el.masa_dizileri()[0]
+        .taslar
+        .iter()
+        .any(|ft| ft.id == okey_2.id));
+    assert!(!el.eller()[1]
+        .iter()
+        .any(|ft| ft.id == okey_1.id || ft.id == okey_2.id));
+    assert!(el.eller()[1].iter().any(|ft| ft.id == siyah_10.id));
+    assert!(el.eller()[1].iter().any(|ft| ft.id == kirmizi_10.id));
+    tas_korunumu_dogrula(&el);
+}
+
+#[test]
+fn test_17_okey_al_sahte_okeyli_dortlu_per() {
+    // Sahte okey (okeyin değerindeki taş) gerçek renk sayılır:
+    // okey = Sari 5 iken [Kirmizi 5, Mavi 5, SahteOkey(Sari 5), okey] 4'lü perinden
+    // eksik renk (Siyah 5) ile OkeyAl başarılı olur ve okey ele gelir.
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 4); // okey = Sari 5
+    let sahte = h.al_sahte();
+    let sahte_2 = h.al_sahte();
+    let okey = h.al_normal(Renk::Sari, 5);
+
+    // 4'lü 5 peri (20) + 4'lü 13 peri (52) + 3'lü 12 peri (36) = 108 >= 101
+    let p4_sahte = vec![
+        h.al_normal(Renk::Kirmizi, 5),
+        h.al_normal(Renk::Mavi, 5),
+        sahte,
+        okey,
+    ];
+    let p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+        h.al_normal(Renk::Kirmizi, 13),
+    ];
+    let p12 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        h.al_normal(Renk::Siyah, 12),
+    ];
+    let siyah_5 = h.al_normal(Renk::Siyah, 5);
+    let kalan = h.al_normal(Renk::Mavi, 1);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&p4_sahte);
+    el1.extend_from_slice(&p13);
+    el1.extend_from_slice(&p12);
+    el1.push(sahte_2);
+    el1.push(siyah_5);
+    el1.push(kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 4,
+            },
+        ),
+        eller: [
+            vec![h.al_normal(Renk::Mavi, 2)],
+            el1,
+            vec![h.al_normal(Renk::Mavi, 3)],
+            vec![h.al_normal(Renk::Mavi, 4)],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    assert_eq!(
+        el.okey(),
+        TasDegeri {
+            renk: Renk::Sari,
+            sayi: 5,
+        }
+    );
+
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p4_sahte), idleri(&p13), idleri(&p12)],
+        },
+    )
+    .unwrap();
+
+    assert_eq!(el.masa_dizileri()[0].dizi.tur, DiziTuru::Per);
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 4);
+
+    // Sahte okey zaten Sarı 5 rengini doldurduğu için ikinci sahte okeyle OkeyAl reddedilir.
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: sahte_2.id,
+            },
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+
+    // Eksik 4. renk olan Siyah 5 ile OkeyAl başarılı olur; gerçek okey oyuncunun eline gelir.
+    assert!(el.masa_dizileri()[0].tas_islenebilir_mi(siyah_5.tas, el.okey()));
+    let ol = el
+        .uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: siyah_5.id,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ol,
+        vec![Olay::OkeyAlindi {
+            oyuncu: 1,
+            masa_dizi: 0,
+            konan_tas: siyah_5.id,
+            alinan_okey: okey.id,
+            dizi: el.masa_dizileri()[0].dizi.clone(),
+        }]
+    );
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 4);
+    assert_eq!(el.masa_dizileri()[0].dizi.tur, DiziTuru::Per);
+    assert_eq!(el.masa_dizileri()[0].dizi.deger, 20);
+    assert!(el.masa_dizileri()[0]
+        .taslar
+        .iter()
+        .any(|ft| ft.id == sahte.id));
+    assert!(el.masa_dizileri()[0]
+        .taslar
+        .iter()
+        .any(|ft| ft.id == siyah_5.id));
+    assert!(!el.masa_dizileri()[0]
+        .taslar
+        .iter()
+        .any(|ft| ft.id == okey.id));
+    assert!(el.eller()[1].iter().any(|ft| ft.id == okey.id));
+    assert!(!el.eller()[1].iter().any(|ft| ft.id == siyah_5.id));
+    assert!(el.cezalar().is_empty());
+    tas_korunumu_dogrula(&el);
+}
