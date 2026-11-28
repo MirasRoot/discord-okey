@@ -35,8 +35,10 @@ const RACK_MODEL_SHIFT_Z = RACK_FRONT_Z - 0.84;
 export const PILE_OFFSET = RACK_FRONT_Z - 0.34;
 export const DISCARD_X = PILE_OFFSET;
 export const DISCARD_Z = PILE_OFFSET;
-// Atık yığınları daha belirgin olsun diye büyütülür
-export const PILE_SCALE = 1.3;
+// Atık yığınları daha belirgin olsun diye büyütülür (UI-2 / Plan #8: 1.3 -> 1.5; üst taş ayrıca izleyene eğik)
+export const PILE_SCALE = 1.5;
+// Atık yığınındaki üst taş, gösterge gibi izleyene doğru eğik durur (yüz okunur; düz yatık taş karşıda ~8 px kalıyordu)
+export const PILE_TOP_TILT = 32 * (Math.PI / 180);
 
 export const DECK_POS = { x: 0.20, y: 0, z: 0.02 };
 export const GOSTERGE_POS = { x: -0.17, y: 0, z: 0.03 };
@@ -95,25 +97,50 @@ export function seatLocalToWorld(
   return outVec.set(wx, wy, wz);
 }
 
-// Oturunca kamera pozu: koltuğun masa merkezine uzaklığından ve pencere en-boy oranından türetilir.
-// Geniş ekranda (16:9) biraz daha yakın, 4:3 ve daha darda geri/yukarı çekilir; böylece ıstaka altta,
+// Oturunca kamera pozu: pencere en-boy oranından ve yüksekliğinden türetilir. Geniş ekranda yakın,
+// dar pencerede ıstaka sığana kadar geri/yukarı çekilir; ıstaka altta (eylem çubuğunun üstünde),
 // deste+gösterge ortada, sağdaki atık alanım ve soldaki "soldan al" yığını kadrajda kalır.
+// UI-2: kamera oturan göz hizasına iner (masa üstü +0.80 m ≈ dünya 1.68 m), FOV 62 -> 55.
+// 1264x625'te ıstaka genişliğin ~%60'ı, taş yüzü ~55 px (eski: ~%46, ~36 px); yan rakip gövdeleri
+// yatay kadrajın büyük ölçüde dışında kalır.
+export const SEATED_CAM_FOV = 55;
+// Kamera, ıstaka ortasındaki çapadan (y 0.08, z RACK_CENTER_Z) bu ofsetle durur; dar pencerede
+// ofset k katına uzar ki ıstaka genişliği SEAT_CAM_MAX_RACK_FRAC'ı geçmesin.
+const SEAT_CAM_ANCHOR_Y = 0.08;
+const SEAT_CAM_OFF_Y = 0.72;
+const SEAT_CAM_OFF_Z = 0.75;
+// k=1 iken ıstaka genişliği / ekran genişliği ≈ SEAT_CAM_RACK_SPAN / aspect (1264x625'te 0.597 x 2.022)
+const SEAT_CAM_RACK_SPAN = 1.207;
+const SEAT_CAM_MAX_RACK_FRAC = 0.86;
+const SEAT_CAM_MAX_K = 1.8;
+// Istaka ön dudağının alt kenarı (createRackMesh profili 0.898 + pah => RACK_FRONT_Z + 0.058)
+const RACK_LIP_Z = RACK_FRONT_Z + 0.058;
+// Alt eylem çubuğu için ekranın altında boş bırakılan pay (px): ıstakanın hiçbir sırası çubuğun altında kalmaz
+export const SEAT_HUD_RESERVE_PX = 64;
+
 export function getSeatedCameraPose(
   seatIndex,
   outPos = new THREE.Vector3(),
   outLook = new THREE.Vector3(),
   aspect = 16 / 9,
-  tableId = 0
+  tableId = 0,
+  viewportH = 0
 ) {
-  const table = OKEY_TABLES[tableId] || OKEY_TABLE;
-  const seat = table.seats[seatIndex];
-  const seatDist = seat ? Math.hypot(seat.x - table.x, seat.z - table.z) : TABLE_HALF + 0.6;
   const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
-  // t=0 -> 16:9, t=1 -> 4:3, daha dar pencerede 2.2'ye kadar uzar
-  const t = Math.max(0, Math.min(2.2, (16 / 9 - a) / (16 / 9 - 4 / 3)));
-  const camZ = Math.min(seatDist - 0.05, seatDist - 0.22 + t * 0.10) + Math.max(0, t - 1) * 0.12;
-  const camY = 1.12 + t * 0.07 + Math.max(0, t - 1) * 0.10;
-  const lookZ = 0.06 - Math.min(1, t) * 0.04;
+  // Dikey (portre) pencerede üst sınır en-boy oranıyla büyür ki ıstaka kenarlardan taşmasın
+  const maxK = a < 1 ? Math.min(4, SEAT_CAM_MAX_K / a) : SEAT_CAM_MAX_K;
+  const k = Math.min(maxK, Math.max(1, SEAT_CAM_RACK_SPAN / (a * SEAT_CAM_MAX_RACK_FRAC)));
+  const camY = SEAT_CAM_ANCHOR_Y + SEAT_CAM_OFF_Y * k;
+  const camZ = RACK_CENTER_Z + SEAT_CAM_OFF_Z * k;
+  // Bakış eğimi: ıstakanın ön alt kenarı ekranın (1 - pay) yüksekliğine otursun
+  const h = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 0;
+  const bottomFrac = h > 0 ? 1 - Math.min(0.16, SEAT_HUD_RESERVE_PX / h) : 0.89;
+  const ndcDown = (bottomFrac - 0.5) * 2;
+  const halfFov = (SEATED_CAM_FOV * 0.5 * Math.PI) / 180;
+  const lipDepression = Math.atan2(camY, Math.max(0.05, camZ - RACK_LIP_Z));
+  const pitch = Math.max(0.12, lipDepression - Math.atan(ndcDown * Math.tan(halfFov)));
+  // Bakış noktası: bakış ışınının masa düzlemini kestiği yer (tekerlek yakınlaştırması buradan kayar)
+  const lookZ = camZ - camY / Math.tan(pitch);
   seatLocalToWorld(seatIndex, 0, camY, camZ, outPos, tableId);
   seatLocalToWorld(seatIndex, 0, 0, lookZ, outLook, tableId);
   return { pos: outPos, look: outLook };
@@ -142,11 +169,12 @@ export function getYanciCameraPose(
 
 // --- Paylaşılan Geometri, Materyal ve Doku Atlası (Paket B) ---
 // Taş gövdesi: yuvarlatılmış fildişi kutu (RoundedBoxGeometry, segments 2 => ~300 üçgen).
-// Ön yüz: tek atlas dokusu + kabartma (bump) atlası; tüm taş yüzleri TEK InstancedMesh ile çizilir.
+// Ön yüz: tek atlas dokusu (ışıksız); tüm taş yüzleri TEK InstancedMesh ile çizilir.
 
 const TILE_RADIUS = 0.0055;
-const IVORY = 0xf3ead3;
-const IVORY_CSS = '#F3EAD3';
+// UI-2 (Plan #7): zemin beyaza yakın fildişi; yüz katmanı ışıksız çizildiği için gövde de biraz açıldı
+const IVORY = 0xf7f2e6;
+const IVORY_CSS = '#F7F2E6';
 
 // Yüz çıkartması (decal) gövdenin düz ön alanını kaplar
 const FACE_W = TILE_W - TILE_RADIUS * 2 - 0.0016;
@@ -163,17 +191,19 @@ const COLOR_ORDER = ['Sari', 'Mavi', 'Siyah', 'Kirmizi'];
 export const CELL_SAHTE = 52;
 export const CELL_STAR = 53;
 
+// Doygun ve birbirinden net ayrışan rakam renkleri (yüz katmanı ton eşlemesiz çizilir, sRGB aynen görünür):
+// sarı altın sarısı (turuncu değil), mavi net mavi, siyah gerçek koyu, kırmızı canlı.
 const COLOR_HEX = {
-  Sari: '#D99A00',
-  Mavi: '#1E5BB8',
-  Siyah: '#1F1F24',
-  Kirmizi: '#C3262A',
+  Sari: '#E2A900',
+  Mavi: '#1452D9',
+  Siyah: '#111114',
+  Kirmizi: '#D41E26',
 };
 const COLOR_EDGE = {
-  Sari: '#8A5E00',
-  Mavi: '#123B7A',
+  Sari: '#8F6400',
+  Mavi: '#0B2F86',
   Siyah: '#000000',
-  Kirmizi: '#7E1416',
+  Kirmizi: '#7E0F13',
 };
 
 // Örnek başı renk tonları (InstancedMesh instanceColor; ışık/ölçek değişse de yeni nesne yok)
@@ -188,7 +218,6 @@ let sharedFrameGeo = null;
 let sharedBadgeGeo = null;
 let sharedHitGeo = null;
 let atlasTex = null;
-let bumpTex = null;
 let faceAtlasMat = null;
 
 const sharedMaterials = new Map();
@@ -197,7 +226,6 @@ const badgeMaterialCache = new Map();
 // WebGL bağlamı geri yüklendiğinde taş/ıstaka/rozet önbelleklerindeki doku ve materyalleri işaretle
 export function markCachedTexturesForRestore() {
   if (atlasTex) atlasTex.needsUpdate = true;
-  if (bumpTex) bumpTex.needsUpdate = true;
   if (faceAtlasMat) faceAtlasMat.needsUpdate = true;
   for (const mat of sharedMaterials.values()) {
     if (!mat) continue;
@@ -318,7 +346,7 @@ function cellOrigin(cell) {
   return { x: (cell % ATLAS_COLS) * CELL_W, y: Math.floor(cell / ATLAS_COLS) * CELL_H };
 }
 
-// Hücre içeriği: renkli atlas (bump=false) veya gri tonlu kabartma atlası (bump=true).
+// Hücre içeriği: renkli atlas (bump=false). bump=true dalı eski gri kabartma atlası içindir (UI-2'den beri kullanılmıyor).
 // Kabartma atlasında zemin beyaz (yüksek), oyma çizimler koyu (alçak) => sayılar oyulmuş görünür.
 function drawCell(ctx, cell, bump) {
   const { x, y } = cellOrigin(cell);
@@ -332,8 +360,8 @@ function drawCell(ctx, cell, bump) {
   if (!bump) {
     // Fildişi zemin: kenarda gövdeyle aynı ton, ortada hafif ılık parlaklık
     const g = ctx.createRadialGradient(cx, y + CELL_H * 0.42, 6, cx, y + CELL_H * 0.5, CELL_H * 0.62);
-    g.addColorStop(0, '#FAF3E2');
-    g.addColorStop(0.7, '#F5EDD8');
+    g.addColorStop(0, '#FFFDF7');
+    g.addColorStop(0.7, '#FBF8EF');
     g.addColorStop(1, IVORY_CSS);
     ctx.fillStyle = g;
     ctx.fillRect(x, y, CELL_W, CELL_H);
@@ -349,13 +377,15 @@ function drawCell(ctx, cell, bump) {
     const label = String(sayi);
     ctx.font = `bold ${sayi >= 10 ? 98 : 116}px Georgia, "Times New Roman", serif`;
     const baseY = y + 112;
-    if (!bump) {
-      // Oyma hissi: üst-sol iç kenarda koyu gölge, sonra asıl renk
-      ctx.fillStyle = COLOR_EDGE[renk];
-      ctx.fillText(label, cx - 1.4, baseY - 1.4, CELL_W - 6);
-    }
     ctx.fillStyle = col;
     ctx.fillText(label, cx, baseY, CELL_W - 6);
+    if (!bump) {
+      // Kalın rakam: küçük boyutta (taş ~50 px) inceliklerin kaybolmaması için aynı renkte kontur
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = col;
+      ctx.strokeText(label, cx, baseY, CELL_W - 6);
+    }
 
     // Sayının altındaki küçük nokta
     ctx.beginPath();
@@ -395,31 +425,17 @@ function drawCell(ctx, cell, bump) {
 
 function buildAtlases() {
   if (atlasTex) return;
-  const make = (bump) => {
-    const canvas = document.createElement('canvas');
-    canvas.width = ATLAS_W;
-    canvas.height = ATLAS_H;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = bump ? '#FFFFFF' : IVORY_CSS;
-    ctx.fillRect(0, 0, ATLAS_W, ATLAS_H);
-    for (let c = 0; c <= CELL_STAR; c++) drawCell(ctx, c, bump);
-    if (bump && 'filter' in ctx) {
-      // Kabartma kenarlarını yumuşat (0.8 px): bump türevi daha temiz olur
-      const tmp = document.createElement('canvas');
-      tmp.width = ATLAS_W;
-      tmp.height = ATLAS_H;
-      const tctx = tmp.getContext('2d');
-      tctx.filter = 'blur(0.8px)';
-      tctx.drawImage(canvas, 0, 0);
-      return tmp;
-    }
-    return canvas;
-  };
-  atlasTex = new THREE.CanvasTexture(make(false));
+  // UI-2: yüz katmanı ışıksız çizildiği için kabartma (bump) atlası artık üretilmez (1024x1280 tuval tasarrufu)
+  const canvas = document.createElement('canvas');
+  canvas.width = ATLAS_W;
+  canvas.height = ATLAS_H;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = IVORY_CSS;
+  ctx.fillRect(0, 0, ATLAS_W, ATLAS_H);
+  for (let c = 0; c <= CELL_STAR; c++) drawCell(ctx, c, false);
+  atlasTex = new THREE.CanvasTexture(canvas);
   atlasTex.colorSpace = THREE.SRGBColorSpace;
   atlasTex.anisotropy = 4;
-  bumpTex = new THREE.CanvasTexture(make(true));
-  bumpTex.colorSpace = THREE.NoColorSpace;
 }
 
 // Atlas hücresinin UV başlangıcı (CanvasTexture flipY=true: tuvalin üstü v=1)
@@ -435,15 +451,13 @@ function getFaceAtlasMaterial() {
   buildAtlases();
   const sx = (CELL_W / ATLAS_W).toFixed(6);
   const sy = (CELL_H / ATLAS_H).toFixed(6);
-  faceAtlasMat = new THREE.MeshPhysicalMaterial({
+  // UI-2 (Plan #7): yüz ışıktan bağımsız (unlit) ve ton eşlemesiz: rakam renkleri masa lambası/ACES
+  // altında kaymaz (sarı turuncuya, mavi siyaha dönmez). Örnek tonu (seçili/okey/sol) instanceColor ile çarpar.
+  // MeshBasicMaterial, eski MeshPhysicalMaterial (clearcoat + bump) yüzünden daha ucuzdur; çizim çağrısı aynı.
+  faceAtlasMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     map: atlasTex,
-    bumpMap: bumpTex,
-    bumpScale: 0.9,
-    roughness: 0.36,
-    metalness: 0.0,
-    clearcoat: 0.45,
-    clearcoatRoughness: 0.28,
+    toneMapped: false,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -2,
@@ -457,13 +471,10 @@ function getFaceAtlasMaterial() {
         `#include <uv_vertex>
 #ifdef USE_MAP
   vMapUv = vMapUv * vec2(${sx}, ${sy}) + aCell;
-#endif
-#ifdef USE_BUMPMAP
-  vBumpMapUv = vBumpMapUv * vec2(${sx}, ${sy}) + aCell;
 #endif`
       );
   };
-  faceAtlasMat.customProgramCacheKey = () => 'okey-face-atlas-v1';
+  faceAtlasMat.customProgramCacheKey = () => 'okey-face-atlas-v2-unlit';
   return faceAtlasMat;
 }
 

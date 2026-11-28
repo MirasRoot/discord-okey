@@ -552,7 +552,9 @@
         white-space: nowrap;
       }
 
-      /* Alt eylem tepsisi: ıstakanın hemen altında, tek sıra */
+      /* Alt eylem tepsisi: ıstakanın altında, tek sıra. UI-2: masa kamerası ekranın altında
+         SEAT_HUD_RESERVE_PX (64 px) boş bırakır; tepsi bu payın içinde kalır, ıstakanın hiçbir
+         sırasını örtmez (yükseklik ~46 px + 8 px alt boşluk). */
       .okey-hud-bottom {
         position: fixed;
         bottom: 8px;
@@ -562,16 +564,38 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
+        white-space: nowrap;
         gap: 8px;
         padding: 5px 8px;
         border-radius: 10px;
         pointer-events: auto;
       }
 
+      /* Dar pencerede tepsi tek satırda kalır (iki satıra sarıp ıstakayı örtmesin) */
+      @media (max-width: 760px) {
+        .okey-hud-bottom {
+          gap: 5px;
+          padding: 4px 6px;
+        }
+        .okey-hud-bottom .okey-btn-group + .okey-btn-group {
+          padding-left: 5px;
+        }
+        .okey-hud-bottom .okey-btn.okey-btn {
+          padding: 5px 9px;
+          font-size: 0.76rem;
+        }
+      }
+
       .okey-hud-bottom .okey-btn-group + .okey-btn-group {
         padding-left: 8px;
         border-left: 1px solid rgba(201, 162, 74, 0.35);
+      }
+
+      /* Seri diz / Çift diz / At / Aç: ana eylemler daha iri */
+      .okey-hud-bottom .okey-btn {
+        padding: 6px 15px;
+        font-size: 0.86rem;
       }
 
       .okey-hud-tip {
@@ -966,6 +990,10 @@
         .okey-btn {
           padding: 4px 8px;
           font-size: 0.74rem;
+        }
+        .okey-hud-bottom .okey-btn {
+          padding: 5px 11px;
+          font-size: 0.8rem;
         }
         .okey-hud-tip {
           display: none;
