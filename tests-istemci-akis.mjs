@@ -1299,4 +1299,9 @@ test('yönetici olmayan kullanıcıda settingsPanel.openAdmin() ve toggleAdmin()
   }
 });
 
-console.log(`OK (${passed} test geçti)`);
+const discordTests = await import('./tests-discord-baglanti.mjs');
+if (discordTests.failed > 0) {
+  process.exitCode = 1;
+} else {
+  console.log(`OK (${passed} istemci akış + ${discordTests.passed} Discord bağlantı testi geçti)`);
+}

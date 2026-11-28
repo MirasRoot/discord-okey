@@ -465,6 +465,20 @@ function createLabelSprite(text, { bg = 'rgba(20, 42, 28, 0.85)', fg = '#fff6d2'
   return { sprite, tex, mat };
 }
 
+const activeTableResources = new Set();
+
+// WebGL bağlamı geri yüklendiğinde masa 3D önbelleklerindeki tüm doku ve materyalleri işaretle
+export function markCachedTexturesForRestore() {
+  for (const res of activeTableResources) {
+    for (let i = 0; i < res.textures.length; i++) {
+      if (res.textures[i]) res.textures[i].needsUpdate = true;
+    }
+    for (let i = 0; i < res.materials.length; i++) {
+      if (res.materials[i]) res.materials[i].needsUpdate = true;
+    }
+  }
+}
+
 export function createOkeyTable3D({ scene, camera, domElement, onIntent, table = OKEY_TABLE }) {
   const tablePos = table || OKEY_TABLE;
   const group = new THREE.Group();
@@ -766,6 +780,34 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   deckCountSprite.scale.set(0.13, 0.065, 1);
   centerGroup.add(deckCountSprite);
   let lastDeckSig = '';
+
+  const tableRestoreResources = {
+    textures: [
+      discardZoneTex,
+      leftLabel.tex,
+      leftLabelIdle.tex,
+      discardLabel.tex,
+      gostergeLabel.tex,
+      deckCountTex,
+      ...seatNodes.map((n) => n.nameTex),
+    ],
+    materials: [
+      glowMat,
+      discardZoneMat,
+      discardZoneIdleMat,
+      discardZoneActiveMat,
+      slotHighlightMat,
+      meldTrayNormalMat,
+      meldTrayHoverMat,
+      leftLabel.mat,
+      leftLabelIdle.mat,
+      discardLabel.mat,
+      gostergeLabel.mat,
+      deckCountMat,
+      ...seatNodes.map((n) => n.nameMat),
+    ],
+  };
+  activeTableResources.add(tableRestoreResources);
 
   const gostergeHolder = new THREE.Group();
   gostergeHolder.position.set(GOSTERGE_POS.x, GOSTERGE_LIFT * GOSTERGE_SCALE + 0.001, GOSTERGE_POS.z);
@@ -2306,6 +2348,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   }
 
   function dispose() {
+    activeTableResources.delete(tableRestoreResources);
     cancelDrag();
     clearBoard();
     domElement.removeEventListener('pointerdown', onPointerDown);

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { OKEY_TABLE, OKEY_TABLES, SEATS } from './constants.js';
 
-// Masa ve taş boyut sabitleri (SPEC-M3-masa.md bölüm b)
+// Masa ve taş boyut sabitleri (docs/ajan-gecmisi/spec/SPEC-M3-masa.md bölüm b)
 export const TABLE_Y = 0.88;
 export const TILE_W = 0.074;
 export const TILE_H = 0.100;
@@ -193,6 +193,24 @@ let faceAtlasMat = null;
 
 const sharedMaterials = new Map();
 const badgeMaterialCache = new Map();
+
+// WebGL bağlamı geri yüklendiğinde taş/ıstaka/rozet önbelleklerindeki doku ve materyalleri işaretle
+export function markCachedTexturesForRestore() {
+  if (atlasTex) atlasTex.needsUpdate = true;
+  if (bumpTex) bumpTex.needsUpdate = true;
+  if (faceAtlasMat) faceAtlasMat.needsUpdate = true;
+  for (const mat of sharedMaterials.values()) {
+    if (!mat) continue;
+    if (mat.map) mat.map.needsUpdate = true;
+    if (mat.bumpMap) mat.bumpMap.needsUpdate = true;
+    mat.needsUpdate = true;
+  }
+  for (const mat of badgeMaterialCache.values()) {
+    if (!mat) continue;
+    if (mat.map) mat.map.needsUpdate = true;
+    mat.needsUpdate = true;
+  }
+}
 
 export function getTileGeometry() {
   if (!sharedTileGeo) {

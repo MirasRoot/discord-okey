@@ -8,8 +8,16 @@ import { createTargetHighlight, pickCrosshairTarget } from './hedef.js';
 import { createIkram } from './ikram.js';
 import { createRemoteInterp, lerpAngle } from './interp.js';
 import { createNetClient } from './net.js';
-import { createOkeyTable3D } from './okey-table3d.js';
-import { TABLE_Y, getSeatedCameraPose, getYanciCameraPose } from './okey-tiles.js';
+import {
+  createOkeyTable3D,
+  markCachedTexturesForRestore as markOkeyTableTexturesForRestore,
+} from './okey-table3d.js';
+import {
+  TABLE_Y,
+  getSeatedCameraPose,
+  getYanciCameraPose,
+  markCachedTexturesForRestore as markOkeyTileTexturesForRestore,
+} from './okey-tiles.js';
 import { createOkeyUI } from './okey-ui.js';
 import { adjustTableNameplates } from './okey-hud.js';
 import { isSoundMuted, setSoundMuted, setSoundVolume } from './okey-sound.js';
@@ -18,6 +26,7 @@ import { createTeaFlightManager } from './tea.js';
 import { createUI } from './ui.js';
 import { createPerfAndQuality } from './perf.js';
 import { buildWorld, isLowEnd, resolvePlayerCollisions } from './world.js';
+import { markCachedTexturesForRestore as markWorldTexturesForRestore } from './world-textures.js';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -224,6 +233,9 @@ function refreshSceneAfterContextRestore() {
       mat.needsUpdate = true;
     }
   });
+  markWorldTexturesForRestore();
+  markOkeyTileTexturesForRestore();
+  markOkeyTableTexturesForRestore();
   if (typeof renderer.resetState === 'function') {
     renderer.resetState();
   }

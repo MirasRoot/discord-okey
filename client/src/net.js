@@ -6,12 +6,14 @@ const WATCHDOG_TICK_MS = 500;
 const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 5000];
 export const DISCORD_JOIN_RETRY_DELAYS_MS = [2000, 4000];
 export const DISCORD_CONNECT_RETRY_DELAYS_MS = [1000, 2000];
+export const DISCORD_RECONNECT_JOIN_ERROR_MAX_ATTEMPTS = 5;
 const RESUME_STORAGE_KEY = 'kahvehane_resume_token';
 const DISCORD_RESUME_STORAGE_PREFIX = 'kahvehane_resume_token_d:';
 const PERMANENT_JOIN_ERROR_MESSAGES = new Set([
   'Oda dolu.',
   'Bu sunucu yalnız Discord üzerinden açılır.',
   'Discord etkinliğinden ayrıldığın için bağlantın kapatıldı.',
+  'Discord doğrulaması başarısız.',
 ]);
 
 export function isPermanentJoinError(mesaj, msg = null) {
@@ -206,7 +208,6 @@ export function createNetClient(handlers) {
       lastMoveSentAt = now;
       lastRecvAt = now;
       startWatchdog(socket);
-      handlers.onConnected?.();
       let joinPayload;
       if (mode === 'discord' && discordAuth) {
         joinPayload = {
@@ -277,8 +278,18 @@ export function createNetClient(handlers) {
             return;
           }
           if (hasWelcomed) {
-            // Oyun içi yeniden bağlanmada geçici join_hata: giriş ekranına atma, yeniden bağlanmayı sürdür
+            // Oyun içi yeniden bağlanmada geçici join_hata: art arda en fazla 5 deneme, sonra fatal
             joinErrorCount += 1;
+            if (joinErrorCount >= DISCORD_RECONNECT_JOIN_ERROR_MAX_ATTEMPTS) {
+              started = false;
+              handlers.onJoinError?.(mesaj, {
+                retrying: false,
+                fatal: true,
+                step: 'server',
+                attempt: joinErrorCount,
+              });
+              return;
+            }
             handlers.onDisconnected?.();
             handlers.onJoinError?.(mesaj, {
               retrying: true,
@@ -345,6 +356,7 @@ export function createNetClient(handlers) {
           anim: 'idle',
         };
         lastMoveSentAt = Date.now();
+        handlers.onConnected?.();
       } else if (msg.t === 'punched' && myId && msg.to === myId && lastMove) {
         lastMove = { ...lastMove, x: msg.x, z: msg.z };
       }

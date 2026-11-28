@@ -32,56 +32,122 @@ function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
 }
 
-// Duvar, masalar, tezgâh, korkuluklar ve dekor için basit çarpışma çözümü
-export function resolvePlayerCollisions(pos) {
-  let x = clamp(pos.x, -MAP_LIMIT, MAP_LIMIT);
-  let z = clamp(pos.z, -MAP_LIMIT, MAP_LIMIT);
+const BOX_EJECT_EPS = 1e-9;
+const _collisionState = { x: 0, z: 0 };
 
-  // AABB itme
-  for (let i = 0; i < BOX_COLLIDERS.length; i++) {
-    const box = BOX_COLLIDERS[i];
-    const cx = clamp(x, box.x - box.halfW, box.x + box.halfW);
-    const cz = clamp(z, box.z - box.halfD, box.z + box.halfD);
-    const dx = x - cx;
-    const dz = z - cz;
-    const distSq = dx * dx + dz * dz;
+function ejectFromExpandedBox(state, box) {
+  const xMin = box.x - box.halfW;
+  const xMax = box.x + box.halfW;
+  const zMin = box.z - box.halfD;
+  const zMax = box.z + box.halfD;
 
-    if (distSq < PLAYER_RADIUS * PLAYER_RADIUS) {
-      if (distSq > 1e-6) {
-        const dist = Math.sqrt(distSq);
-        const push = PLAYER_RADIUS - dist;
-        x += (dx / dist) * push;
-        z += (dz / dist) * push;
-      } else {
-        const penX = box.halfW + PLAYER_RADIUS - Math.abs(x - box.x);
-        const penZ = box.halfD + PLAYER_RADIUS - Math.abs(z - box.z);
-        if (penX < penZ) x += x >= box.x ? penX : -penX;
-        else z += z >= box.z ? penZ : -penZ;
+  const cx = clamp(state.x, xMin, xMax);
+  const cz = clamp(state.z, zMin, zMax);
+  const dx = state.x - cx;
+  const dz = state.z - cz;
+  const distSq = dx * dx + dz * dz;
+
+  const insideCore = state.x >= xMin && state.x <= xMax && state.z >= zMin && state.z <= zMax;
+  const thresh = PLAYER_RADIUS - BOX_EJECT_EPS;
+  if (!insideCore && distSq >= thresh * thresh) {
+    return false;
+  }
+
+  if (!insideCore && distSq > 1e-18) {
+    const dist = Math.sqrt(distSq);
+    const nx = cx + (dx / dist) * PLAYER_RADIUS;
+    const nz = cz + (dz / dist) * PLAYER_RADIUS;
+    if (nx >= -MAP_LIMIT && nx <= MAP_LIMIT && nz >= -MAP_LIMIT && nz <= MAP_LIMIT) {
+      state.x = nx;
+      state.z = nz;
+      return true;
+    }
+  }
+
+  const minX = xMin - PLAYER_RADIUS;
+  const maxX = xMax + PLAYER_RADIUS;
+  const minZ = zMin - PLAYER_RADIUS;
+  const maxZ = zMax + PLAYER_RADIUS;
+
+  const candidates = [
+    [Math.abs(state.x - minX), minX, state.z, minX >= -MAP_LIMIT && minX <= MAP_LIMIT],
+    [Math.abs(maxX - state.x), maxX, state.z, maxX >= -MAP_LIMIT && maxX <= MAP_LIMIT],
+    [Math.abs(state.z - minZ), state.x, minZ, minZ >= -MAP_LIMIT && minZ <= MAP_LIMIT],
+    [Math.abs(maxZ - state.z), state.x, maxZ, maxZ >= -MAP_LIMIT && maxZ <= MAP_LIMIT],
+  ];
+
+  let best = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (c[3] && (!best || c[0] < best[0])) {
+      best = c;
+    }
+  }
+  if (!best) {
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!best || c[0] < best[0]) {
+        best = c;
       }
     }
+  }
+  if (best) {
+    state.x = clamp(best[1], -MAP_LIMIT, MAP_LIMIT);
+    state.z = clamp(best[2], -MAP_LIMIT, MAP_LIMIT);
+    return true;
+  }
+  return false;
+}
+
+// Duvar, masalar, tezgâh, korkuluklar ve dekor için çarpışma çözümü (sunucuyla uyumlu yuvarlatılmış kutu)
+export function resolvePlayerCollisions(pos) {
+  _collisionState.x = clamp(pos.x, -MAP_LIMIT, MAP_LIMIT);
+  _collisionState.z = clamp(pos.z, -MAP_LIMIT, MAP_LIMIT);
+
+  // Yuvarlatılmış kutu itme
+  for (let i = 0; i < BOX_COLLIDERS.length; i++) {
+    ejectFromExpandedBox(_collisionState, BOX_COLLIDERS[i]);
   }
 
   // Dairesel engellerden itme
   for (let i = 0; i < CIRCLE_COLLIDERS.length; i++) {
     const c = CIRCLE_COLLIDERS[i];
-    const dx = x - c.x;
-    const dz = z - c.z;
+    const dx = _collisionState.x - c.x;
+    const dz = _collisionState.z - c.z;
     const minDist = PLAYER_RADIUS + c.r;
     const distSq = dx * dx + dz * dz;
     if (distSq < minDist * minDist) {
       if (distSq > 1e-6) {
         const dist = Math.sqrt(distSq);
         const push = minDist - dist;
-        x += (dx / dist) * push;
-        z += (dz / dist) * push;
+        _collisionState.x += (dx / dist) * push;
+        _collisionState.z += (dz / dist) * push;
       } else {
-        x += minDist;
+        _collisionState.x += minDist;
       }
     }
   }
 
-  pos.x = clamp(x, -MAP_LIMIT, MAP_LIMIT);
-  pos.z = clamp(z, -MAP_LIMIT, MAP_LIMIT);
+  _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT, MAP_LIMIT);
+  _collisionState.z = clamp(_collisionState.z, -MAP_LIMIT, MAP_LIMIT);
+
+  // Harita sınırı kırpması veya dairesel itme konumu bir kutunun içine soktuysa dış kenara çıkar (en fazla 4 tur)
+  for (let round = 0; round < 4; round++) {
+    let moved = false;
+    for (let i = 0; i < BOX_COLLIDERS.length; i++) {
+      if (ejectFromExpandedBox(_collisionState, BOX_COLLIDERS[i])) {
+        moved = true;
+      }
+    }
+    _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT, MAP_LIMIT);
+    _collisionState.z = clamp(_collisionState.z, -MAP_LIMIT, MAP_LIMIT);
+    if (!moved) {
+      break;
+    }
+  }
+
+  pos.x = _collisionState.x;
+  pos.z = _collisionState.z;
 }
 
 // Düşük donanım (dokunmatik küçük ekran ya da az çekirdek): daha az ışık, küçük gölge haritası
