@@ -3470,6 +3470,10 @@ fn test_17_okey_al_son_tasla_alinamaz() {
         .iter()
         .position(|md| md.taslar.iter().any(|ft| ft.id == okey.id))
         .expect("okeyli çift masada");
+    // Pozitif kontrol: taş okeyin yerine geçerdi; red yalnız tek taş kuralından gelir
+    assert!(el.masa_dizileri()[okeyli]
+        .okey_almayi_degerlendir(kirmizi_8b.tas, el.okey())
+        .is_ok());
     assert_eq!(
         el.uygula(
             1,
