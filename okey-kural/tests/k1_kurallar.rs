@@ -295,16 +295,14 @@ fn k1_m02_hatali_acma_kilidi_kalkar_ve_el_basina_tek_ceza() {
         })]
     );
 
-    // 2) Aynı turda ikinci hatalı OtomatikAc -> kilit yok, ek ceza yok
-    let ol_ikinci = el
-        .uygula(
-            1,
-            Hamle::OtomatikAc {
-                bloklar: vec![idleri(&p13)],
-            },
-        )
-        .unwrap();
-    assert!(ol_ikinci.is_empty());
+    // 2) Aynı turda ikinci hatalı OtomatikAc -> kilit yok, ek ceza yok; hata döner, durum değişmez
+    let ikinci = el.uygula(
+        1,
+        Hamle::OtomatikAc {
+            bloklar: vec![idleri(&p13)],
+        },
+    );
+    assert_eq!(ikinci, Err(KuralHatasi::AcilisBarajiTutmadi));
     assert_eq!(el.cezalar().len(), 1);
 
     // 3) Aynı turda geçerli OtomatikAc -> başarıyla açar!
@@ -378,15 +376,13 @@ fn k1_m02_hatali_acma_kilidi_kalkar_ve_el_basina_tek_ceza() {
 
     // Tur 2: Oyuncu 2 aynı elde ikinci kez hatalı açma dener -> ceza yazılmaz!
     el2.uygula(2, Hamle::DestedenCek).unwrap();
-    let o2_tur2 = el2
-        .uygula(
-            2,
-            Hamle::OtomatikAc {
-                bloklar: vec![vec![t2_a.id, t2_b.id]],
-            },
-        )
-        .unwrap();
-    assert!(o2_tur2.is_empty());
+    let o2_tur2 = el2.uygula(
+        2,
+        Hamle::OtomatikAc {
+            bloklar: vec![vec![t2_a.id, t2_b.id]],
+        },
+    );
+    assert_eq!(o2_tur2, Err(KuralHatasi::AcilisBarajiTutmadi));
     assert_eq!(
         el2.cezalar(),
         &[Ceza {

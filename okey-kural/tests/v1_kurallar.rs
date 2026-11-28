@@ -1962,15 +1962,13 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
 
     // Aynı turda 2. hatalı OtomatikAc denemesi kilitlenmez ama ek ceza yazılmaz, durum değişmez.
     let onceki = el.clone();
-    let ol1_tekrar = el
-        .uygula(
-            1,
-            Hamle::OtomatikAc {
-                bloklar: vec![idleri(&o1_p13)],
-            },
-        )
-        .unwrap();
-    assert!(ol1_tekrar.is_empty());
+    let ol1_tekrar = el.uygula(
+        1,
+        Hamle::OtomatikAc {
+            bloklar: vec![idleri(&o1_p13)],
+        },
+    );
+    assert_eq!(ol1_tekrar, Err(KuralHatasi::AcilisBarajiTutmadi));
     assert_eq!(el, onceki);
     assert_eq!(el.cezalar().len(), 1);
 
@@ -2005,15 +2003,13 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     )
     .unwrap();
     assert_eq!(el.cezalar().len(), 2);
-    let ol_o2_tekrar = el
-        .uygula(
-            2,
-            Hamle::OtomatikAc {
-                bloklar: vec![vec![o2_t1.id, o2_t2.id]],
-            },
-        )
-        .unwrap();
-    assert!(ol_o2_tekrar.is_empty());
+    let ol_o2_tekrar = el.uygula(
+        2,
+        Hamle::OtomatikAc {
+            bloklar: vec![vec![o2_t1.id, o2_t2.id]],
+        },
+    );
+    assert_eq!(ol_o2_tekrar, Err(KuralHatasi::AcilisBarajiTutmadi));
     assert_eq!(el.cezalar().len(), 2);
     el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
 
@@ -2053,17 +2049,15 @@ fn test_v1_06_hatali_acma_turda_bir_kez_ve_sonraki_turda_tekrar() {
     // Tur 2 (Oyuncu 2): aynı el içinde sonraki turda tekrar hatalı açma denemesi cezasızdır (el başına en çok 1).
     el.uygula(2, Hamle::DestedenCek).unwrap();
     assert!(!el.bu_turda_hatali_acti());
-    let ol_o2_2 = el
-        .uygula(
-            2,
-            Hamle::OtomatikAc {
-                bloklar: vec![vec![o2_t1.id, o2_t2.id]],
-            },
-        )
-        .unwrap();
-    assert!(ol_o2_2.is_empty());
+    let ol_o2_2 = el.uygula(
+        2,
+        Hamle::OtomatikAc {
+            bloklar: vec![vec![o2_t1.id, o2_t2.id]],
+        },
+    );
+    assert_eq!(ol_o2_2, Err(KuralHatasi::AcilisBarajiTutmadi));
     assert_eq!(el.cezalar().len(), 2);
-    assert!(gorunum(&el, 2).unwrap().bu_turda_hatali_acti);
+    assert!(!gorunum(&el, 2).unwrap().bu_turda_hatali_acti);
 
     tas_korunumu_dogrula(&el);
 }

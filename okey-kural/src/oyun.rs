@@ -953,14 +953,16 @@ impl El {
 
         // Ne seri/per eşiğine ne de çift eşiğine ulaşıldı: taşlar elde kalır.
         // El başına en çok bir HataliAcma (+101) cezası yazılır; oyuncu yeniden açmayı deneyebilir.
-        self.bu_turda_hatali_acti = true;
         let daha_once_hatali_acti = self
             .cezalar
             .iter()
             .any(|c| c.oyuncu == oyuncu && c.tur == CezaTuru::HataliAcma);
         if daha_once_hatali_acti {
-            Ok(Vec::new())
+            // Ceza bu elde zaten yazıldı: durum değişmez, oyuncuya yalnız hata döner
+            // (sunucu tam durum yayını yapmaz; spam yükseltmesi olmaz).
+            Err(KuralHatasi::AcilisBarajiTutmadi)
         } else {
+            self.bu_turda_hatali_acti = true;
             let ceza = Ceza {
                 oyuncu,
                 tur: CezaTuru::HataliAcma,

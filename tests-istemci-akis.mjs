@@ -29,7 +29,7 @@ import {
   computeZoneMeldLayout,
 } from './client/src/okey-table3d.js';
 import { TABLE_HALF, TILE_D, TILE_H } from './client/src/okey-tiles.js';
-import { evaluateRackBlocks, sortRackAsSeri } from './client/src/okey-ui.js';
+import { evaluateRackBlocks, sortRackAsSeri, sortRackAsCift } from './client/src/okey-ui.js';
 import { isSoftwareRendererName } from './client/src/perf.js';
 import {
   DEFAULT_SETTINGS,
@@ -1459,6 +1459,30 @@ test('sortRackAsSeri: 5-7 + okey boşluğu doldurarak 5-6-7 (= 18) serisini tama
   const noMatchSlots = sortRackAsSeri(noMatchHand, okey);
   const noMatchBlocks = extractRackBlocks(noMatchSlots);
   assert.deepEqual(noMatchBlocks[noMatchBlocks.length - 1], [14]);
+});
+
+// --- 13) Çift diz: iki okey tek başına çift olarak dizilmez (K1 #13) ---
+test('sortRackAsCift: iki okey yan yana 2li blok olmaz, tek taşlarla çift olur', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Sari', sayi: 5 };
+  const hand = [
+    normal(1, 'Kirmizi', 9), normal(2, 'Kirmizi', 9),
+    normal(3, 'Mavi', 3), normal(4, 'Mavi', 3),
+    normal(5, 'Siyah', 11), normal(6, 'Mavi', 7),
+    normal(7, 'Sari', 5), normal(8, 'Sari', 5), // iki gerçek okey
+  ];
+  const blocks = extractRackBlocks(sortRackAsCift(hand, okey));
+  const jokerIds = new Set([7, 8]);
+  for (const b of blocks) {
+    if (b.length === 2) assert.ok(!(jokerIds.has(b[0]) && jokerIds.has(b[1])), `iki okey çift olmamalı: ${b}`);
+  }
+  const all = blocks.flat().sort((a, b) => a - b);
+  assert.deepEqual(all, [1, 2, 3, 4, 5, 6, 7, 8]);
+  // Her okey bir tek taşla 2'li blokta
+  for (const j of jokerIds) {
+    const b = blocks.find((x) => x.includes(j));
+    assert.equal(b.length, 2);
+  }
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

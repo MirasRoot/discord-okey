@@ -564,7 +564,7 @@ export function sortRackAsSeri(handTiles, okey) {
   return placeGroupsIntoRack(groups);
 }
 
-function sortRackAsCift(handTiles, okey) {
+export function sortRackAsCift(handTiles, okey) {
   const jokers = [];
   const buckets = new Map();
   for (let i = 0; i < handTiles.length; i++) {
@@ -599,8 +599,24 @@ function sortRackAsCift(handTiles, okey) {
   });
 
   const groups = pairs.map((p) => p.ids.slice(0, 2));
-  if (jokers.length > 0) groups.push(jokers.map((ft) => ft.id));
-  if (singles.length > 0) groups.push(singles.map((s) => s.ids[0]));
+  // İki okey tek başına çift olamaz (kural motoru reddeder): her okey en yüksek
+  // değerli tek taşla çift olur; eşleşmeyen okey(ler) tek taşlar arasında kalır.
+  const singlesByValue = singles.slice().sort((a, b) => b.sayi - a.sayi);
+  const usedSingles = new Set();
+  const leftoverJokers = [];
+  for (const ft of jokers) {
+    const partner = singlesByValue.find((s) => !usedSingles.has(s));
+    if (partner) {
+      usedSingles.add(partner);
+      groups.push([partner.ids[0], ft.id]);
+    } else {
+      leftoverJokers.push(ft.id);
+    }
+  }
+  const restSingles = singles.filter((s) => !usedSingles.has(s)).map((s) => s.ids[0]);
+  if (restSingles.length > 0 || leftoverJokers.length > 0) {
+    groups.push([...restSingles, ...leftoverJokers]);
+  }
 
   return placeGroupsIntoRack(groups);
 }
@@ -2221,11 +2237,25 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     const el = document.activeElement;
     if (!el) return false;
     const tag = el.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+    return (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      Boolean(el.isContentEditable)
+    );
   }
 
   function handleShortcut(code) {
     if (hasOpenModal() || isEditableElementFocused()) return false;
+    // Enter odaktaki düğmenin kendi tıklamasını ezmesin
+    if (
+      (code === 'Enter' || code === 'NumpadEnter') &&
+      typeof document !== 'undefined' &&
+      document.activeElement &&
+      document.activeElement.tagName === 'BUTTON'
+    ) {
+      return false;
+    }
     const ts = myTableId !== null ? tables[myTableId] : null;
     if (!ts || !isTablePlayerMode(ts)) return false;
 

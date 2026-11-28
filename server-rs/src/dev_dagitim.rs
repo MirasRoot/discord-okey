@@ -405,7 +405,7 @@ mod tests {
 
             let baskasinda_islek_var = (0..OYUNCU_SAYISI)
                 .filter(|&o| o != ilk_oyuncu)
-                .any(|o| sim.eller()[o].iter().any(|ft| sim.tas_masaya_islek_mi(ft.tas)));
+                .any(|o| sim.eller()[o].iter().any(|ft| sim.tas_oyuncu_icin_islek_mi(o, ft.tas)));
             assert!(
                 baskasinda_islek_var,
                 "açılan dizilere başka oyuncunun elinden işlenebilecek taş kalmalı"

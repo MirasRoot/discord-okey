@@ -82,6 +82,8 @@ pub enum KuralHatasi {
     TakimArkadasinaIslenemez,
     /// Aynı turda bir masa dizisine en çok 2 taş işlenebilir.
     IslemeSiniriAsildi,
+    /// Otomatik açma barajı (101 puan / 5 çift) tutmadı; hatalı açma cezası bu elde zaten yazıldı.
+    AcilisBarajiTutmadi,
 }
 
 impl fmt::Display for KuralHatasi {
@@ -159,6 +161,9 @@ impl fmt::Display for KuralHatasi {
             }
             KuralHatasi::IslemeSiniriAsildi => {
                 write!(f, "aynı turda bir diziye en çok 2 taş işlenebilir")
+            }
+            KuralHatasi::AcilisBarajiTutmadi => {
+                write!(f, "açmak için 101 puan ya da 5 çift gerekiyor")
             }
         }
     }
