@@ -1902,15 +1902,19 @@ impl World {
             // Okey taşının üstüne bırakılan taş okeyin yerine geçemiyorsa (ör. seri ucuna uzatma)
             // istemcinin isabet kutusu normal işlemeyi gölgelemesin: aynı taş Isle olarak denenir.
             let ilk = session.oyun.hamle_uygula(seat, hamle.clone());
+            // Gerçekten uygulanan hamle (geri düşüş olduysa Isle): bonus ve el sonu tekrarı bunu kullanır
+            let mut hamle = hamle;
             let sonuc = match (&hamle, ilk) {
                 (Hamle::OkeyAl { masa_dizi, tas }, Err(okey_kural::KuralHatasi::IslemeBasarisiz)) => {
-                    session.oyun.hamle_uygula(
-                        seat,
-                        Hamle::Isle {
-                            masa_dizi: *masa_dizi,
-                            tas: *tas,
-                        },
-                    )
+                    let yedek = Hamle::Isle {
+                        masa_dizi: *masa_dizi,
+                        tas: *tas,
+                    };
+                    let r = session.oyun.hamle_uygula(seat, yedek.clone());
+                    if r.is_ok() {
+                        hamle = yedek;
+                    }
+                    r
                 }
                 (_, r) => r,
             };
