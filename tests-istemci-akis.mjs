@@ -1690,7 +1690,7 @@ test('mergeYanciRackSlots: gelen yuvalar boşluklar ve TasId 0 dahil birebir kor
   assert.notEqual(out, serverSlots); // yeni dizi döner
 });
 
-test('mergeYanciRackSlots: eksik id (yarış durumu) ilk boş yuvalara eklenir, mevcutlar kaymaz', () => {
+test('mergeYanciRackSlots: eksik id (yarış durumu) 2. sıranın ilk boş yuvalarına eklenir, mevcutlar kaymaz', () => {
   const hand = [
     { id: 10 },
     { id: 20 },
@@ -1704,11 +1704,11 @@ test('mergeYanciRackSlots: eksik id (yarış durumu) ilk boş yuvalara eklenir, 
   const out = mergeYanciRackSlots(serverSlots, hand);
   assert.equal(out.length, 30);
   assert.equal(out[0], 10);
-  assert.equal(out[1], 30); // ilk boş yuva
   assert.equal(out[2], 20);
-  assert.equal(out[3], 40); // ikinci boş yuva
-  for (let i = 4; i < 30; i++) {
-    assert.equal(out[i], null);
+  assert.equal(out[15], 30); // 2. sıranın ilk boş yuvası (oyuncu istemcisiyle aynı)
+  assert.equal(out[16], 40);
+  for (let i = 0; i < 30; i++) {
+    if (![0, 2, 15, 16].includes(i)) assert.equal(out[i], null);
   }
 });
 
@@ -1721,13 +1721,14 @@ test('mergeYanciRackSlots: elde olmayan fazla id, tekrarlı id ve bozuk öğeler
   serverSlots[8] = '8'; // geçersiz tip -> null
   serverSlots[10] = 8; // geçerli
   serverSlots[12] = 77; // elde yok -> null
-  // 12 elde var ama serverSlots'ta yok -> ilk boş yuva (0)
+  // 12 elde var ama serverSlots'ta yok -> 2. sıranın ilk boş yuvası (15)
 
   const snapBefore = serverSlots.slice();
   const out = mergeYanciRackSlots(serverSlots, hand);
   assert.deepEqual(serverSlots, snapBefore); // kaynak değişmez
   assert.equal(out.length, 30);
-  assert.equal(out[0], 12); // eksik taş ilk boş yuvaya
+  assert.equal(out[15], 12); // eksik taş 2. sıranın ilk boş yuvasına
+  assert.equal(out[0], null);
   assert.equal(out[1], null);
   assert.equal(out[4], 5);
   assert.equal(out[6], null);
@@ -1744,28 +1745,27 @@ test('mergeYanciRackSlots: kısa, uzun ve boş/null yuvalar 30 yuvaya normalize 
   // Kısa yuvalar (5 eleman) -> 30'a tamamlanır
   const shortOut = mergeYanciRackSlots([null, 3, null, 4], [{ id: 3 }, { id: 4 }, { id: 9 }]);
   assert.equal(shortOut.length, 30);
-  assert.equal(shortOut[0], 9);
+  assert.equal(shortOut[15], 9);
   assert.equal(shortOut[1], 3);
-  assert.equal(shortOut[2], null);
   assert.equal(shortOut[3], 4);
-  for (let i = 4; i < 30; i++) assert.equal(shortOut[i], null);
+  for (let i = 0; i < 30; i++) if (![1, 3, 15].includes(i)) assert.equal(shortOut[i], null);
 
-  // 30'dan uzun yuvalar: 30. indeks dışındaki taş elde varsa ilk boş yuvaya düşer
+  // 30'dan uzun yuvalar: 30. indeks dışındaki taş elde varsa 2. sıranın ilk boş yuvasına düşer
   const overSlots = new Array(35).fill(null);
   overSlots[2] = 1;
   overSlots[32] = 2; // 30 sınırı dışında
   const overOut = mergeYanciRackSlots(overSlots, [{ id: 1 }, { id: 2 }]);
   assert.equal(overOut.length, 30);
-  assert.equal(overOut[0], 2);
-  assert.equal(overOut[1], null);
+  assert.equal(overOut[15], 2);
+  assert.equal(overOut[0], null);
   assert.equal(overOut[2], 1);
 
-  // null/boş yuvalar: eldeki tüm taşlar sırayla başa yerleşir
+  // null/boş yuvalar: eldeki tüm taşlar 2. sıradan başlayarak sırayla yerleşir
   const emptyOut = mergeYanciRackSlots(null, [{ id: 11 }, { id: 22 }]);
   assert.equal(emptyOut.length, 30);
-  assert.equal(emptyOut[0], 11);
-  assert.equal(emptyOut[1], 22);
-  assert.equal(emptyOut[2], null);
+  assert.equal(emptyOut[15], 11);
+  assert.equal(emptyOut[16], 22);
+  assert.equal(emptyOut[0], null);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

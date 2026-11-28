@@ -658,17 +658,23 @@ export function mergeYanciRackSlots(serverSlots, handTiles, rackSize = RACK_SIZE
     }
   }
 
-  let nextEmpty = 0;
+  // Eksik taşlar (ör. yeni çekilen, dizilim henüz gelmedi) oyuncunun istemcisindeki gibi önce
+  // 2. sıranın ilk boş yuvasına, yoksa 1. sıraya konur; dizilim gelince yancıda sıçrama olmaz.
+  const secondRow = size > RACK_COLS ? RACK_COLS : 0;
+  const findEmpty = () => {
+    for (let k = 0; k < size; k++) {
+      const idx = (secondRow + k) % size;
+      if (result[idx] === null) return idx;
+    }
+    return -1;
+  };
   for (let i = 0; i < handIds.length; i++) {
     const id = handIds[i];
     if (placed.has(id)) continue;
-    while (nextEmpty < size && result[nextEmpty] !== null) {
-      nextEmpty += 1;
-    }
-    if (nextEmpty >= size) break;
-    result[nextEmpty] = id;
+    const slot = findEmpty();
+    if (slot < 0) break;
+    result[slot] = id;
     placed.add(id);
-    nextEmpty += 1;
   }
 
   return result;
@@ -2781,11 +2787,17 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
             ? ts.gorunum.yuvalar
             : null;
         if (rawYuvalar !== null) {
+          ts.yanciServerSlots = true;
           ts.lastHandKey = handKey;
           ts.pendingDrawTarget = null;
           clearSelectionState(ts);
           ts.rackSlots = mergeYanciRackSlots(rawYuvalar, ts.gorunum.izlenen_el, RACK_SIZE);
         } else {
+          // Sunucu dizilimi kalktıysa (ör. koltuğa başkası oturdu) varsayılan dizilim yeniden kurulsun
+          if (ts.yanciServerSlots) {
+            ts.yanciServerSlots = false;
+            ts.lastHandKey = '';
+          }
           syncRackWithHand(ts, ts.gorunum.izlenen_el, handKey);
         }
       }
