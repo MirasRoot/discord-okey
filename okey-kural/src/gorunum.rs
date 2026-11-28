@@ -49,7 +49,7 @@ pub struct OyuncuGorunumu {
     pub soldan_geri_birakabilir: bool,
     /// Oyuncu bu turda soldan aldığı taşı geri bıraktı mı (tekrar soldan alamaz, desteden çekmelidir)?
     pub soldan_geri_birakti: bool,
-    /// Oyuncu bu turda hatalı açma yaptı mı (aynı turda tekrar açma deneyemez)?
+    /// Oyuncu bu turda hatalı açma yaptı mı (bilgi amaçlı; tekrar açma kilidi uygulanmaz)?
     pub bu_turda_hatali_acti: bool,
     pub masa: AcikMasaBilgisi,
 }

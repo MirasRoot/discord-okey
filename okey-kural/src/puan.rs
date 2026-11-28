@@ -25,6 +25,14 @@ pub fn el_kalan_puani(el_taslari: &[FizikselTas], okey: TasDegeri) -> i32 {
     el_taslari.iter().map(|ft| ft.tas.elde_puani(okey)).sum()
 }
 
+/// Bir oyuncunun elindeki gerçek okey (joker) sayısını döndürür (sahte okey sayılmaz).
+fn eldeki_gercek_okey_sayisi(el_taslari: &[FizikselTas], okey: TasDegeri) -> i32 {
+    el_taslari
+        .iter()
+        .filter(|ft| ft.tas.okey_mi(okey))
+        .count() as i32
+}
+
 /// Cezalar hariç salt el bitiş puanlarını hesaplar (GDD 6.8).
 pub fn el_ham_puanlari(el: &El) -> [i32; OYUNCU_SAYISI] {
     let mut puanlar = [0i32; OYUNCU_SAYISI];
@@ -34,11 +42,13 @@ pub fn el_ham_puanlari(el: &El) -> [i32; OYUNCU_SAYISI] {
         ElDurumu::DevamEdiyor | ElDurumu::Bitti(Bitis::DortCiftIptal) => puanlar,
         ElDurumu::Bitti(Bitis::DesteBitti) => {
             for o in 0..OYUNCU_SAYISI {
+                let el_taslari = &el.eller()[o];
                 puanlar[o] = match el.acilislar()[o] {
-                    AcilisTuru::Acilmadi => 202,
-                    AcilisTuru::SeriVeyaPer | AcilisTuru::Cift => {
-                        el_kalan_puani(&el.eller()[o], okey)
+                    AcilisTuru::Acilmadi => {
+                        202 + eldeki_gercek_okey_sayisi(el_taslari, okey) * 101
                     }
+                    AcilisTuru::SeriVeyaPer => el_kalan_puani(el_taslari, okey),
+                    AcilisTuru::Cift => el_kalan_puani(el_taslari, okey) * 2,
                 };
             }
             puanlar
@@ -59,9 +69,10 @@ pub fn el_ham_puanlari(el: &El) -> [i32; OYUNCU_SAYISI] {
                 } else if es == Some(o) {
                     puanlar[o] = 0;
                 } else {
-                    let kalan = el_kalan_puani(&el.eller()[o], okey);
+                    let el_taslari = &el.eller()[o];
+                    let kalan = el_kalan_puani(el_taslari, okey);
                     let acilis = el.acilislar()[o];
-                    puanlar[o] = match (tur, acilis) {
+                    let taban = match (tur, acilis) {
                         (BitisTuru::Normal, AcilisTuru::SeriVeyaPer) => kalan,
                         (BitisTuru::Normal, AcilisTuru::Cift) => kalan * 2,
                         (BitisTuru::Normal, AcilisTuru::Acilmadi) => 202,
@@ -81,6 +92,12 @@ pub fn el_ham_puanlari(el: &El) -> [i32; OYUNCU_SAYISI] {
                         (BitisTuru::Elden, _) => 404,
                         (BitisTuru::EldenOkeyle, _) => 808,
                     };
+                    let acilmayan_okey_ek = if acilis == AcilisTuru::Acilmadi {
+                        eldeki_gercek_okey_sayisi(el_taslari, okey) * 101
+                    } else {
+                        0
+                    };
+                    puanlar[o] = taban + acilmayan_okey_ek;
                 }
             }
             puanlar
