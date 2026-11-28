@@ -69,7 +69,9 @@ export function registerSceneTexture(tex, opts = {}) {
 // WebGL bağlamı geri yüklendiğinde önbellekteki tüm sahne dokularını yeniden yüklemeye işaretle
 export function markCachedTexturesForRestore() {
   for (const tex of trackedTextures) {
-    if (tex) tex.needsUpdate = true;
+    if (tex && isImageReady(tex.image)) {
+      tex.needsUpdate = true;
+    }
   }
 }
 

@@ -143,6 +143,7 @@ pub struct WelcomeMsg<'a> {
 pub struct JoinHataMsg<'a> {
     pub t: &'static str,
     pub mesaj: &'a str,
+    pub kalici: bool,
 }
 
 #[derive(Serialize)]

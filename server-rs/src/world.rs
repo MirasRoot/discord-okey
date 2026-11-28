@@ -1543,6 +1543,7 @@ impl World {
             if let Ok(raw) = serde_json::to_string(&JoinHataMsg {
                 t: "join_hata",
                 mesaj,
+                kalici: true,
             }) {
                 let _ = tx.try_send(raw);
             }

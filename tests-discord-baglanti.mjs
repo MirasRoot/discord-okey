@@ -342,11 +342,18 @@ test('isPermanentJoinError: kalıcı ve geçici join_hata mesajlarını doğru a
     isPermanentJoinError('Discord etkinliğinden ayrıldığın için bağlantın kapatıldı.'),
     true
   );
-  assert.equal(isPermanentJoinError('Discord doğrulaması başarısız.'), true);
+  assert.equal(
+    isPermanentJoinError('Discord doğrulaması başarısız.', { kalici: true }),
+    true
+  );
   assert.equal(isPermanentJoinError('Herhangi bir hata', { kalici: true }), true);
   assert.equal(isPermanentJoinError('Herhangi bir hata', { fatal: true }), true);
 
-  assert.equal(isPermanentJoinError('Sunucu geçici olarak meşgul.'), false);
+  assert.equal(
+    isPermanentJoinError('Discord doğrulaması başarısız.', { kalici: false }),
+    false
+  );
+  assert.equal(isPermanentJoinError('Discord doğrulaması başarısız.'), false);
   assert.equal(isPermanentJoinError(''), false);
   assert.equal(isPermanentJoinError(null), false);
 });
@@ -471,9 +478,14 @@ test('createNetClient (Discord): onConnected yalnız welcome alınınca çağrı
       sock.emit('open');
       assert.equal(connectCount, 1);
       sock.emit('message', {
-        data: JSON.stringify({ t: 'join_hata', mesaj: 'Sunucu geçici olarak meşgul.' }),
+        data: JSON.stringify({
+          t: 'join_hata',
+          mesaj: 'Discord doğrulaması başarısız.',
+          kalici: false,
+        }),
       });
       const lastErr = joinErrors[joinErrors.length - 1];
+      assert.equal(lastErr.mesaj, 'Discord doğrulaması başarısız.');
       assert.equal(lastErr.info.retrying, true);
       assert.equal(lastErr.info.fatal, false);
       assert.equal(lastErr.info.attempt, attempt);
@@ -485,7 +497,7 @@ test('createNetClient (Discord): onConnected yalnız welcome alınınca çağrı
     const lastSock = sockets[sockets.length - 1];
     lastSock.emit('open');
     lastSock.emit('message', {
-      data: JSON.stringify({ t: 'join_hata', mesaj: 'Oda dolu.' }),
+      data: JSON.stringify({ t: 'join_hata', mesaj: 'Oda dolu.', kalici: true }),
     });
     const fatalErr = joinErrors[joinErrors.length - 1];
     assert.equal(fatalErr.mesaj, 'Oda dolu.');
@@ -523,9 +535,14 @@ test('createNetClient (Discord): hasWelcomed dalında art arda 5 geçici join_ha
       const sock = sockets[sockets.length - 1];
       sock.emit('open');
       sock.emit('message', {
-        data: JSON.stringify({ t: 'join_hata', mesaj: 'Geçici hata' }),
+        data: JSON.stringify({
+          t: 'join_hata',
+          mesaj: 'Discord doğrulaması başarısız.',
+          kalici: false,
+        }),
       });
       const err = joinErrors[joinErrors.length - 1];
+      assert.equal(err.mesaj, 'Discord doğrulaması başarısız.');
       assert.equal(err.info.attempt, attempt);
       assert.equal(err.info.retrying, true);
       assert.equal(err.info.fatal, false);
@@ -547,9 +564,14 @@ test('createNetClient (Discord): hasWelcomed dalında art arda 5 geçici join_ha
       const sock = sockets[sockets.length - 1];
       sock.emit('open');
       sock.emit('message', {
-        data: JSON.stringify({ t: 'join_hata', mesaj: 'Geçici hata' }),
+        data: JSON.stringify({
+          t: 'join_hata',
+          mesaj: 'Discord doğrulaması başarısız.',
+          kalici: false,
+        }),
       });
       const err = joinErrors[joinErrors.length - 1];
+      assert.equal(err.mesaj, 'Discord doğrulaması başarısız.');
       assert.equal(err.info.attempt, attempt);
       assert.equal(err.info.retrying, true);
       assert.equal(err.info.fatal, false);
@@ -560,9 +582,14 @@ test('createNetClient (Discord): hasWelcomed dalında art arda 5 geçici join_ha
     const fifthSock = sockets[sockets.length - 1];
     fifthSock.emit('open');
     fifthSock.emit('message', {
-      data: JSON.stringify({ t: 'join_hata', mesaj: 'Geçici hata' }),
+      data: JSON.stringify({
+        t: 'join_hata',
+        mesaj: 'Discord doğrulaması başarısız.',
+        kalici: false,
+      }),
     });
     const fifthErr = joinErrors[joinErrors.length - 1];
+    assert.equal(fifthErr.mesaj, 'Discord doğrulaması başarısız.');
     assert.equal(fifthErr.info.attempt, 5);
     assert.equal(fifthErr.info.retrying, false);
     assert.equal(fifthErr.info.fatal, true);
@@ -571,7 +598,55 @@ test('createNetClient (Discord): hasWelcomed dalında art arda 5 geçici join_ha
   });
 });
 
-test('createNetClient (Discord): Discord doğrulaması başarısız. hem ilk katılımda hem yeniden bağlanmada anında fatal olur', () => {
+test('createNetClient (Discord): Discord doğrulaması başarısız. kalici:false ile ilk katılımda 2 kez yeniden dener, 3. hatada fatal olur', () => {
+  withFakeNetEnv(({ sockets, pendingTimeouts, flushNextTimeout }) => {
+    const errors = [];
+    const net = createNetClient({
+      onJoinError(mesaj, info) {
+        errors.push({ mesaj, info });
+      },
+    });
+    net.connectDiscord({ accessToken: 'tok-temp', instanceId: 'inst-temp' });
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const sock = sockets[sockets.length - 1];
+      sock.emit('open');
+      sock.emit('message', {
+        data: JSON.stringify({
+          t: 'join_hata',
+          mesaj: 'Discord doğrulaması başarısız.',
+          kalici: false,
+        }),
+      });
+      const err = errors[errors.length - 1];
+      assert.equal(err.mesaj, 'Discord doğrulaması başarısız.');
+      assert.equal(err.info.retrying, true);
+      assert.equal(err.info.fatal, false);
+      assert.equal(err.info.attempt, attempt);
+      assert.equal(pendingTimeouts.size, 1);
+      flushNextTimeout();
+    }
+
+    const thirdSock = sockets[sockets.length - 1];
+    thirdSock.emit('open');
+    thirdSock.emit('message', {
+      data: JSON.stringify({
+        t: 'join_hata',
+        mesaj: 'Discord doğrulaması başarısız.',
+        kalici: false,
+      }),
+    });
+    assert.equal(sockets.length, 3);
+    assert.equal(errors.length, 3);
+    assert.equal(errors[2].mesaj, 'Discord doğrulaması başarısız.');
+    assert.equal(errors[2].info.retrying, false);
+    assert.equal(errors[2].info.fatal, true);
+    assert.equal(errors[2].info.attempt, 3);
+    assert.equal(pendingTimeouts.size, 0);
+  });
+});
+
+test('createNetClient (Discord): Discord doğrulaması başarısız. kalici:true ile hem ilk katılımda hem yeniden bağlanmada anında fatal olur', () => {
   withFakeNetEnv(({ sockets, pendingTimeouts, flushNextTimeout }) => {
     const initialErrors = [];
     const net1 = createNetClient({
@@ -582,7 +657,11 @@ test('createNetClient (Discord): Discord doğrulaması başarısız. hem ilk kat
     net1.connectDiscord({ accessToken: 'bad-tok', instanceId: 'inst-3' });
     sockets[0].emit('open');
     sockets[0].emit('message', {
-      data: JSON.stringify({ t: 'join_hata', mesaj: 'Discord doğrulaması başarısız.' }),
+      data: JSON.stringify({
+        t: 'join_hata',
+        mesaj: 'Discord doğrulaması başarısız.',
+        kalici: true,
+      }),
     });
     assert.equal(initialErrors.length, 1);
     assert.equal(initialErrors[0].mesaj, 'Discord doğrulaması başarısız.');
@@ -607,7 +686,11 @@ test('createNetClient (Discord): Discord doğrulaması başarısız. hem ilk kat
     const retrySock = sockets[sockets.length - 1];
     retrySock.emit('open');
     retrySock.emit('message', {
-      data: JSON.stringify({ t: 'join_hata', mesaj: 'Discord doğrulaması başarısız.' }),
+      data: JSON.stringify({
+        t: 'join_hata',
+        mesaj: 'Discord doğrulaması başarısız.',
+        kalici: true,
+      }),
     });
     assert.equal(reconnectErrors.length, 1);
     assert.equal(reconnectErrors[0].mesaj, 'Discord doğrulaması başarısız.');

@@ -768,8 +768,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                             instance_id.as_deref(),
                                         ) {
                                             (Some(client), Some(tok), Some(inst))
-                                                if discord::validate_access_token(tok)
-                                                    && discord::validate_instance_id(inst) =>
+                                                if discord::validate_instance_id(inst) =>
                                             {
                                                 match client.fetch_me(tok).await {
                                                     Ok(user) => {
@@ -778,29 +777,39 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                                             .await
                                                         {
                                                             Ok(()) => {
-                                                                Some((inst.to_owned(), user))
+                                                                Ok((inst.to_owned(), user))
                                                             }
-                                                            Err(_) => None,
+                                                            Err(_) => Err(false),
                                                         }
                                                     }
-                                                    Err(_) => None,
+                                                    Err(
+                                                        DiscordError::Unauthorized
+                                                        | DiscordError::InvalidInput,
+                                                    ) => Err(true),
+                                                    Err(_) => Err(false),
                                                 }
                                             }
-                                            _ => None,
+                                            _ => Err(false),
                                         }
                                     } else {
-                                        None
+                                        Err(false)
                                     };
 
-                                    let Some((inst, user)) = verified else {
-                                        if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
-                                            t: "join_hata",
-                                            mesaj: JOIN_ERR_DISCORD,
-                                        }) {
-                                            let _ = tx.try_send(err_raw);
+                                    let (inst, user) = match verified {
+                                        Ok(pair) => pair,
+                                        Err(kalici) => {
+                                            if let Ok(err_raw) =
+                                                serde_json::to_string(&JoinHataMsg {
+                                                    t: "join_hata",
+                                                    mesaj: JOIN_ERR_DISCORD,
+                                                    kalici,
+                                                })
+                                            {
+                                                let _ = tx.try_send(err_raw);
+                                            }
+                                            flush_writer = true;
+                                            break;
                                         }
-                                        flush_writer = true;
-                                        break;
                                     };
 
                                     (
@@ -815,6 +824,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
                                             t: "join_hata",
                                             mesaj: JOIN_ERR_WEB_DISABLED,
+                                            kalici: true,
                                         }) {
                                             let _ = tx.try_send(err_raw);
                                         }
@@ -847,6 +857,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                     if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
                                         t: "join_hata",
                                         mesaj: JOIN_ERR_DISCORD,
+                                        kalici: false,
                                     }) {
                                         let _ = tx.try_send(err_raw);
                                     }
@@ -860,6 +871,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                 if let Ok(err_raw) = serde_json::to_string(&JoinHataMsg {
                                     t: "join_hata",
                                     mesaj: "Oda dolu.",
+                                    kalici: true,
                                 }) {
                                     let _ = tx.try_send(err_raw);
                                 }
@@ -3385,5 +3397,94 @@ mod tests {
             .find(|p| p["id"] == pid2)
             .expect("p2 snapshot");
         assert_eq!(p2_snap["seat"], 0);
+    }
+
+    #[tokio::test]
+    async fn discord_join_hata_kalici_alani_dogrulama() {
+        let (discord, _mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        let ip_limiter = Arc::clone(&state.ip_limiter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn discord_join_expect_error(addr: SocketAddr, payload: &str) -> Value {
+            let (mut stream, mut buf) = ws_connect(addr).await;
+            ws_send_text(&mut stream, payload).await;
+            let (opcode, raw) = ws_read_frame(&mut stream, &mut buf)
+                .await
+                .expect("join_hata çerçevesi bekleniyordu");
+            assert_eq!(opcode, 0x1);
+            let msg: Value = serde_json::from_slice(&raw).expect("join_hata JSON");
+            let closed = ws_read_frame(&mut stream, &mut buf).await;
+            assert!(
+                matches!(closed, None | Some((0x8, _))),
+                "bağlantı kapatılmalıydı, gelen: {closed:?}"
+            );
+            msg
+        }
+
+        // 1) fetch_me -> Unauthorized (401) => kalici: true
+        let unauth = discord_join_expect_error(
+            addr,
+            r#"{"t":"join","mode":"discord","access_token":"tok_wrong","instance_id":"inst-1:abc"}"#,
+        )
+        .await;
+        assert_eq!(unauth["t"], "join_hata");
+        assert_eq!(unauth["mesaj"], JOIN_ERR_DISCORD);
+        assert_eq!(unauth["kalici"], true);
+
+        // 2) fetch_me -> InvalidInput (geçersiz jeton biçimi) => kalici: true
+        let invalid_tok = discord_join_expect_error(
+            addr,
+            r#"{"t":"join","mode":"discord","access_token":"tok with space","instance_id":"inst-1:abc"}"#,
+        )
+        .await;
+        assert_eq!(invalid_tok["t"], "join_hata");
+        assert_eq!(invalid_tok["mesaj"], JOIN_ERR_DISCORD);
+        assert_eq!(invalid_tok["kalici"], true);
+
+        // 3) fetch_me -> Busy (429 hız sınırı) => kalici: false
+        let busy = discord_join_expect_error(
+            addr,
+            r#"{"t":"join","mode":"discord","access_token":"tok_429_user","instance_id":"inst-1:abc"}"#,
+        )
+        .await;
+        assert_eq!(busy["t"], "join_hata");
+        assert_eq!(busy["mesaj"], JOIN_ERR_DISCORD);
+        assert_eq!(busy["kalici"], false);
+
+        // 4) verify_instance başarısızlığı (500 Upstream) => kalici: false
+        let verify_err = discord_join_expect_error(
+            addr,
+            r#"{"t":"join","mode":"discord","access_token":"tok_ok","instance_id":"inst-500"}"#,
+        )
+        .await;
+        assert_eq!(verify_err["t"], "join_hata");
+        assert_eq!(verify_err["mesaj"], JOIN_ERR_DISCORD);
+        assert_eq!(verify_err["kalici"], false);
+
+        // 5) IP hız sınırı aşıldığında => kalici: false
+        {
+            let loopback: IpAddr = "127.0.0.1".parse().expect("loopback ip");
+            let now = Instant::now();
+            let mut limiter = ip_limiter.lock().await;
+            while limiter.check_and_record(loopback, now) {}
+        }
+        let rate_limited = discord_join_expect_error(
+            addr,
+            r#"{"t":"join","mode":"discord","access_token":"tok_ok","instance_id":"inst-1:abc"}"#,
+        )
+        .await;
+        assert_eq!(rate_limited["t"], "join_hata");
+        assert_eq!(rate_limited["mesaj"], JOIN_ERR_DISCORD);
+        assert_eq!(rate_limited["kalici"], false);
     }
 }

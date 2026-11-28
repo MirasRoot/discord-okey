@@ -13,7 +13,6 @@ const PERMANENT_JOIN_ERROR_MESSAGES = new Set([
   'Oda dolu.',
   'Bu sunucu yalnız Discord üzerinden açılır.',
   'Discord etkinliğinden ayrıldığın için bağlantın kapatıldı.',
-  'Discord doğrulaması başarısız.',
 ]);
 
 export function isPermanentJoinError(mesaj, msg = null) {
