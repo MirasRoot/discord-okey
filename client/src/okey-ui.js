@@ -21,6 +21,7 @@ import { playOkeySound } from './okey-sound.js';
 import { RACK_COLS, RACK_SIZE } from './okey-tiles.js';
 const MAX_MULTI_MELD = 10;
 const MELD_SEND_INTERVAL_MS = 80;
+const RACK_LAYOUT_DEBOUNCE_MS = 150;
 
 const RENK_ORDER = { Sari: 0, Mavi: 1, Siyah: 2, Kirmizi: 3 };
 
@@ -621,6 +622,58 @@ export function sortRackAsCift(handTiles, okey) {
   return placeGroupsIntoRack(groups);
 }
 
+/**
+ * Yancı görünümünde sunucudan gelen `yuvalar` dizilimini izlenen oyuncunun güncel eliyle birleştirir.
+ * - Uzunluğu tam `rackSize` (varsayılan 30) olan yeni yuva dizisi döner.
+ * - `serverSlots` içindeki taşlardan yalnız `handTiles`'ta bulunan ve henüz yerleştirilmemiş
+ *   kimlikler kendi yuva indekslerinde korunur (boşluklar dahil).
+ * - `handTiles`'ta olup `serverSlots`'ta yer almayan taşlar (yarış durumu) boş ilk yuvalara eklenir.
+ */
+export function mergeYanciRackSlots(serverSlots, handTiles, rackSize = RACK_SIZE) {
+  const size = Number.isInteger(rackSize) && rackSize > 0 ? rackSize : RACK_SIZE;
+  const result = new Array(size).fill(null);
+
+  const handIds = [];
+  const handSet = new Set();
+  if (Array.isArray(handTiles)) {
+    for (let i = 0; i < handTiles.length; i++) {
+      const item = handTiles[i];
+      const id = item !== null && typeof item === 'object' ? item.id : item;
+      if (Number.isInteger(id) && !handSet.has(id)) {
+        handSet.add(id);
+        handIds.push(id);
+      }
+    }
+  }
+
+  const placed = new Set();
+  if (Array.isArray(serverSlots)) {
+    const limit = Math.min(serverSlots.length, size);
+    for (let i = 0; i < limit; i++) {
+      const id = serverSlots[i];
+      if (Number.isInteger(id) && handSet.has(id) && !placed.has(id)) {
+        result[i] = id;
+        placed.add(id);
+      }
+    }
+  }
+
+  let nextEmpty = 0;
+  for (let i = 0; i < handIds.length; i++) {
+    const id = handIds[i];
+    if (placed.has(id)) continue;
+    while (nextEmpty < size && result[nextEmpty] !== null) {
+      nextEmpty += 1;
+    }
+    if (nextEmpty >= size) break;
+    result[nextEmpty] = id;
+    placed.add(id);
+    nextEmpty += 1;
+  }
+
+  return result;
+}
+
 function createTableState(tableId) {
   return {
     id: tableId,
@@ -640,6 +693,8 @@ function createTableState(tableId) {
     adminKaldirdi: [false, false, false, false],
     selectedTakimli: false, // Başlatma arayüzünde Takımlı/Takımsız (varsayılan: Takımsız)
     rackSlots: new Array(RACK_SIZE).fill(null), // TasId | null
+    rackLayoutTimer: null,
+    lastSentRackSig: '',
     lastHandKey: '',
     activeHandKey: '',
     lastPenalties: null, // Ceza[] | null (ilk snapshot öncesi null)
@@ -722,12 +777,75 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     ts.pendingCiftMeld = null;
   }
 
+  function clearRackLayoutSync(ts) {
+    if (!ts) return;
+    if (ts.rackLayoutTimer !== null) {
+      clearTimeout(ts.rackLayoutTimer);
+      ts.rackLayoutTimer = null;
+    }
+    ts.lastSentRackSig = '';
+  }
+
+  function buildPlayerRackPayload(ts) {
+    if (!isTablePlayerMode(ts) || !ts.gorunum || !ts.gorunum.masa) return null;
+    if (ts.gorunum.masa.durum !== 'DevamEdiyor') return null;
+    if (ts.defter && ts.defter.oyun_bitti) return null;
+    const handMap = getHandMap(ts);
+    const seen = new Set();
+    const yuvalar = new Array(RACK_SIZE).fill(null);
+    for (let i = 0; i < RACK_SIZE; i++) {
+      const id = ts.rackSlots[i];
+      if (Number.isInteger(id) && handMap.has(id) && !seen.has(id)) {
+        yuvalar[i] = id;
+        seen.add(id);
+      }
+    }
+    return yuvalar;
+  }
+
+  function rackLayoutSig(handKey, yuvalar) {
+    return `${handKey}|${yuvalar.map((id) => (id === null ? '' : id)).join(',')}`;
+  }
+
+  function scheduleRackLayoutSend(ts) {
+    if (!ts) return;
+    const preview = buildPlayerRackPayload(ts);
+    if (!preview) {
+      if (ts.rackLayoutTimer !== null) {
+        clearTimeout(ts.rackLayoutTimer);
+        ts.rackLayoutTimer = null;
+      }
+      return;
+    }
+    const previewSig = rackLayoutSig(ts.activeHandKey, preview);
+    if (previewSig === ts.lastSentRackSig) {
+      if (ts.rackLayoutTimer !== null) {
+        clearTimeout(ts.rackLayoutTimer);
+        ts.rackLayoutTimer = null;
+      }
+      return;
+    }
+    if (ts.rackLayoutTimer !== null) {
+      clearTimeout(ts.rackLayoutTimer);
+    }
+    ts.rackLayoutTimer = setTimeout(() => {
+      ts.rackLayoutTimer = null;
+      const yuvalar = buildPlayerRackPayload(ts);
+      if (!yuvalar) return;
+      const sig = rackLayoutSig(ts.activeHandKey, yuvalar);
+      if (sig === ts.lastSentRackSig) return;
+      ts.lastSentRackSig = sig;
+      send({ t: 'istaka_dizilim', masa: ts.id, yuvalar });
+    }, RACK_LAYOUT_DEBOUNCE_MS);
+  }
+
   function clearTableGameState(ts) {
     if (!ts) return;
     if (myTableId === ts.id) {
       clearPendingMeldTimers();
       closeModal('confirm');
     }
+    clearRackLayoutSync(ts);
     ts.role = null;
     ts.watchedSeat = null;
     ts.gorunum = null;
@@ -2086,6 +2204,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         const tmp = ts.rackSlots[toSlot];
         ts.rackSlots[toSlot] = ts.rackSlots[fromSlot];
         ts.rackSlots[fromSlot] = tmp;
+        scheduleRackLayoutSend(ts);
         markTableDirtyAndRender(ts);
         return;
       }
@@ -2184,6 +2303,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       case 'sortSeri': {
         if (!ts || !isTablePlayerMode(ts)) return;
         ts.rackSlots = sortRackAsSeri(ts.gorunum.el, ts.gorunum.masa.okey);
+        scheduleRackLayoutSend(ts);
         markTableDirtyAndRender(ts);
         return;
       }
@@ -2191,6 +2311,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       case 'sortCift': {
         if (!ts || !isTablePlayerMode(ts)) return;
         ts.rackSlots = sortRackAsCift(ts.gorunum.el, ts.gorunum.masa.okey);
+        scheduleRackLayoutSend(ts);
         markTableDirtyAndRender(ts);
         return;
       }
@@ -2478,6 +2599,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       // Masadan kalkıldı: yerel seçimi temizle (bozuldu özeti açıksa kullanıcı kapatana dek kalsın)
       const prevTs = tables[prevTableId];
       clearPendingMeldTimers();
+      clearRackLayoutSync(prevTs);
       clearSelectionState(prevTs);
       closeModal('confirm');
       if (prevTs && prevTs.role === 'oyuncu') {
@@ -2522,6 +2644,14 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         prevYTs.penaltyHandKey = '';
         prevYTs.vmVersion += 1;
       }
+    }
+
+    if (
+      myTableId !== null &&
+      mySeat !== null &&
+      (prevTableId !== myTableId || prevSeat !== mySeat)
+    ) {
+      scheduleRackLayoutSend(tables[myTableId]);
     }
 
     render();
@@ -2641,10 +2771,23 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       if (ts.role === 'oyuncu' && Array.isArray(ts.gorunum.el)) {
         const handKey = `${aktifEl}:${tamamlananEl}:${gecmisLen}:${statusFlag}:${gId}`;
         syncRackWithHand(ts, ts.gorunum.el, handKey);
+        scheduleRackLayoutSend(ts);
       } else if (ts.role === 'yanci' && Array.isArray(ts.gorunum.izlenen_el)) {
         const wSeat = ts.watchedSeat ?? 0;
         const handKey = `Y:${wSeat}:${aktifEl}:${tamamlananEl}:${gecmisLen}:${statusFlag}:${gId}`;
-        syncRackWithHand(ts, ts.gorunum.izlenen_el, handKey);
+        const rawYuvalar = Array.isArray(msg.yuvalar)
+          ? msg.yuvalar
+          : Array.isArray(ts.gorunum.yuvalar)
+            ? ts.gorunum.yuvalar
+            : null;
+        if (rawYuvalar !== null) {
+          ts.lastHandKey = handKey;
+          ts.pendingDrawTarget = null;
+          clearSelectionState(ts);
+          ts.rackSlots = mergeYanciRackSlots(rawYuvalar, ts.gorunum.izlenen_el, RACK_SIZE);
+        } else {
+          syncRackWithHand(ts, ts.gorunum.izlenen_el, handKey);
+        }
       }
 
       const nextPenalties = Array.isArray(masa.cezalar) ? masa.cezalar : [];

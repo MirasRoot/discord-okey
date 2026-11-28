@@ -966,6 +966,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         false,
                                         world.handle_tas_cevir(pid, masa, tas, kapali, now),
                                     ),
+                                    ClientMsg::IstakaDizilim { masa, yuvalar } => (
+                                        true,
+                                        false,
+                                        world.handle_istaka_dizilim(pid, masa, yuvalar, now),
+                                    ),
                                     ClientMsg::Stand => (true, false, world.handle_stand(pid, now)),
                                     ClientMsg::OkeyStart { masa, takimli } => (
                                         true,

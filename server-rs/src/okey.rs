@@ -87,6 +87,8 @@ pub struct OkeySession {
     pub donmus_sira_kalan: Option<Duration>,
     /// Oyuncuların kendi ıstakasında ters çevirdiği (yüzü kapalı) taş kimlikleri; kural etkisi yok.
     pub kapali_taslar: [BTreeSet<TasId>; OYUNCU_SAYISI],
+    /// Oyuncuların kendi ıstaka yuva dizilimi (en çok 30 yuva); kural etkisi yok, yalnız o koltuğun yancısına gider.
+    pub istaka_dizilimleri: [Option<Vec<Option<TasId>>>; OYUNCU_SAYISI],
 }
 
 impl OkeySession {
@@ -162,6 +164,27 @@ impl OkeySession {
             .unwrap_or_default()
     }
 
+    /// Saklı ıstaka dizilimlerinden artık eldeki taşlarda bulunmayan kimlikleri düşürür.
+    pub fn istaka_dizilimlerini_temizle(&mut self) {
+        let eller = self.el.eller();
+        for seat in 0..OYUNCU_SAYISI {
+            let Some(yuvalar) = self.istaka_dizilimleri[seat].as_mut() else {
+                continue;
+            };
+            for slot in yuvalar.iter_mut() {
+                if let Some(tas_id) = *slot {
+                    if !eller[seat].iter().any(|ft| ft.id == tas_id) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn istaka_dizilimi_clone(&self, seat: usize) -> Option<Vec<Option<TasId>>> {
+        self.istaka_dizilimleri.get(seat).and_then(|d| d.clone())
+    }
+
     /// Düşme (dönüş) penceresindeki veya admin tarafından boşaltılmış dolu-rezerve koltuğu
     /// başka bir oyuncuya (veya admin_kaldirdi durumunda aynı oyuncuya) devreder.
     /// Yalnız devam eden oyunda ve `dusmus[seat]` etkin + (kopma kaydı veya admin_kaldirdi) varken çalışır;
@@ -196,6 +219,7 @@ impl OkeySession {
         self.ardisik_zaman_asimi[seat] = 0;
         if !same_admin_removed {
             self.kapali_taslar[seat].clear();
+            self.istaka_dizilimleri[seat] = None;
         }
         if self.sonraki_el_bekliyor {
             if !same_admin_removed {
@@ -264,6 +288,8 @@ pub struct OkeyDurumYanciMsg<'a> {
     pub rol: &'static str,
     pub izlenen: usize,
     pub gorunum: YanciGorunumPayload,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yuvalar: Option<Vec<Option<TasId>>>,
     pub defter: &'a DefterSnapshot,
     pub sira_bitis_ms: Option<u64>,
     pub sunucu_ms: u64,

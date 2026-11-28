@@ -18,7 +18,7 @@ use crate::okey::{
 };
 use crate::protocol::{
     gecerli_ikram_turu, is_valid_discord_snowflake, JoinHataMsg, LeftMsg, PlayerSnapshot,
-    PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg,
+    PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg, ISTAKA_YUVA_SAYISI,
 };
 
 pub const MAP_LIMIT: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_LIMIT)
@@ -1842,6 +1842,7 @@ impl World {
             admin_kaldirilan_discord_id: std::array::from_fn(|_| None),
             donmus_sira_kalan: None,
             kapali_taslar: std::array::from_fn(|_| BTreeSet::new()),
+            istaka_dizilimleri: std::array::from_fn(|_| None),
         });
 
         self.build_okey_state_deliveries(masa, now)
@@ -1959,6 +1960,7 @@ impl World {
                 }
             }
             session.kapali_taslari_temizle();
+            session.istaka_dizilimlerini_temizle();
             Ok(())
         })();
 
@@ -2068,6 +2070,82 @@ impl World {
         deliveries
     }
 
+    /// Oyuncunun kendi ıstaka yuva dizilimini saklar; değiştiyse yalnız o koltuğun yancısına iletir.
+    /// Yalnız o masada aktif oyunda oturan oyuncu gönderebilir (admin-kaldırmış/yancı/izleyici değil).
+    /// Her kimlik oyuncunun güncel elinde ve benzersiz olmalıdır; geçersiz/değişmemiş istek yok sayılır.
+    pub fn handle_istaka_dizilim(
+        &mut self,
+        player_id: &str,
+        requested_masa: Option<usize>,
+        yuvalar: Vec<Option<TasId>>,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        if yuvalar.len() > ISTAKA_YUVA_SAYISI {
+            return Vec::new();
+        }
+        let Some(masa) = self.okey_table_of(player_id) else {
+            return Vec::new();
+        };
+        if let Some(req) = requested_masa {
+            if req != masa {
+                return Vec::new();
+            }
+        }
+        let seated_at = self.players.get(player_id).and_then(|p| p.seat);
+        let seat = {
+            let Some(session) = self.tables.get_mut(masa).and_then(|t| t.okey.as_mut()) else {
+                return Vec::new();
+            };
+            if session.oyun.bitti_mi() || session.el.bitti_mi() || session.sonraki_el_bekliyor {
+                return Vec::new();
+            }
+            let Some(seat) = session.seat_of(player_id) else {
+                return Vec::new();
+            };
+            if session.admin_kaldirdi[seat] || seated_at != Some((masa, seat)) {
+                return Vec::new();
+            }
+            let el_taslari = &session.el.eller()[seat];
+            let mut seen = [false; 256];
+            for slot in &yuvalar {
+                if let Some(tas_id) = *slot {
+                    let idx = tas_id.0 as usize;
+                    if seen[idx] || !el_taslari.iter().any(|ft| ft.id == tas_id) {
+                        return Vec::new();
+                    }
+                    seen[idx] = true;
+                }
+            }
+            if session.istaka_dizilimleri[seat].as_ref() == Some(&yuvalar) {
+                return Vec::new();
+            }
+            session.istaka_dizilimleri[seat] = Some(yuvalar);
+            seat
+        };
+
+        let Some((izlenen, ref yanci_pid)) = self.tables[masa].yanci else {
+            return Vec::new();
+        };
+        if izlenen != seat {
+            return Vec::new();
+        }
+        let Some(yanci_tx) = self
+            .players
+            .get(yanci_pid)
+            .and_then(|p| p.tx.as_ref().cloned())
+        else {
+            return Vec::new();
+        };
+        let Some(session) = self.tables[masa].okey.as_ref() else {
+            return Vec::new();
+        };
+        let defter = session.build_defter();
+        let sunucu_ms = current_unix_ms();
+        Self::build_yanci_okey_delivery(masa, session, izlenen, &defter, now, sunucu_ms, yanci_tx)
+            .into_iter()
+            .collect()
+    }
+
     pub fn handle_okey_hazir(
         &mut self,
         player_id: &str,
@@ -2160,6 +2238,9 @@ impl World {
                             session.ardisik_zaman_asimi = [0; OYUNCU_SAYISI];
                             for set in &mut session.kapali_taslar {
                                 set.clear();
+                            }
+                            for dizilim in &mut session.istaka_dizilimleri {
+                                *dizilim = None;
                             }
                             if session.admin_kaldirdi[session.el.sira()] {
                                 session.sira_bitis = None;
@@ -2304,6 +2385,7 @@ impl World {
                                 if let Some(aktif) = session.oyun.aktif_el() {
                                     session.el = aktif.clone();
                                     session.kapali_taslari_temizle();
+                                    session.istaka_dizilimlerini_temizle();
                                     let next_sira = session.el.sira();
                                     if session.admin_kaldirdi[next_sira] {
                                         session.sira_bitis = None;
@@ -2319,6 +2401,7 @@ impl World {
                                 } else {
                                     let _ = session.el.uygula(seat, Hamle::ZamanAsimi);
                                     session.kapali_taslari_temizle();
+                                    session.istaka_dizilimlerini_temizle();
                                     session.sira_bitis = None;
                                     session.donmus_sira_kalan = None;
                                     session.hazir = [false; OYUNCU_SAYISI];
@@ -3069,6 +3152,7 @@ impl World {
                 temel,
                 kapali_taslar: session.kapali_taslar_vec(izlenen),
             },
+            yuvalar: session.istaka_dizilimi_clone(izlenen),
             defter,
             sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
             sunucu_ms,
@@ -5980,6 +6064,291 @@ mod tests {
         assert_eq!(
             after_at.last().expect("güncel yancı durumu")["gorunum"]["kapali_taslar"],
             serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn istaka_dizilim_yalniz_yanciya_gider_tekrarda_yayin_yapmaz() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (pids, mut rxs, _kicks, spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, now);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let diger_koltuk = (sira + 1) % OYUNCU_SAYISI;
+        let t0 = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][0].id;
+        let t1 = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][1].id;
+        let diger_t0 = world.tables[0].okey.as_ref().unwrap().el.eller()[diger_koltuk][0].id;
+
+        // Yancı sira koltuğunun yanına oturur; başlangıçta yuvalar alanı yoktur
+        let (yanci_id, mut yanci_rx) = join_plain(&mut world, "YanciD", now);
+        let y_def = world.tables[0].yanci_seats[sira];
+        place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, sira, now));
+        let init_y_msgs = drain_json(&mut yanci_rx);
+        let init_durum = init_y_msgs
+            .iter()
+            .find(|m| m["t"] == "okey_durum")
+            .expect("yancı ilk okey_durum almalı");
+        assert!(init_durum.get("yuvalar").is_none());
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        // Oyuncu boşluklu ıstaka dizilimi gönderir -> yalnız o koltuğun yancısı alır
+        let mut yuvalar = vec![None; ISTAKA_YUVA_SAYISI];
+        yuvalar[1] = Some(t0);
+        yuvalar[16] = Some(t1);
+        let dels = world.handle_istaka_dizilim(&pids[sira], Some(0), yuvalar.clone(), now);
+        assert_eq!(dels.len(), 1, "yalnız izleyen yancıya tek teslimat yapılmalı");
+        dispatch_deliveries(dels);
+
+        for rx in &mut rxs {
+            assert!(
+                drain_json(rx).is_empty(),
+                "hiçbir oyuncuya istaka_dizilim yayını gitmemeli"
+            );
+        }
+        assert!(
+            drain_json(&mut spec_rx).is_empty(),
+            "izleyiciye istaka_dizilim yayını gitmemeli"
+        );
+        let y_msgs = drain_json(&mut yanci_rx);
+        assert_eq!(y_msgs.len(), 1);
+        assert_eq!(y_msgs[0]["t"], "okey_durum");
+        assert_eq!(y_msgs[0]["rol"], "yanci");
+        assert_eq!(y_msgs[0]["izlenen"], sira);
+        let gelen_yuvalar = y_msgs[0]["yuvalar"].as_array().expect("yuvalar dizisi");
+        assert_eq!(gelen_yuvalar.len(), ISTAKA_YUVA_SAYISI);
+        assert!(gelen_yuvalar[0].is_null());
+        assert_eq!(gelen_yuvalar[1], serde_json::json!(t0.0));
+        assert!(gelen_yuvalar[2].is_null());
+        assert_eq!(gelen_yuvalar[16], serde_json::json!(t1.0));
+
+        // Aynı dizilim tekrar gelirse yayın yapılmaz
+        assert!(world
+            .handle_istaka_dizilim(&pids[sira], Some(0), yuvalar, now)
+            .is_empty());
+        assert!(drain_json(&mut yanci_rx).is_empty());
+
+        // Yancısı olmayan başka oyuncu dizilim gönderir -> saklanır ama başka koltuğun yancısına sızmaz
+        let mut diger_yuvalar = vec![None; ISTAKA_YUVA_SAYISI];
+        diger_yuvalar[4] = Some(diger_t0);
+        assert!(world
+            .handle_istaka_dizilim(&pids[diger_koltuk], Some(0), diger_yuvalar.clone(), now)
+            .is_empty());
+        assert!(drain_json(&mut yanci_rx).is_empty());
+        for rx in &mut rxs {
+            assert!(drain_json(rx).is_empty());
+        }
+        assert!(drain_json(&mut spec_rx).is_empty());
+
+        // Diğer oyuncular ve izleyici okey_sync ile bile yuvalar alanı almaz
+        dispatch_deliveries(world.handle_okey_sync(&pids[diger_koltuk], Some(0), now));
+        let p_sync = drain_json(&mut rxs[diger_koltuk]);
+        assert!(p_sync[0].get("yuvalar").is_none());
+        dispatch_deliveries(world.handle_okey_sync(&spec_id, Some(0), now));
+        let s_sync = drain_json(&mut spec_rx);
+        assert!(s_sync[0].get("yuvalar").is_none());
+
+        // Yancı kalkıp diger_koltuk'un yanına oturunca onun saklı dizilimini hemen alır
+        dispatch_deliveries(world.handle_stand(&yanci_id, now));
+        drain_json(&mut yanci_rx);
+        let y_def_diger = world.tables[0].yanci_seats[diger_koltuk];
+        place(&mut world, &yanci_id, y_def_diger.stand_x, y_def_diger.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, diger_koltuk, now));
+        let y_msgs2 = drain_json(&mut yanci_rx);
+        let durum2 = y_msgs2
+            .iter()
+            .find(|m| m["t"] == "okey_durum" && m["rol"] == "yanci")
+            .expect("yeni koltuğa oturunca okey_durum gelmeli");
+        assert_eq!(durum2["izlenen"], diger_koltuk);
+        assert_eq!(durum2["yuvalar"][4], serde_json::json!(diger_t0.0));
+    }
+
+    #[test]
+    fn istaka_dizilim_gecersiz_id_tekrar_ve_yetkisiz_gonderim_reddi() {
+        let now = Instant::now();
+        let admin_did = "900000000000000099";
+        let (mut world, pids, mut rxs, _kicks) = setup_discord_okey_game(&[admin_did], now);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, now);
+        let (spec_id, mut spec_rx) = join_plain(&mut world, "IzciD", now);
+        let (yanci_id, mut yanci_rx) = join_plain(&mut world, "YanciRed", now);
+
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let diger_koltuk = (sira + 1) % OYUNCU_SAYISI;
+        let kendi_t0 = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][0].id;
+        let baska_t0 = world.tables[0].okey.as_ref().unwrap().el.eller()[diger_koltuk][0].id;
+
+        let y_def = world.tables[0].yanci_seats[sira];
+        place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, sira, now));
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut yanci_rx);
+        drain_json(&mut spec_rx);
+
+        // Elde olmayan taş (başka oyuncunun taşı) reddedilir
+        assert!(world
+            .handle_istaka_dizilim(&pids[sira], Some(0), vec![Some(baska_t0)], now)
+            .is_empty());
+        // Aynı id iki kez gönderilirse reddedilir
+        assert!(world
+            .handle_istaka_dizilim(&pids[sira], Some(0), vec![Some(kendi_t0), Some(kendi_t0)], now)
+            .is_empty());
+        // Uzunluk sınırı (> ISTAKA_YUVA_SAYISI) reddedilir
+        assert!(world
+            .handle_istaka_dizilim(&pids[sira], Some(0), vec![None; ISTAKA_YUVA_SAYISI + 1], now)
+            .is_empty());
+        // Yanlış masa reddedilir
+        assert!(world
+            .handle_istaka_dizilim(&pids[sira], Some(1), vec![Some(kendi_t0)], now)
+            .is_empty());
+        // Yancı ve izleyici gönderemez
+        assert!(world
+            .handle_istaka_dizilim(&yanci_id, Some(0), vec![Some(kendi_t0)], now)
+            .is_empty());
+        assert!(world
+            .handle_istaka_dizilim(&spec_id, Some(0), vec![Some(kendi_t0)], now)
+            .is_empty());
+
+        assert!(world.tables[0].okey.as_ref().unwrap().istaka_dizilimleri[sira].is_none());
+        assert!(drain_json(&mut yanci_rx).is_empty());
+
+        // Admin tarafından kaldırılmış oyuncu (eli korunsa bile) gönderemez
+        dispatch_deliveries(world.handle_admin_kaldir(&admin_pid, &pids[sira], now));
+        assert!(world.tables[0].okey.as_ref().unwrap().admin_kaldirdi[sira]);
+        assert!(world
+            .handle_istaka_dizilim(&pids[sira], Some(0), vec![Some(kendi_t0)], now)
+            .is_empty());
+        assert!(world.tables[0].okey.as_ref().unwrap().istaka_dizilimleri[sira].is_none());
+    }
+
+    #[test]
+    fn istaka_dizilim_tas_atilinca_duser_ve_yeni_elde_sifirlanir() {
+        use okey_kural::TurAsamasi;
+
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (pids, mut rxs, _kicks, _spec_id, mut spec_rx, _spec_krx) =
+            setup_okey_table(&mut world, 0, t0);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut spec_rx);
+
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let tas0 = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][0].id;
+        let tas1 = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][1].id;
+
+        let (yanci_id, mut yanci_rx) = join_plain(&mut world, "YanciEl", t0);
+        let y_def = world.tables[0].yanci_seats[sira];
+        place(&mut world, &yanci_id, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&yanci_id, 0, sira, t0));
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut yanci_rx);
+        drain_json(&mut spec_rx);
+
+        let mut yuvalar = vec![None; ISTAKA_YUVA_SAYISI];
+        yuvalar[2] = Some(tas0);
+        yuvalar[5] = Some(tas1);
+        dispatch_deliveries(world.handle_istaka_dizilim(&pids[sira], Some(0), yuvalar, t0));
+        drain_json(&mut yanci_rx);
+
+        // Oyuncu tas0'ı atar -> saklı dizilimde 2. yuva None olur, 5. yuva korunur; yancı günceli alır
+        dispatch_deliveries(world.handle_okey_hamle(&pids[sira], Hamle::At { tas: tas0 }, t0));
+        {
+            let sakli = world.tables[0]
+                .okey
+                .as_ref()
+                .unwrap()
+                .istaka_dizilimleri[sira]
+                .as_ref()
+                .expect("dizilim saklı kalmalı");
+            assert_eq!(sakli[2], None);
+            assert_eq!(sakli[5], Some(tas1));
+        }
+        let y_after_at = drain_json(&mut yanci_rx);
+        let son_durum = y_after_at
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "okey_durum" && m["rol"] == "yanci")
+            .expect("atış sonrası yancı durumu");
+        assert!(son_durum["yuvalar"][2].is_null());
+        assert_eq!(son_durum["yuvalar"][5], serde_json::json!(tas1.0));
+
+        // Eli bitir ve 4 oyuncu hazır deyip yeni eli başlat -> dizilimler sıfırlanır
+        let mut t = t0;
+        let mut guard = 0;
+        while world.tables[0]
+            .okey
+            .as_ref()
+            .map_or(false, |s| !s.sonraki_el_bekliyor && !s.oyun.bitti_mi())
+            && guard < 300
+        {
+            guard += 1;
+            t += Duration::from_secs(1);
+            let (sr, asama, deste_bos, ilk_tas) = {
+                let s = world.tables[0].okey.as_ref().unwrap();
+                let sr = s.el.sira();
+                (
+                    sr,
+                    s.el.tur_asamasi(),
+                    s.el.deste().is_empty(),
+                    s.el.eller()[sr][0].id,
+                )
+            };
+            let hamle = if asama == TurAsamasi::Cekme {
+                if deste_bos {
+                    Hamle::SoldanAlma
+                } else {
+                    Hamle::DestedenCek
+                }
+            } else {
+                Hamle::At { tas: ilk_tas }
+            };
+            dispatch_deliveries(world.handle_okey_hamle(&pids[sr], hamle, t));
+            for rx in &mut rxs {
+                drain_json(rx);
+            }
+            drain_json(&mut spec_rx);
+            drain_json(&mut yanci_rx);
+        }
+        assert!(world.tables[0].okey.as_ref().unwrap().sonraki_el_bekliyor);
+
+        for (i, pid) in pids.iter().enumerate() {
+            t += Duration::from_secs(1);
+            dispatch_deliveries(world.handle_okey_hazir(pid, Some(0), t));
+            if i < pids.len() - 1 {
+                drain_json(&mut yanci_rx);
+            }
+        }
+        {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            assert!(!sess.sonraki_el_bekliyor);
+            assert_eq!(sess.el_no, 2);
+            assert!(
+                sess.istaka_dizilimleri.iter().all(|d| d.is_none()),
+                "yeni elde tüm saklı dizilimler sıfırlanmalı"
+            );
+        }
+        let new_hand_y = drain_json(&mut yanci_rx);
+        let new_durum = new_hand_y
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "okey_durum" && m["rol"] == "yanci")
+            .expect("yeni el yancı durumu");
+        assert!(
+            new_durum.get("yuvalar").is_none(),
+            "yeni elde eski elin yuvaları gönderilmemeli"
         );
     }
 

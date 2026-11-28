@@ -13,6 +13,8 @@ pub fn gecerli_ikram_turu(tur: &str) -> Option<&'static str> {
 const MIN_DISCORD_SNOWFLAKE_LEN: usize = 17;
 const MAX_DISCORD_SNOWFLAKE_LEN: usize = 20;
 const MAX_PLAYER_ID_LEN: usize = 32;
+/// 101 Okey ıstaka yuva sayısı (2 sıra × 15 sütun = 30; istemci `RACK_SIZE` ile eşleşir).
+pub const ISTAKA_YUVA_SAYISI: usize = 30;
 
 /// Discord kullanıcı snowflake kimliğini doğrular: 17-20 ASCII rakam ve geçerli u64.
 pub fn is_valid_discord_snowflake(s: &str) -> bool {
@@ -81,6 +83,11 @@ pub enum ClientMsg {
         masa: Option<usize>,
         tas: TasId,
         kapali: bool,
+    },
+    /// Oyuncunun kendi ıstaka yuva dizilimi (`{ t:"istaka_dizilim", masa, yuvalar }`)
+    IstakaDizilim {
+        masa: Option<usize>,
+        yuvalar: Vec<Option<TasId>>,
     },
     Stand,
     OkeyStart {
@@ -339,6 +346,26 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
                 tas: TasId(tas_idx as u8),
                 kapali,
             })
+        }
+        "istaka_dizilim" => {
+            let masa = match obj.get("masa") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_index(v, table_count)?),
+            };
+            let raw_yuvalar = obj.get("yuvalar")?.as_array()?;
+            if raw_yuvalar.len() > ISTAKA_YUVA_SAYISI {
+                return None;
+            }
+            let mut yuvalar = Vec::with_capacity(raw_yuvalar.len());
+            for elem in raw_yuvalar {
+                if elem.is_null() {
+                    yuvalar.push(None);
+                } else {
+                    let tas_idx = parse_index(elem, 256)?;
+                    yuvalar.push(Some(TasId(tas_idx as u8)));
+                }
+            }
+            Some(ClientMsg::IstakaDizilim { masa, yuvalar })
         }
         "okey_start" => {
             let masa = match obj.get("masa") {
@@ -629,6 +656,82 @@ mod tests {
         assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":5,"kapali":"evet"}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":-1,"kapali":true}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"tas_cevir","masa":0,"tas":300,"kapali":true}"#, 4, 2).is_none());
+    }
+
+    #[test]
+    fn istaka_dizilim_ayristirilir_ve_gecersiz_girdiler_reddedilir() {
+        // Geçerli: masa + karışık TasId ve null
+        match parse_client_msg(
+            r#"{"t":"istaka_dizilim","masa":1,"yuvalar":[0,null,17,105,null]}"#,
+            4,
+            2,
+        ) {
+            Some(ClientMsg::IstakaDizilim { masa, yuvalar }) => {
+                assert_eq!(masa, Some(1));
+                assert_eq!(
+                    yuvalar,
+                    vec![
+                        Some(TasId(0)),
+                        None,
+                        Some(TasId(17)),
+                        Some(TasId(105)),
+                        None,
+                    ]
+                );
+            }
+            _ => panic!("geçerli istaka_dizilim ayrıştırılmalıydı"),
+        }
+
+        // Geçerli: masa yok ve tam ISTAKA_YUVA_SAYISI (30) uzunlukta
+        let otuz_yuva: Vec<serde_json::Value> = (0..ISTAKA_YUVA_SAYISI)
+            .map(|i| {
+                if i % 3 == 0 {
+                    serde_json::json!(i)
+                } else {
+                    serde_json::Value::Null
+                }
+            })
+            .collect();
+        let raw_30 = serde_json::json!({ "t": "istaka_dizilim", "yuvalar": otuz_yuva }).to_string();
+        match parse_client_msg(&raw_30, 4, 2) {
+            Some(ClientMsg::IstakaDizilim { masa, yuvalar }) => {
+                assert_eq!(masa, None);
+                assert_eq!(yuvalar.len(), ISTAKA_YUVA_SAYISI);
+                assert_eq!(yuvalar[0], Some(TasId(0)));
+                assert_eq!(yuvalar[1], None);
+                assert_eq!(yuvalar[3], Some(TasId(3)));
+            }
+            _ => panic!("30 yuvalık istaka_dizilim ayrıştırılmalıydı"),
+        }
+
+        // Geçerli: boş dizi
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[]}"#, 4, 2),
+            Some(ClientMsg::IstakaDizilim { masa: Some(0), ref yuvalar }) if yuvalar.is_empty()
+        ));
+
+        // Fazla uzun (> ISTAKA_YUVA_SAYISI) reddedilir
+        let otuz_bir: Vec<serde_json::Value> = vec![serde_json::Value::Null; ISTAKA_YUVA_SAYISI + 1];
+        let raw_31 = serde_json::json!({ "t": "istaka_dizilim", "masa": 0, "yuvalar": otuz_bir }).to_string();
+        assert!(parse_client_msg(&raw_31, 4, 2).is_none());
+
+        // Bozuk elemanlar reddedilir
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":["5"]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[-1]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[1.5]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[256]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[true]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[{}]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":[[]]}"#, 4, 2).is_none());
+
+        // Eksik veya yanlış tipli alanlar reddedilir
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":null}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":0,"yuvalar":"abc"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":2,"yuvalar":[1]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":-1,"yuvalar":[1]}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"istaka_dizilim","masa":"0","yuvalar":[1]}"#, 4, 2).is_none());
     }
 
     #[test]
