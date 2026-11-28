@@ -79,6 +79,12 @@ pub struct OkeySession {
     pub ardisik_zaman_asimi: [u8; OYUNCU_SAYISI],
     pub dusmus: [bool; OYUNCU_SAYISI],
     pub kopma_zamani: [Option<Instant>; OYUNCU_SAYISI],
+    /// Yönetici tarafından eli korunarak boşaltılmış (süresiz rezerve) koltuklar.
+    pub admin_kaldirdi: [bool; OYUNCU_SAYISI],
+    /// Yönetici tarafından kaldırılan oyuncunun dönüş eşleştirmesi için Discord kimliği (varsa).
+    pub admin_kaldirilan_discord_id: [Option<String>; OYUNCU_SAYISI],
+    /// Sıra admin tarafından kaldırılmış bir koltuktayken dondurulmuş kalan hamle süresi.
+    pub donmus_sira_kalan: Option<Duration>,
     /// Oyuncuların kendi ıstakasında ters çevirdiği (yüzü kapalı) taş kimlikleri; kural etkisi yok.
     pub kapali_taslar: [BTreeSet<TasId>; OYUNCU_SAYISI],
 }
@@ -156,8 +162,10 @@ impl OkeySession {
             .unwrap_or_default()
     }
 
-    /// Düşme (dönüş) penceresindeki dolu-rezerve koltuğu başka bir oyuncuya devreder (admin istisnası).
-    /// Yalnız devam eden oyunda ve `dusmus[seat]` etkin + kopma kaydı varken çalışır; önceki oyuncu id'sini döner.
+    /// Düşme (dönüş) penceresindeki veya admin tarafından boşaltılmış dolu-rezerve koltuğu
+    /// başka bir oyuncuya (veya admin_kaldirdi durumunda aynı oyuncuya) devreder.
+    /// Yalnız devam eden oyunda ve `dusmus[seat]` etkin + (kopma kaydı veya admin_kaldirdi) varken çalışır;
+    /// önceki oyuncu id'sini döner.
     pub fn replace_dropped_seat(
         &mut self,
         seat: usize,
@@ -169,26 +177,44 @@ impl OkeySession {
         if seat >= OYUNCU_SAYISI
             || self.oyun.bitti_mi()
             || !self.dusmus[seat]
-            || self.kopma_zamani[seat].is_none()
+            || (self.kopma_zamani[seat].is_none() && !self.admin_kaldirdi[seat])
         {
             return None;
         }
-        if self.seat_of(&new_id).is_some() {
+        let existing_seat = self.seat_of(&new_id);
+        let same_admin_removed = self.admin_kaldirdi[seat] && existing_seat == Some(seat);
+        if existing_seat.is_some() && !same_admin_removed {
             return None;
         }
+        let was_admin_removed = self.admin_kaldirdi[seat];
         let old_id = std::mem::replace(&mut self.oyuncu_idleri[seat], new_id);
         self.oyuncu_adlari[seat] = new_name;
         self.dusmus[seat] = false;
         self.kopma_zamani[seat] = None;
+        self.admin_kaldirdi[seat] = false;
+        self.admin_kaldirilan_discord_id[seat] = None;
         self.ardisik_zaman_asimi[seat] = 0;
-        self.kapali_taslar[seat].clear();
+        if !same_admin_removed {
+            self.kapali_taslar[seat].clear();
+        }
         if self.sonraki_el_bekliyor {
-            self.hazir[seat] = false;
+            if !same_admin_removed {
+                self.hazir[seat] = false;
+            }
         } else if !self.el.bitti_mi() && self.el.sira() == seat {
-            self.sira_bitis = Some(now + turn_base);
+            let remaining = if was_admin_removed {
+                self.donmus_sira_kalan.take().unwrap_or(turn_base)
+            } else {
+                turn_base
+            };
+            self.sira_bitis = Some(now + remaining);
         }
         Some(old_id)
     }
+}
+
+fn is_all_false(flags: &[bool; OYUNCU_SAYISI]) -> bool {
+    flags.iter().all(|&b| !b)
 }
 
 #[derive(Serialize)]
@@ -218,6 +244,8 @@ pub struct OkeyDurumOyuncuMsg<'a> {
     pub sira_bitis_ms: Option<u64>,
     pub sunucu_ms: u64,
     pub dusmus: [bool; OYUNCU_SAYISI],
+    #[serde(skip_serializing_if = "is_all_false")]
+    pub admin_kaldirdi: [bool; OYUNCU_SAYISI],
     pub hazir: Option<[bool; OYUNCU_SAYISI]>,
 }
 
@@ -240,6 +268,8 @@ pub struct OkeyDurumYanciMsg<'a> {
     pub sira_bitis_ms: Option<u64>,
     pub sunucu_ms: u64,
     pub dusmus: [bool; OYUNCU_SAYISI],
+    #[serde(skip_serializing_if = "is_all_false")]
+    pub admin_kaldirdi: [bool; OYUNCU_SAYISI],
     pub hazir: Option<[bool; OYUNCU_SAYISI]>,
 }
 
@@ -254,6 +284,8 @@ pub struct OkeyDurumIzleyiciMsg<'a> {
     pub sira_bitis_ms: Option<u64>,
     pub sunucu_ms: u64,
     pub dusmus: [bool; OYUNCU_SAYISI],
+    #[serde(skip_serializing_if = "is_all_false")]
+    pub admin_kaldirdi: [bool; OYUNCU_SAYISI],
     pub hazir: Option<[bool; OYUNCU_SAYISI]>,
 }
 

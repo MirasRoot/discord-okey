@@ -286,12 +286,13 @@ function drawSeatNameplate(canvas, ctx, seat) {
   ctx.clearRect(0, 0, w, h);
   if (!seat || !seat.occupied) return;
 
+  const isAdminRemoved = Boolean(seat.adminKaldirdi);
   const isDisconnected = Boolean(seat.dusmus);
   const teamTag = seat.team ? ` (${seat.team})` : '';
   const dealerTag = seat.isDealer ? ' ·D' : '';
   const name = `${seat.isMine ? `${seat.name} (Sen)` : seat.name}${teamTag}${dealerTag}`;
   const openTag = seat.openType === 'Cift' ? ' · çift' : seat.openType === 'SeriVeyaPer' ? ' · açtı' : '';
-  const stateTag = isDisconnected ? ' · koptu' : seat.away ? ' · uzakta' : '';
+  const stateTag = isAdminRemoved ? ' · bekleniyor' : isDisconnected ? ' · koptu' : seat.away ? ' · uzakta' : '';
   const meta = `${seat.handCount}${openTag}${stateTag}`;
 
   const nameFont = '600 40px "Palatino Linotype", "Book Antiqua", Georgia, serif';
@@ -426,6 +427,12 @@ function normalizeMeldItem(item) {
   if (item.ft) return { ft: item.ft, rep: item.rep || null };
   if (item.tas !== undefined && item.id !== undefined) return { ft: item, rep: null };
   return { ft: null, rep: null };
+}
+
+function isRealOkeyTile(ft, okey) {
+  if (!ft || !ft.tas || ft.tas === 'SahteOkey' || !okey) return false;
+  const n = ft.tas.Normal;
+  return Boolean(n && n.renk === okey.renk && n.sayi === okey.sayi);
 }
 
 // Küçük 3D etiket ("Soldan al", "At", "Gösterge"); yalnız canvas'a yazı, DOM yok.
@@ -834,6 +841,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   // Masa dizileri havuzu + vurgu kutuları
   const meldTilePool = new Map(); // tasId -> Mesh
   let meldHitBoxes = []; // { hitBox, trayMesh, masaDizi, ownerSeat, canDrop, isCift }
+  let okeyHitBoxes = []; // { hitBox, masaDizi, ownerSeat, canDrop, isCift }
   let ciftAreaHitBoxes = []; // { hitBox, targetSeat, canDrop }
   let meldTrayGeos = [];
   let lastMeldSig = '';
@@ -841,6 +849,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   // Raycast hedefleri (vm güncellendiğinde yenilenir)
   let pickTargets = [];
   let acceptMeldTargets = [];
+  let okeyAcceptTargets = [];
 
   // --- Etkileşim (IDLE -> PRESSED -> DRAGGING) ---
   // source: 'rack' (ıstakadaki taşım) | 'deck' (desteden çek) | 'left' (soldan al)
@@ -854,6 +863,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     hit: null,
     tasId: null,
     hoverSlot: -1,
+    hoverOkeyMeldIdx: -1,
     hoverMeldIdx: -1,
     hoverCiftSeat: -1,
     hoverDiscard: false,
@@ -875,6 +885,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   function clearDragHighlights() {
     slotHighlight.visible = false;
     drag.hoverSlot = -1;
+    drag.hoverOkeyMeldIdx = -1;
     drag.hoverMeldIdx = -1;
     drag.hoverCiftSeat = -1;
     drag.hoverDiscard = false;
@@ -1101,7 +1112,21 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
     // Desteden / soldan çekilen taş yalnız ıstakaya bırakılabilir
     if (drag.source === 'rack') {
-      // Bırakma hedefini değerlendir: 1) Açılmış dizi / çift alanı, 2) Atık bölgesi, 3) Istaka yuvası
+      // Bırakma hedefini değerlendir: 1) Dizideki okey taşı (OkeyAl), 2) Açılmış dizi / çift alanı, 3) Atık bölgesi, 4) Istaka yuvası
+      if (lastVm.canMeld && okeyAcceptTargets.length > 0) {
+        const oHits = _raycaster.intersectObjects(okeyAcceptTargets, false);
+        if (oHits.length > 0) {
+          const ud = oHits[0].object.userData;
+          drag.hoverOkeyMeldIdx = ud.masaDizi;
+          for (let i = 0; i < meldHitBoxes.length; i++) {
+            if (meldHitBoxes[i].masaDizi === ud.masaDizi) {
+              meldHitBoxes[i].trayMesh.material = meldTrayHoverMat;
+            }
+          }
+          return;
+        }
+      }
+
       if (lastVm.canMeld && acceptMeldTargets.length > 0) {
         const mHits = _raycaster.intersectObjects(acceptMeldTargets, false);
         if (mHits.length > 0) {
@@ -1228,6 +1253,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     const source = drag.source;
     const hit = drag.hit;
     const tasId = drag.tasId;
+    const hoverOkeyMeldIdx = drag.hoverOkeyMeldIdx;
     const hoverMeldIdx = drag.hoverMeldIdx;
     const hoverCiftSeat = drag.hoverCiftSeat;
     const hoverDiscard = drag.hoverDiscard;
@@ -1281,6 +1307,16 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
 
     if (source === 'rack' && tasId !== null) {
+      if (hoverOkeyMeldIdx >= 0) {
+        const entry = rackTilePool.get(tasId);
+        if (entry) {
+          motion.stop(entry.mesh);
+          entry.holdUntil = performance.now() + DROP_HOLD_MS;
+        }
+        onIntent?.({ type: 'takeTableOkey', masaDizi: hoverOkeyMeldIdx, tasId });
+        return;
+      }
+
       if (hoverCiftSeat >= 0) {
         const willSendCift = Boolean(
           lastVm &&
@@ -1355,6 +1391,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       if (m.trayMesh.parent) m.trayMesh.parent.remove(m.trayMesh);
     }
     meldHitBoxes = [];
+    for (let i = 0; i < okeyHitBoxes.length; i++) {
+      const o = okeyHitBoxes[i];
+      if (o.hitBox.parent) o.hitBox.parent.remove(o.hitBox);
+    }
+    okeyHitBoxes = [];
     for (let i = 0; i < ciftAreaHitBoxes.length; i++) {
       const c = ciftAreaHitBoxes[i];
       if (c.hitBox.parent) c.hitBox.parent.remove(c.hitBox);
@@ -1835,6 +1876,29 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         }
 
         const tx = cursorX + (ti + 0.5) * pitch;
+        if (isRealOkeyTile(ft, vm.okey)) {
+          const okeyHitGeo = new THREE.BoxGeometry(pitch, hb.sy, hb.sz);
+          meldTrayGeos.push(okeyHitGeo);
+          const okeyHit = new THREE.Mesh(okeyHitGeo, invisMat);
+          okeyHit.visible = false; // yalnız raycast; görsel vurgu yok
+          okeyHit.position.set(tx, tileY, z);
+          okeyHit.quaternion.copy(Q_MELD);
+          okeyHit.userData = {
+            hitKind: 'tableOkey',
+            masaDizi: md.indeks,
+            ownerSeat: md.sahip,
+            isCift,
+            canDrop,
+          };
+          meldViewGroup.add(okeyHit);
+          okeyHitBoxes.push({
+            hitBox: okeyHit,
+            masaDizi: md.indeks,
+            ownerSeat: md.sahip,
+            isCift,
+            canDrop,
+          });
+        }
         _tPos.set(tx, tileY, z);
         if (isNew) {
           // Yeni açılan/işlenen taş: ıstakamdan ya da sahibinin ıstakasından kademeli iner
@@ -1917,11 +1981,16 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         m.canDrop = canDrop;
         m.hitBox.userData.canDrop = canDrop;
         const hovered =
+          drag.hoverOkeyMeldIdx === m.masaDizi ||
           drag.hoverMeldIdx === m.masaDizi ||
           (m.isCift && drag.hoverCiftSeat === m.ownerSeat);
         if (!hovered) {
           m.trayMesh.material = meldTrayNormalMat;
         }
+      }
+      for (let i = 0; i < okeyHitBoxes.length; i++) {
+        okeyHitBoxes[i].canDrop = canDrop;
+        okeyHitBoxes[i].hitBox.userData.canDrop = canDrop;
       }
       for (let i = 0; i < ciftAreaHitBoxes.length; i++) {
         ciftAreaHitBoxes[i].canDrop = canDrop;
@@ -2053,6 +2122,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
   function rebuildPickTargets(vm) {
     pickTargets = [];
     acceptMeldTargets = [];
+    okeyAcceptTargets = [];
     if (!vm || vm.phase !== 'game') return;
 
     // 1) Kendi ıstaka taşlarım (öncelikli)
@@ -2079,6 +2149,11 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
       pickTargets.push(ciftAreaHitBoxes[i].hitBox);
       if (ciftAreaHitBoxes[i].canDrop) {
         acceptMeldTargets.push(ciftAreaHitBoxes[i].hitBox);
+      }
+    }
+    for (let i = 0; i < okeyHitBoxes.length; i++) {
+      if (okeyHitBoxes[i].canDrop) {
+        okeyAcceptTargets.push(okeyHitBoxes[i].hitBox);
       }
     }
 
@@ -2155,6 +2230,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     }
     pickTargets = [];
     acceptMeldTargets = [];
+    okeyAcceptTargets = [];
   }
 
   // Rakibin çektiği taş: desteden (yüzü kapalı) ya da sol komşusunun yığınından ıstakasına uçar
@@ -2244,7 +2320,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
       // Otururken (veya yancı izlerken) açık ıstaka önündeki isim etiketi kamerayı kapatmasın diye gizlenir
       node.nameSprite.visible = !hasOpenRack && seat.occupied;
-      const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.team || ''}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}:${seat.dusmus ? 1 : 0}`;
+      const nameSig = `${seat.occupied}:${seat.isMine}:${seat.name}:${seat.team || ''}:${seat.handCount}:${seat.openType}:${seat.isTurn}:${seat.isDealer}:${seat.away}:${seat.dusmus ? 1 : 0}:${seat.adminKaldirdi ? 1 : 0}`;
       if (nameSig !== node.lastNameSig) {
         node.lastNameSig = nameSig;
         drawSeatNameplate(node.nameCanvas, node.nameCtx, seat);

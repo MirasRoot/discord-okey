@@ -501,6 +501,25 @@ mod tests {
             }
             _ => panic!("CiftIsle ayrıştırılmalıydı"),
         }
+
+        let okey_al = parse_client_msg(
+            r#"{"t":"okey","hamle":{"OkeyAl":{"masa_dizi":1,"tas":15}}}"#,
+            4,
+            4,
+        );
+        match okey_al {
+            Some(ClientMsg::Okey {
+                hamle: Hamle::OkeyAl { masa_dizi, tas },
+            }) => {
+                assert_eq!(masa_dizi, 1);
+                assert_eq!(tas, TasId(15));
+            }
+            _ => panic!("OkeyAl ayrıştırılmalıydı"),
+        }
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"okey","hamle":{"OkeyAl":{"masa_dizi":1}}}"#, 4, 4),
+            Some(ClientMsg::OkeyInvalid)
+        ));
     }
 
     #[test]

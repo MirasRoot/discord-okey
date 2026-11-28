@@ -944,7 +944,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                     ClientMsg::Sit { masa, seat } => (
                                         true,
                                         false,
-                                        world.handle_sit_deliveries(pid, masa, seat),
+                                        world.handle_sit_deliveries_at(pid, masa, seat, now),
                                     ),
                                     ClientMsg::SitSalon { salon } => (
                                         true,

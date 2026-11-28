@@ -478,18 +478,21 @@ impl World {
         let mut deliveries = Vec::new();
         let table_count = self.tables.len();
         for masa in 0..table_count {
-            let participant_ids = {
+            let (participant_ids, admin_removed) = {
                 let Some(session) = self.tables[masa].okey.as_ref() else {
                     continue;
                 };
                 if session.oyun.bitti_mi() {
                     continue;
                 }
-                session.oyuncu_idleri.clone()
+                (session.oyuncu_idleri.clone(), session.admin_kaldirdi)
             };
 
             let mut confirmed_seat: Option<usize> = None;
             for (seat, pid) in participant_ids.iter().enumerate() {
+                if admin_removed[seat] {
+                    continue;
+                }
                 let Some(player) = self.players.get_mut(pid) else {
                     continue;
                 };
@@ -735,10 +738,12 @@ impl World {
                 let mut is_waiting_next_hand = false;
                 if let Some(session) = self.tables[participant_masa].okey.as_mut() {
                     if let Some(seat) = session.seat_of(&existing_id) {
-                        session.kopma_zamani[seat] = None;
-                        if session.dusmus[seat] {
-                            session.dusmus[seat] = false;
-                            was_dropped = true;
+                        if !session.admin_kaldirdi[seat] {
+                            session.kopma_zamani[seat] = None;
+                            if session.dusmus[seat] {
+                                session.dusmus[seat] = false;
+                                was_dropped = true;
+                            }
                         }
                     }
                     is_waiting_next_hand =
@@ -1071,6 +1076,16 @@ impl World {
         masa: usize,
         seat_idx: usize,
     ) -> Vec<Delivery> {
+        self.handle_sit_deliveries_at(player_id, masa, seat_idx, Instant::now())
+    }
+
+    pub fn handle_sit_deliveries_at(
+        &mut self,
+        player_id: &str,
+        masa: usize,
+        seat_idx: usize,
+        now: Instant,
+    ) -> Vec<Delivery> {
         let Some(table) = self.tables.get(masa) else {
             return Vec::new();
         };
@@ -1081,8 +1096,19 @@ impl World {
             .occupants
             .get(seat_idx)
             .map_or(true, Option::is_some);
+        let active_session_info = table
+            .okey
+            .as_ref()
+            .filter(|s| !s.oyun.bitti_mi())
+            .map(|s| {
+                (
+                    s.admin_kaldirdi[seat_idx],
+                    s.oyuncu_idleri[seat_idx].clone(),
+                    s.admin_kaldirilan_discord_id[seat_idx].clone(),
+                )
+            });
 
-        {
+        let (player_name, player_tx, returning_same_id, is_admin_reclaim) = {
             let Some(player) = self.players.get(player_id) else {
                 return Vec::new();
             };
@@ -1102,11 +1128,35 @@ impl World {
             if is_occupied {
                 return Vec::new();
             }
+            let (same_id, reclaim) = if let Some((admin_vacated, expected_pid, expected_did)) =
+                active_session_info.as_ref()
+            {
+                if !*admin_vacated {
+                    return Vec::new();
+                }
+                let by_id = expected_pid == player_id;
+                let by_discord = expected_did
+                    .as_deref()
+                    .is_some_and(|did| player.discord_id.as_deref() == Some(did));
+                if !by_id && !by_discord {
+                    return Vec::new();
+                }
+                if !by_id && self.is_active_okey_participant(player_id) {
+                    return Vec::new();
+                }
+                (by_id, true)
+            } else {
+                if self.is_active_okey_participant(player_id) {
+                    return Vec::new();
+                }
+                (false, false)
+            };
             let dist = (seat_def.x - player.x).hypot(seat_def.z - player.z);
             if dist > SIT_RANGE {
                 return Vec::new();
             }
-        }
+            (player.name.clone(), player.tx.clone(), same_id, reclaim)
+        };
 
         if let Some(slot) = self
             .tables
@@ -1117,10 +1167,46 @@ impl World {
         }
         if let Some(player) = self.players.get_mut(player_id) {
             player.seat = Some((masa, seat_idx));
+            player.discord_missing_since = None;
             player.x = seat_def.x;
             player.z = seat_def.z;
             player.ry = seat_def.ry;
             player.anim = "sit";
+            player.last_move_at = now;
+        }
+
+        if is_admin_reclaim {
+            let turn_base = self.okey_timing.turn_base;
+            let mut is_waiting_next_hand = false;
+            if let Some(session) = self.tables[masa].okey.as_mut() {
+                if !returning_same_id {
+                    session.oyuncu_idleri[seat_idx] = player_id.to_owned();
+                    session.oyuncu_adlari[seat_idx] = player_name;
+                }
+                session.admin_kaldirdi[seat_idx] = false;
+                session.admin_kaldirilan_discord_id[seat_idx] = None;
+                session.dusmus[seat_idx] = false;
+                session.kopma_zamani[seat_idx] = None;
+                session.ardisik_zaman_asimi[seat_idx] = 0;
+                if !session.sonraki_el_bekliyor
+                    && !session.el.bitti_mi()
+                    && session.el.sira() == seat_idx
+                {
+                    let remaining = session.donmus_sira_kalan.take().unwrap_or(turn_base);
+                    session.sira_bitis = Some(now + remaining);
+                }
+                is_waiting_next_hand = session.sonraki_el_bekliyor && !session.oyun.bitti_mi();
+            }
+            let mut deliveries = self.build_state_deliveries();
+            deliveries.extend(self.build_okey_state_deliveries(masa, now));
+            if is_waiting_next_hand {
+                if let Some(tx) = player_tx {
+                    if let Some(d) = self.build_okey_el_sonu_single(masa, tx) {
+                        deliveries.push(d);
+                    }
+                }
+            }
+            return deliveries;
         }
 
         self.build_state_deliveries()
@@ -1480,7 +1566,9 @@ impl World {
             if let Some(session) = self.tables[masa].okey.as_mut() {
                 if !session.oyun.bitti_mi() {
                     if let Some(seat) = session.seat_of(player_id) {
-                        session.kopma_zamani[seat] = Some(now);
+                        if !session.admin_kaldirdi[seat] {
+                            session.kopma_zamani[seat] = Some(now);
+                        }
                     }
                 }
             }
@@ -1745,6 +1833,9 @@ impl World {
             ardisik_zaman_asimi: [0; OYUNCU_SAYISI],
             dusmus: [false; OYUNCU_SAYISI],
             kopma_zamani,
+            admin_kaldirdi: [false; OYUNCU_SAYISI],
+            admin_kaldirilan_discord_id: std::array::from_fn(|_| None),
+            donmus_sira_kalan: None,
             kapali_taslar: std::array::from_fn(|_| BTreeSet::new()),
         });
 
@@ -1793,6 +1884,9 @@ impl World {
             let seat = session
                 .seat_of(player_id)
                 .ok_or_else(|| "Bu oyunda oturmuyorsun.".to_owned())?;
+            if session.admin_kaldirdi[seat] {
+                return Err("Yönetici tarafından kaldırıldın; tekrar oturmalısın.".to_owned());
+            }
             if session.oyun.bitti_mi() {
                 return Err("Oyun tamamlandı.".to_owned());
             }
@@ -1813,7 +1907,14 @@ impl World {
             if let Some(aktif) = session.oyun.aktif_el() {
                 session.el = aktif.clone();
                 if session.el.sira() != prev_sira {
-                    session.sira_bitis = Some(now + timing.turn_base);
+                    let next_sira = session.el.sira();
+                    if session.admin_kaldirdi[next_sira] {
+                        session.sira_bitis = None;
+                        session.donmus_sira_kalan = Some(timing.turn_base);
+                    } else {
+                        session.sira_bitis = Some(now + timing.turn_base);
+                        session.donmus_sira_kalan = None;
+                    }
                 } else {
                     let bonus = hamle_sure_bonusu(&hamle, &olaylar, timing);
                     if !bonus.is_zero() {
@@ -1826,6 +1927,7 @@ impl World {
             } else {
                 let _ = session.el.uygula(seat, hamle);
                 session.sira_bitis = None;
+                session.donmus_sira_kalan = None;
                 session.hazir = [false; OYUNCU_SAYISI];
                 hand_ended = true;
                 if session.oyun.bitti_mi() {
@@ -1878,6 +1980,9 @@ impl World {
             let Some(seat) = session.seat_of(player_id) else {
                 return Vec::new();
             };
+            if session.admin_kaldirdi[seat] {
+                return Vec::new();
+            }
             if !session.el.eller()[seat].iter().any(|ft| ft.id == tas) {
                 return Vec::new();
             }
@@ -2010,7 +2115,11 @@ impl World {
             let Some(seat) = session.seat_of(player_id) else {
                 return Vec::new();
             };
-            if session.oyun.bitti_mi() || !session.sonraki_el_bekliyor || session.hazir[seat] {
+            if session.admin_kaldirdi[seat]
+                || session.oyun.bitti_mi()
+                || !session.sonraki_el_bekliyor
+                || session.hazir[seat]
+            {
                 HazirOutcome::NoOp
             } else {
                 session.hazir[seat] = true;
@@ -2031,7 +2140,13 @@ impl World {
                             for set in &mut session.kapali_taslar {
                                 set.clear();
                             }
-                            session.sira_bitis = Some(now + timing.turn_base);
+                            if session.admin_kaldirdi[session.el.sira()] {
+                                session.sira_bitis = None;
+                                session.donmus_sira_kalan = Some(timing.turn_base);
+                            } else {
+                                session.sira_bitis = Some(now + timing.turn_base);
+                                session.donmus_sira_kalan = None;
+                            }
                             HazirOutcome::NextHandStarted
                         }
                         Err(err) => {
@@ -2116,10 +2231,13 @@ impl World {
                 return Vec::new();
             }
 
-            // 1) Bağlantı düşme kontrolü (15 sn -> dusmus=true, +30 sn -> okey_bozuldu)
+            // 1) Bağlantı düşme kontrolü (15 sn -> dusmus=true, +30 sn -> okey_bozuldu; admin_kaldirdi süresizdir)
             let mut abort_seat: Option<(Instant, usize)> = None;
             let mut dusmus_changed = false;
             for seat in 0..OYUNCU_SAYISI {
+                if session.admin_kaldirdi[seat] {
+                    continue;
+                }
                 let Some(disc_at) = session.kopma_zamani[seat] else {
                     continue;
                 };
@@ -2145,10 +2263,12 @@ impl World {
                     remove_player: true,
                 }
             } else if !session.sonraki_el_bekliyor && !session.el.bitti_mi() {
-                // 2) Hamle süresi kontrolü (el arasında işlemez)
-                let timed_out = session.sira_bitis.map_or(false, |deadline| now >= deadline);
+                // 2) Hamle süresi kontrolü (el arasında ve admin tarafından kaldırılmış koltukta işlemez)
+                let current_sira = session.el.sira();
+                let timed_out = !session.admin_kaldirdi[current_sira]
+                    && session.sira_bitis.map_or(false, |deadline| now >= deadline);
                 if timed_out {
-                    let seat = session.el.sira();
+                    let seat = current_sira;
                     if session.ardisik_zaman_asimi[seat] >= 1 {
                         TickAction::Abort {
                             neden: "sure_asimi",
@@ -2163,7 +2283,14 @@ impl World {
                                 if let Some(aktif) = session.oyun.aktif_el() {
                                     session.el = aktif.clone();
                                     session.kapali_taslari_temizle();
-                                    session.sira_bitis = Some(now + timing.turn_base);
+                                    let next_sira = session.el.sira();
+                                    if session.admin_kaldirdi[next_sira] {
+                                        session.sira_bitis = None;
+                                        session.donmus_sira_kalan = Some(timing.turn_base);
+                                    } else {
+                                        session.sira_bitis = Some(now + timing.turn_base);
+                                        session.donmus_sira_kalan = None;
+                                    }
                                     TickAction::PostTimeoutMove {
                                         hand_ended: false,
                                         game_finished: false,
@@ -2172,6 +2299,7 @@ impl World {
                                     let _ = session.el.uygula(seat, Hamle::ZamanAsimi);
                                     session.kapali_taslari_temizle();
                                     session.sira_bitis = None;
+                                    session.donmus_sira_kalan = None;
                                     session.hazir = [false; OYUNCU_SAYISI];
                                     let game_finished = session.oyun.bitti_mi();
                                     session.sonraki_el_bekliyor = !game_finished;
@@ -2221,7 +2349,9 @@ impl World {
     }
 
     /// Admin yetkisi #1: hedef oyuncuyu masadan (veya yancı koltuğundan) anında kaldırır.
-    /// Hedef aktif okey katılımcısıysa oyunu `okey_bozuldu` (neden="admin", defter özeti) ile bozup herkesi kaldırır; lobide/yancıda yalnız hedefi kaldırır. Admin olmayandan gelirse sessizce yok sayılır.
+    /// Hedef aktif okey katılımcısıysa masadan ayağa kalkar ancak koltuk ve eli korunur (süresiz
+    /// rezerve; hamle süresi ve düşme sayaçları donar). Lobide/yancıda yalnız hedefi kaldırır.
+    /// Admin olmayandan gelirse sessizce yok sayılır.
     pub fn handle_admin_kaldir(
         &mut self,
         admin_id: &str,
@@ -2231,12 +2361,12 @@ impl World {
         if !self.is_admin(admin_id) {
             return Vec::new();
         }
-        let Some((target_masa, target_tx, was_okey_seat)) =
+        let Some((target_masa, target_tx, target_discord_id, was_okey_seat)) =
             self.players.get(hedef_id).and_then(|p| {
                 if let Some((m, _)) = p.seat {
-                    Some((m, p.tx.clone(), true))
+                    Some((m, p.tx.clone(), p.discord_id.clone(), true))
                 } else if let Some((m, _)) = p.yanci {
-                    Some((m, p.tx.clone(), false))
+                    Some((m, p.tx.clone(), p.discord_id.clone(), false))
                 } else {
                     None
                 }
@@ -2254,7 +2384,60 @@ impl World {
             None
         };
         let mut deliveries = if let Some(seat) = active_seat {
-            self.abort_okey_table_inner(target_masa, "admin", seat, false, Some("Yönetici"), now)
+            let seat_def = self.tables[target_masa].seats[seat];
+            self.release_seat(hedef_id, target_masa, seat);
+            if let Some(player) = self.players.get_mut(hedef_id) {
+                player.seat = None;
+                player.discord_missing_since = None;
+                player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
+                player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+                player.anim = "idle";
+                player.last_move_at = now;
+            }
+            let stood_yanci_tx = self.stand_table_yanci(target_masa, Some(seat), now);
+            let turn_base = self.okey_timing.turn_base;
+            if let Some(session) = self.tables[target_masa].okey.as_mut() {
+                session.dusmus[seat] = true;
+                session.admin_kaldirdi[seat] = true;
+                session.admin_kaldirilan_discord_id[seat] = target_discord_id;
+                session.kopma_zamani[seat] = None;
+                if !session.sonraki_el_bekliyor
+                    && !session.el.bitti_mi()
+                    && session.el.sira() == seat
+                {
+                    let remaining = session
+                        .sira_bitis
+                        .map_or(turn_base, |deadline| deadline.saturating_duration_since(now));
+                    session.donmus_sira_kalan = Some(remaining);
+                    session.sira_bitis = None;
+                }
+            }
+            let mut out = self.build_state_deliveries();
+            out.extend(self.build_okey_state_deliveries(target_masa, now));
+            if let Some(tx) = target_tx.as_ref() {
+                for other_masa in 0..self.tables.len() {
+                    if other_masa == target_masa {
+                        continue;
+                    }
+                    if let Some(d) = self.build_spectator_okey_delivery(other_masa, tx.clone(), now)
+                    {
+                        out.push(d);
+                    }
+                }
+            }
+            if let Some(ytx) = stood_yanci_tx {
+                for other_masa in 0..self.tables.len() {
+                    if other_masa == target_masa {
+                        continue;
+                    }
+                    if let Some(d) =
+                        self.build_spectator_okey_delivery(other_masa, ytx.clone(), now)
+                    {
+                        out.push(d);
+                    }
+                }
+            }
+            out
         } else {
             self.handle_stand(hedef_id, now)
         };
@@ -2329,16 +2512,22 @@ impl World {
             return Vec::new();
         }
         let seat_def = self.tables[masa].seats[koltuk];
-        let can_replace = self.tables[masa].okey.as_ref().is_some_and(|s| {
-            !s.oyun.bitti_mi()
-                && s.dusmus[koltuk]
-                && s.kopma_zamani[koltuk].is_some()
-                && s.seat_of(hedef_id).is_none()
-        });
+        let (can_replace, same_admin_removed) =
+            self.tables[masa].okey.as_ref().map_or((false, false), |s| {
+                let seat_match = s.seat_of(hedef_id);
+                let same_seat = s.admin_kaldirdi[koltuk] && seat_match == Some(koltuk);
+                let ok = !s.oyun.bitti_mi()
+                    && s.dusmus[koltuk]
+                    && (s.kopma_zamani[koltuk].is_some() || s.admin_kaldirdi[koltuk])
+                    && (seat_match.is_none() || same_seat);
+                (ok, same_seat)
+            });
         if !can_replace {
             return Vec::new();
         }
-        if self.is_player_blocked(hedef_id) || self.is_active_okey_participant(hedef_id) {
+        if self.is_player_blocked(hedef_id)
+            || (!same_admin_removed && self.is_active_okey_participant(hedef_id))
+        {
             return Vec::new();
         }
         let (target_name, had_salon, had_yanci) = {
@@ -2372,14 +2561,16 @@ impl World {
             self.release_yanci(hedef_id, now);
         }
 
-        if let Some(old_player) = self.players.get_mut(&old_pid) {
-            if old_player.seat == Some((masa, koltuk)) {
-                old_player.seat = None;
-                old_player.discord_missing_since = None;
-                old_player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-                old_player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
-                old_player.anim = "idle";
-                old_player.last_move_at = now;
+        if old_pid != hedef_id {
+            if let Some(old_player) = self.players.get_mut(&old_pid) {
+                if old_player.seat == Some((masa, koltuk)) {
+                    old_player.seat = None;
+                    old_player.discord_missing_since = None;
+                    old_player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
+                    old_player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+                    old_player.anim = "idle";
+                    old_player.last_move_at = now;
+                }
             }
         }
 
@@ -2543,7 +2734,10 @@ impl World {
             };
             let sunucu_ms = current_unix_ms();
             let mut deliveries = Vec::with_capacity(2);
-            if let Some(seat) = session.seat_of(player_id) {
+            if let Some(seat) = session
+                .seat_of(player_id)
+                .filter(|&s| !session.admin_kaldirdi[s])
+            {
                 let defter = session.build_defter();
                 if let Some(d) = Self::build_player_okey_delivery(
                     masa,
@@ -2602,7 +2796,10 @@ impl World {
 
         if let Some(masa) = self.okey_table_of(player_id) {
             if let Some(session) = self.tables.get(masa).and_then(|t| t.okey.as_ref()) {
-                if let Some(seat) = session.seat_of(player_id) {
+                if let Some(seat) = session
+                    .seat_of(player_id)
+                    .filter(|&s| !session.admin_kaldirdi[s])
+                {
                     let sunucu_ms = current_unix_ms();
                     let defter = session.build_defter();
                     let mut deliveries = Vec::with_capacity(2);
@@ -2821,6 +3018,7 @@ impl World {
             sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
             sunucu_ms,
             dusmus: session.dusmus,
+            admin_kaldirdi: session.admin_kaldirdi,
             hazir: session.hazir_durumu(),
         };
         let raw = serde_json::to_string(&msg).ok()?;
@@ -2854,6 +3052,7 @@ impl World {
             sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
             sunucu_ms,
             dusmus: session.dusmus,
+            admin_kaldirdi: session.admin_kaldirdi,
             hazir: session.hazir_durumu(),
         };
         let raw = serde_json::to_string(&msg).ok()?;
@@ -2882,6 +3081,7 @@ impl World {
             sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
             sunucu_ms,
             dusmus: session.dusmus,
+            admin_kaldirdi: session.admin_kaldirdi,
             hazir: session.hazir_durumu(),
         };
         let raw = serde_json::to_string(&msg).ok()?;
@@ -2904,7 +3104,10 @@ impl World {
             let Some(tx) = player.tx.as_ref() else {
                 continue;
             };
-            if let Some(seat) = session.seat_of(&player.id) {
+            if let Some(seat) = session
+                .seat_of(&player.id)
+                .filter(|&s| !session.admin_kaldirdi[s])
+            {
                 if let Some(delivery) = Self::build_player_okey_delivery(
                     masa,
                     session,
@@ -2946,6 +3149,7 @@ impl World {
                 sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
                 sunucu_ms,
                 dusmus: session.dusmus,
+                admin_kaldirdi: session.admin_kaldirdi,
                 hazir: session.hazir_durumu(),
             };
             if let Ok(raw) = serde_json::to_string(&msg) {
@@ -3135,6 +3339,7 @@ fn hamle_sure_bonusu(hamle: &Hamle, olaylar: &[Olay], timing: OkeyTiming) -> Dur
         Hamle::Ac { .. }
         | Hamle::YeniDizi { .. }
         | Hamle::Isle { .. }
+        | Hamle::OkeyAl { .. }
         | Hamle::CiftIsle { .. } => timing.meld_bonus,
         Hamle::OtomatikAc { .. } => {
             if olaylar.iter().any(|o| matches!(o, Olay::Acildi { .. })) {
@@ -4178,6 +4383,17 @@ mod tests {
         assert_eq!(
             hamle_sure_bonusu(
                 &Hamle::Isle {
+                    masa_dizi: 0,
+                    tas: TasId(1),
+                },
+                &[],
+                timing,
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hamle_sure_bonusu(
+                &Hamle::OkeyAl {
                     masa_dizi: 0,
                     tas: TasId(1),
                 },
@@ -6168,7 +6384,7 @@ mod tests {
             drain_json(rx);
         }
 
-        // 3) Aktif oyunda oturan katılımcıyı kaldır -> okey_bozuldu (admin, defter özeti), herkes + yancı kalkar
+        // 3) Aktif oyunda oturan katılımcıyı kaldır -> oyun bozulmaz, el ve koltuk korunur; yalnız hedef ve onu izleyen yancı kalkar
         place(&mut world2, &yanci_pid, y_def.stand_x, y_def.stand_z);
         dispatch_deliveries(world2.handle_yanci_otur(&yanci_pid, 0, 2, now));
         for rx in &mut rxs {
@@ -6176,35 +6392,246 @@ mod tests {
         }
         drain_json(&mut y_rx);
 
+        let hand2_before = world2.tables[0].okey.as_ref().unwrap().el.eller()[2].clone();
+        let seat2_def = world2.tables[0].seats[2];
         let dels2 = world2.handle_admin_kaldir(&pids[0], &pids[2], now);
         assert!(!dels2.is_empty());
         dispatch_deliveries(dels2);
-        assert!(world2.tables[0].okey.is_none());
-        assert!(world2.tables[0].occupants.iter().all(|o| o.is_none()));
+        assert!(world2.tables[0].okey.is_some(), "aktif oyunda admin_kaldir oyunu bozmamalı");
+        assert!(world2.tables[0].occupants[2].is_none());
+        assert_eq!(world2.players[&pids[2]].seat, None);
+        assert_eq!(
+            (world2.players[&pids[2]].x, world2.players[&pids[2]].z),
+            (seat2_def.stand_x, seat2_def.stand_z)
+        );
         assert!(world2.tables[0].yanci.is_none());
         assert_eq!(world2.players[&yanci_pid].yanci, None);
+        {
+            let sess = world2.tables[0].okey.as_ref().unwrap();
+            assert_eq!(sess.el.eller()[2], hand2_before);
+            assert!(sess.dusmus[2]);
+            assert!(sess.admin_kaldirdi[2]);
+            assert!(sess.kopma_zamani[2].is_none());
+        }
         for (i, pid) in pids.iter().enumerate() {
-            assert_eq!(world2.players[pid].seat, None);
+            if i != 2 {
+                assert_eq!(world2.players[pid].seat, Some((0, i)));
+            }
             let msgs = drain_json(&mut rxs[i]);
-            let boz = msgs
-                .iter()
-                .find(|m| m["t"] == "okey_bozuldu")
-                .expect("aktif oyunda admin_kaldir okey_bozuldu yayınlamalı");
-            assert_eq!(boz["masa"], 0);
-            assert_eq!(boz["neden"], "admin");
-            assert_eq!(boz["oyuncu_adi"], "Yönetici");
-            assert!(boz["defter"].is_object());
             assert!(
-                !msgs.iter().any(|m| m["t"] == "okey_iptal"),
-                "aktif oyunda admin_kaldir okey_iptal yerine okey_bozuldu kullanmalı"
+                !msgs.iter().any(|m| m["t"] == "okey_bozuldu" || m["t"] == "okey_iptal"),
+                "aktif oyunda admin_kaldir oyunu bozmamalı"
             );
+            let durum = msgs
+                .iter()
+                .rev()
+                .find(|m| m["t"] == "okey_durum")
+                .expect("okey_durum yayınlanmalı");
+            assert_eq!(durum["dusmus"][2], true);
+            assert_eq!(durum["admin_kaldirdi"][2], true);
             if i == 2 {
                 assert!(msgs.iter().any(|m| m["t"] == "okey_hata"));
             }
         }
-        assert!(drain_json(&mut y_rx)
+        let y_msgs = drain_json(&mut y_rx);
+        assert!(!y_msgs.iter().any(|m| m["t"] == "okey_bozuldu" || m["t"] == "okey_iptal"));
+    }
+
+    #[test]
+    fn admin_kaldir_eli_korur_suresiz_donar_ve_ayni_oyuncu_donunce_devam_eder() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000099";
+        let (mut world, pids, mut rxs, _kicks) = setup_discord_okey_game(&[admin_did], t0);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (outsider, _orx) = join_plain(&mut world, "Ucuncu", t0);
+
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let hand_before = world.tables[0].okey.as_ref().unwrap().el.eller()[sira].clone();
+        let seat_def = world.tables[0].seats[sira];
+
+        // 15 sn geçtikten sonra (kalan 30 sn) admin sıradaki oyuncuyu kaldırır
+        let t1 = t0 + Duration::from_secs(15);
+        let dels = world.handle_admin_kaldir(&admin_pid, &pids[sira], t1);
+        assert!(!dels.is_empty());
+        dispatch_deliveries(dels);
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+
+        assert_eq!(world.players[&pids[sira]].seat, None);
+        assert_eq!(
+            (world.players[&pids[sira]].x, world.players[&pids[sira]].z),
+            (seat_def.stand_x, seat_def.stand_z)
+        );
+        {
+            let sess = world.tables[0].okey.as_ref().expect("oyun bozulmamalı");
+            assert_eq!(sess.el.eller()[sira], hand_before);
+            assert_eq!(sess.el.sira(), sira);
+            assert!(sess.dusmus[sira]);
+            assert!(sess.admin_kaldirdi[sira]);
+            assert!(sess.kopma_zamani[sira].is_none());
+            assert!(sess.sira_bitis.is_none());
+            assert_eq!(sess.donmus_sira_kalan, Some(Duration::from_secs(30)));
+        }
+
+        // Uzun süre geçse bile zaman aşımı hamlesi çalışmaz ve oyun bozulmaz
+        assert!(world.tick_okey(t1 + Duration::from_secs(600)).is_empty());
+        {
+            let sess = world.tables[0].okey.as_ref().expect("oyun hâlâ sürmeli");
+            assert_eq!(sess.el.sira(), sira);
+            assert_eq!(sess.ardisik_zaman_asimi[sira], 0);
+            assert!(sess.el.cezalar().is_empty());
+        }
+
+        // Ayakta duran kaldırılmış oyuncu oturmadan hamle yapamaz
+        let tas0 = hand_before[0].id;
+        dispatch_deliveries(world.handle_okey_hamle(&pids[sira], Hamle::At { tas: tas0 }, t1));
+        assert!(drain_json(&mut rxs[sira]).iter().any(|m| m["t"] == "okey_hata"));
+        assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), sira);
+
+        // Admin olmayan üçüncü kişi bu rezerve koltuğa oturamaz
+        place(&mut world, &outsider, seat_def.stand_x, seat_def.stand_z);
+        assert!(world
+            .handle_sit_deliveries_at(&outsider, 0, sira, t1 + Duration::from_secs(10))
+            .is_empty());
+        assert_eq!(world.players[&outsider].seat, None);
+
+        // Aynı oyuncu normal sit ile koltuğa dönünce kalan 30 sn ile devam eder
+        let t2 = t1 + Duration::from_secs(600);
+        place(&mut world, &pids[sira], seat_def.stand_x, seat_def.stand_z);
+        let return_dels = world.handle_sit_deliveries_at(&pids[sira], 0, sira, t2);
+        assert!(!return_dels.is_empty());
+        dispatch_deliveries(return_dels);
+
+        assert_eq!(world.players[&pids[sira]].seat, Some((0, sira)));
+        assert_eq!(
+            world.tables[0].occupants[sira].as_deref(),
+            Some(pids[sira].as_str())
+        );
+        {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            assert!(!sess.dusmus[sira]);
+            assert!(!sess.admin_kaldirdi[sira]);
+            assert!(sess.donmus_sira_kalan.is_none());
+            assert_eq!(sess.sira_bitis, Some(t2 + Duration::from_secs(30)));
+            assert_eq!(sess.el.eller()[sira], hand_before);
+        }
+        let ret_msgs = drain_json(&mut rxs[sira]);
+        assert!(ret_msgs
             .iter()
-            .any(|m| m["t"] == "okey_bozuldu" && m["neden"] == "admin" && m["defter"].is_object()));
+            .any(|m| m["t"] == "okey_durum" && m["rol"] == "oyuncu" && m["dusmus"][sira] == false));
+
+        // 29. sn'de henüz zaman aşımı yok; oyuncu kendi hamlesiyle devam edebilir
+        assert!(world.tick_okey(t2 + Duration::from_secs(29)).is_empty());
+        let move_dels = world.handle_okey_hamle(
+            &pids[sira],
+            Hamle::At { tas: tas0 },
+            t2 + Duration::from_secs(29),
+        );
+        assert!(!move_dels.is_empty());
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().el.sira(),
+            (sira + 1) % OYUNCU_SAYISI
+        );
+    }
+
+    #[test]
+    fn admin_kaldir_sonrasi_admin_oturt_ile_baskasi_devralir() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000099";
+        let (mut world, pids, mut rxs, _kicks) = setup_discord_okey_game(&[admin_did], t0);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (yedek_pid, mut yedek_rx) = join_plain(&mut world, "Devralan", t0);
+
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let hand_before = world.tables[0].okey.as_ref().unwrap().el.eller()[sira].clone();
+        let seat_def = world.tables[0].seats[sira];
+
+        // 20 sn geçince (kalan 25 sn) admin kaldırır
+        let t1 = t0 + Duration::from_secs(20);
+        dispatch_deliveries(world.handle_admin_kaldir(&admin_pid, &pids[sira], t1));
+        for rx in &mut rxs {
+            drain_json(rx);
+        }
+        drain_json(&mut yedek_rx);
+
+        // Yedek normal sit ile oturamaz
+        place(&mut world, &yedek_pid, seat_def.stand_x, seat_def.stand_z);
+        assert!(world
+            .handle_sit_deliveries_at(&yedek_pid, 0, sira, t1 + Duration::from_secs(5))
+            .is_empty());
+
+        // Admin admin_oturt ile yedek oyuncuyu koltuğa oturtur -> eli ve kalan 25 sn'yi devralır
+        let t2 = t1 + Duration::from_secs(120);
+        let oturt_dels = world.handle_admin_oturt(&admin_pid, 0, sira, &yedek_pid, t2);
+        assert!(!oturt_dels.is_empty());
+        dispatch_deliveries(oturt_dels);
+
+        assert_eq!(world.players[&yedek_pid].seat, Some((0, sira)));
+        assert_eq!(world.players[&pids[sira]].seat, None);
+        assert_eq!(
+            world.tables[0].occupants[sira].as_deref(),
+            Some(yedek_pid.as_str())
+        );
+        {
+            let sess = world.tables[0].okey.as_ref().expect("oyun sürmeli");
+            assert_eq!(sess.oyuncu_idleri[sira], yedek_pid);
+            assert_eq!(sess.oyuncu_adlari[sira], "Devralan");
+            assert!(!sess.dusmus[sira]);
+            assert!(!sess.admin_kaldirdi[sira]);
+            assert!(sess.donmus_sira_kalan.is_none());
+            assert_eq!(sess.sira_bitis, Some(t2 + Duration::from_secs(25)));
+            assert_eq!(sess.el.eller()[sira], hand_before);
+        }
+
+        let y_msgs = drain_json(&mut yedek_rx);
+        assert!(y_msgs
+            .iter()
+            .any(|m| m["t"] == "okey_durum" && m["rol"] == "oyuncu" && m["dusmus"][sira] == false));
+
+        // 24 sn'de süre dolmaz; yedek hamle yapıp oyunu ilerletebilir
+        assert!(world.tick_okey(t2 + Duration::from_secs(24)).is_empty());
+        let tas = hand_before[0].id;
+        let hamle_dels = world.handle_okey_hamle(
+            &yedek_pid,
+            Hamle::At { tas },
+            t2 + Duration::from_secs(24),
+        );
+        assert!(!hamle_dels.is_empty());
+        assert_eq!(
+            world.tables[0].okey.as_ref().unwrap().el.sira(),
+            (sira + 1) % OYUNCU_SAYISI
+        );
+    }
+
+    #[test]
+    fn admin_kaldir_sirada_olmayan_koltuga_sira_gelince_donar() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000099";
+        let (mut world, pids, _rxs, _kicks) = setup_discord_okey_game(&[admin_did], t0);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let next_seat = (sira + 1) % OYUNCU_SAYISI;
+
+        // Sıradaki değil, bir sonraki koltuk kaldırılır
+        world.handle_admin_kaldir(&admin_pid, &pids[next_seat], t0 + Duration::from_secs(5));
+        assert!(world.tables[0].okey.as_ref().unwrap().sira_bitis.is_some());
+
+        // Sıradaki oyuncu taş atınca sıra kaldırılan koltuğa geçer ve süre donar
+        let tas = world.tables[0].okey.as_ref().unwrap().el.eller()[sira][0].id;
+        let t1 = t0 + Duration::from_secs(10);
+        world.handle_okey_hamle(&pids[sira], Hamle::At { tas }, t1);
+        {
+            let sess = world.tables[0].okey.as_ref().unwrap();
+            assert_eq!(sess.el.sira(), next_seat);
+            assert!(sess.sira_bitis.is_none());
+            assert_eq!(sess.donmus_sira_kalan, Some(OkeyTiming::default().turn_base));
+        }
+
+        // Uzun süre geçse bile zaman aşımı olmaz
+        assert!(world.tick_okey(t1 + Duration::from_secs(600)).is_empty());
+        assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), next_seat);
     }
 
     #[test]

@@ -140,34 +140,160 @@ pub struct MasaDizisi {
 }
 
 impl MasaDizisi {
-    /// Verilen taşın bu masa dizisine yasal olarak eklenip eklenemeyeceğini değerlendirir.
+    /// Verilen taşın bu masa dizisine yasal olarak eklenip (genişletilip) eklenemeyeceğini değerlendirir.
     ///
-    /// Çift dizilerine taş işlenemez. Per dizileri per, seri dizileri seri kalmalıdır.
-    /// Masadaki okeyler alınamaz/değiştirilemez; yalnızca dizi yasal olarak genişleyebiliyorsa kabul edilir.
+    /// Çift dizilerine tek taş işlenerek genişletilemez. Per dizileri per (3→4), seri dizileri
+    /// mevcut okeyleri kaydırmadan yalnızca uçlardan (`bas - 1` veya `bitis + 1`) genişleyebilir.
+    /// Masadaki okeyin temsil ettiği gerçek taşı koyarak okeyi ele alma işlemi
+    /// [`MasaDizisi::okey_almayi_degerlendir`] üzerinden değerlendirilir.
     pub fn islemeyi_degerlendir(&self, tas: Tas, okey: TasDegeri) -> Result<Dizi, KuralHatasi> {
         if self.dizi.tur == DiziTuru::Cift {
             return Err(KuralHatasi::CifteIslenemez);
         }
-        let mut aday: Vec<Tas> = Vec::with_capacity(self.taslar.len() + 1);
-        for ft in &self.taslar {
-            aday.push(ft.tas);
-        }
-        aday.push(tas);
 
         match self.dizi.tur {
             DiziTuru::Per => {
+                let mut aday: Vec<Tas> = Vec::with_capacity(self.taslar.len() + 1);
+                for ft in &self.taslar {
+                    aday.push(ft.tas);
+                }
+                aday.push(tas);
                 per_olarak_degerlendir(&aday, okey).map_err(|_| KuralHatasi::IslemeBasarisiz)
             }
             DiziTuru::Seri => {
-                seri_olarak_degerlendir(&aday, okey).map_err(|_| KuralHatasi::IslemeBasarisiz)
+                let (Some(ilk), Some(son)) = (
+                    self.dizi.temsil_edilen.first().copied(),
+                    self.dizi.temsil_edilen.last().copied(),
+                ) else {
+                    return Err(KuralHatasi::IslemeBasarisiz);
+                };
+                if self.taslar.len() >= 13 {
+                    return Err(KuralHatasi::IslemeBasarisiz);
+                }
+                let renk = ilk.renk;
+                let bas = ilk.sayi;
+                let bitis = son.sayi;
+                let (yeni_bas, yeni_bitis) = match tas.etkin_deger(okey)? {
+                    Some(deger) => {
+                        if deger.renk != renk {
+                            return Err(KuralHatasi::IslemeBasarisiz);
+                        }
+                        if bas > 1 && deger.sayi == bas - 1 {
+                            (bas - 1, bitis)
+                        } else if bitis < 13 && deger.sayi == bitis + 1 {
+                            (bas, bitis + 1)
+                        } else {
+                            return Err(KuralHatasi::IslemeBasarisiz);
+                        }
+                    }
+                    None => {
+                        if bitis < 13 {
+                            (bas, bitis + 1)
+                        } else if bas > 1 {
+                            (bas - 1, bitis)
+                        } else {
+                            return Err(KuralHatasi::IslemeBasarisiz);
+                        }
+                    }
+                };
+
+                let mut aday: Vec<Tas> = Vec::with_capacity(self.taslar.len() + 1);
+                for ft in &self.taslar {
+                    aday.push(ft.tas);
+                }
+                aday.push(tas);
+                seri_olarak_degerlendir(&aday, okey).map_err(|_| KuralHatasi::IslemeBasarisiz)?;
+
+                let temsil_edilen: Vec<TasDegeri> = (yeni_bas..=yeni_bitis)
+                    .map(|sayi| TasDegeri { renk, sayi })
+                    .collect();
+                let deger: u32 = temsil_edilen.iter().map(|t| t.sayi as u32).sum();
+                Ok(Dizi {
+                    tur: DiziTuru::Seri,
+                    temsil_edilen,
+                    deger,
+                })
             }
             DiziTuru::Cift => Err(KuralHatasi::CifteIslenemez),
         }
     }
 
-    /// Bu taş bu masa dizisine yasal olarak eklenebilir mi?
+    /// Verilen gerçek taşın bu masa dizisindeki (seri, per veya çift) bir okeyin yerine
+    /// geçerek okeyin ele alınmasını sağlayıp sağlayamayacağını değerlendirir.
+    ///
+    /// Başarıda `(okey_indeksi, guncel_dizi, konan_tas_yuz_degeri)` döndürür.
+    pub fn okey_almayi_degerlendir(
+        &self,
+        tas: Tas,
+        okey: TasDegeri,
+    ) -> Result<(usize, Dizi, i32), KuralHatasi> {
+        // Gerçek okey ile okey alınamaz; konan taş gerçek değer taşımalıdır (normal veya sahte okey).
+        let Some(konan_deger) = tas.etkin_deger(okey)? else {
+            return Err(KuralHatasi::IslemeBasarisiz);
+        };
+
+        let Some(okey_pos) = self.taslar.iter().position(|ft| ft.tas.okey_mi(okey)) else {
+            return Err(KuralHatasi::IslemeBasarisiz);
+        };
+
+        let mut gercekler: Vec<TasDegeri> = Vec::with_capacity(self.taslar.len());
+        for ft in &self.taslar {
+            if let Some(d) = ft.tas.etkin_deger(okey)? {
+                gercekler.push(d);
+            }
+        }
+
+        match self.dizi.tur {
+            DiziTuru::Seri => {
+                let okey_konumu = self
+                    .dizi
+                    .temsil_edilen
+                    .iter()
+                    .any(|&td| td == konan_deger && !gercekler.contains(&td));
+                if !okey_konumu {
+                    return Err(KuralHatasi::IslemeBasarisiz);
+                }
+                let mut aday: Vec<Tas> = self.taslar.iter().map(|ft| ft.tas).collect();
+                aday[okey_pos] = tas;
+                seri_olarak_degerlendir(&aday, okey).map_err(|_| KuralHatasi::IslemeBasarisiz)?;
+                Ok((okey_pos, self.dizi.clone(), konan_deger.sayi as i32))
+            }
+            DiziTuru::Per => {
+                let Some(per_sayi) = gercekler
+                    .first()
+                    .map(|d| d.sayi)
+                    .or_else(|| self.dizi.temsil_edilen.first().map(|d| d.sayi))
+                else {
+                    return Err(KuralHatasi::IslemeBasarisiz);
+                };
+                if konan_deger.sayi != per_sayi
+                    || gercekler.iter().any(|d| d.renk == konan_deger.renk)
+                {
+                    return Err(KuralHatasi::IslemeBasarisiz);
+                }
+                let mut aday: Vec<Tas> = self.taslar.iter().map(|ft| ft.tas).collect();
+                aday[okey_pos] = tas;
+                let yeni_dizi =
+                    per_olarak_degerlendir(&aday, okey).map_err(|_| KuralHatasi::IslemeBasarisiz)?;
+                Ok((okey_pos, yeni_dizi, konan_deger.sayi as i32))
+            }
+            DiziTuru::Cift => {
+                if gercekler.len() != 1 || gercekler[0] != konan_deger {
+                    return Err(KuralHatasi::IslemeBasarisiz);
+                }
+                let mut aday: Vec<Tas> = self.taslar.iter().map(|ft| ft.tas).collect();
+                aday[okey_pos] = tas;
+                let yeni_dizi = cift_olarak_degerlendir(&aday, okey)
+                    .map_err(|_| KuralHatasi::IslemeBasarisiz)?;
+                Ok((okey_pos, yeni_dizi, konan_deger.sayi as i32))
+            }
+        }
+    }
+
+    /// Bu taş bu masa dizisine yasal olarak işlenebilir veya dizideki okeyin yerine konabilir mi?
     pub fn tas_islenebilir_mi(&self, tas: Tas, okey: TasDegeri) -> bool {
         self.islemeyi_degerlendir(tas, okey).is_ok()
+            || self.okey_almayi_degerlendir(tas, okey).is_ok()
     }
 }
 
@@ -193,6 +319,9 @@ pub enum Hamle {
     YeniDizi { taslar: Vec<TasId> },
     /// Açmış oyuncunun masadaki herhangi bir per veya seriye tek taş işlemesi.
     Isle { masa_dizi: usize, tas: TasId },
+    /// Açmış oyuncunun masadaki okeyli bir diziye (seri, per veya çift) okeyin temsil ettiği
+    /// gerçek taşı koyarak okeyi eline alması.
+    OkeyAl { masa_dizi: usize, tas: TasId },
     /// Açmış oyuncunun çiftle açmış bir oyuncunun önüne geçerli bir çift işlemesi.
     CiftIsle {
         hedef_oyuncu: usize,
@@ -234,6 +363,13 @@ pub enum Olay {
         oyuncu: usize,
         masa_dizi: usize,
         tas: TasId,
+        dizi: Dizi,
+    },
+    OkeyAlindi {
+        oyuncu: usize,
+        masa_dizi: usize,
+        konan_tas: TasId,
+        alinan_okey: TasId,
         dizi: Dizi,
     },
     CiftIslendi {
@@ -636,6 +772,7 @@ impl El {
             Hamle::OtomatikAc { bloklar } => self.otomatik_ac(oyuncu, bloklar),
             Hamle::YeniDizi { taslar } => self.yeni_dizi(oyuncu, taslar),
             Hamle::Isle { masa_dizi, tas } => self.isle(oyuncu, masa_dizi, tas),
+            Hamle::OkeyAl { masa_dizi, tas } => self.okey_al(oyuncu, masa_dizi, tas),
             Hamle::CiftIsle {
                 hedef_oyuncu,
                 taslar,
@@ -1067,6 +1204,26 @@ impl El {
         if self.takim_arkadasi_mi(oyuncu, sahip) {
             return Err(KuralHatasi::TakimArkadasinaIslenemez);
         }
+
+        let ft = self
+            .elde_bul(oyuncu, tas_id)
+            .ok_or(KuralHatasi::TasEldeYok(tas_id))?;
+
+        let eski_dizi = self.masa_dizileri[masa_dizi].dizi.clone();
+        let yeni_dizi = match self.masa_dizileri[masa_dizi].islemeyi_degerlendir(ft.tas, self.okey)
+        {
+            Ok(dizi) => dizi,
+            Err(err) => {
+                if self.masa_dizileri[masa_dizi]
+                    .okey_almayi_degerlendir(ft.tas, self.okey)
+                    .is_ok()
+                {
+                    return self.okey_al(oyuncu, masa_dizi, tas_id);
+                }
+                return Err(err);
+            }
+        };
+
         let mevcut_isleme = self
             .bu_turda_dizi_isleme
             .iter()
@@ -1076,16 +1233,10 @@ impl El {
             return Err(KuralHatasi::IslemeSiniriAsildi);
         }
 
-        let ft = self
-            .elde_bul(oyuncu, tas_id)
-            .ok_or(KuralHatasi::TasEldeYok(tas_id))?;
-
         if self.eller[oyuncu].len() <= 1 {
             return Err(KuralHatasi::AtilacakTasKalmadi);
         }
 
-        let eski_dizi = self.masa_dizileri[masa_dizi].dizi.clone();
-        let yeni_dizi = self.masa_dizileri[masa_dizi].islemeyi_degerlendir(ft.tas, self.okey)?;
         let tas_degeri = islenen_tasin_degeri(ft.tas, &eski_dizi, &yeni_dizi, self.okey);
 
         // Doğrulama geçti, uygula.
@@ -1108,6 +1259,78 @@ impl El {
             oyuncu,
             masa_dizi,
             tas: tas_id,
+            dizi: yeni_dizi,
+        }];
+
+        if !self.soldan_alinan_kullanildi && self.soldan_alinan == Some(tas_id) {
+            self.soldan_alinan_kullanildi = true;
+            let atan = soldaki(oyuncu);
+            if !ft.tas.okey_mi(self.okey) && !self.takim_arkadasi_mi(oyuncu, atan) {
+                let ceza = Ceza {
+                    oyuncu: atan,
+                    tur: CezaTuru::SoldanKullanilan,
+                    puan: tas_degeri * 10,
+                };
+                self.cezalar.push(ceza);
+                olaylar.push(Olay::CezaKesildi(ceza));
+            }
+        }
+
+        if sahip != oyuncu && !self.takim_arkadasi_mi(oyuncu, sahip) {
+            let ceza = Ceza {
+                oyuncu: sahip,
+                tur: CezaTuru::Islenen,
+                puan: tas_degeri * 10,
+            };
+            self.cezalar.push(ceza);
+            olaylar.push(Olay::CezaKesildi(ceza));
+        }
+
+        Ok(olaylar)
+    }
+
+    fn okey_al(
+        &mut self,
+        oyuncu: usize,
+        masa_dizi: usize,
+        tas_id: TasId,
+    ) -> Result<Vec<Olay>, KuralHatasi> {
+        if self.tur_asama != TurAsamasi::Oynama {
+            return Err(KuralHatasi::OnceCekmelisin);
+        }
+        if self.acilislar[oyuncu] == AcilisTuru::Acilmadi {
+            return Err(KuralHatasi::AcilmamisOyuncu);
+        }
+        if masa_dizi >= self.masa_dizileri.len() {
+            return Err(KuralHatasi::GecersizMasaDizisi(masa_dizi));
+        }
+        let sahip = self.masa_dizileri[masa_dizi].sahip;
+        if self.takim_arkadasi_mi(oyuncu, sahip) {
+            return Err(KuralHatasi::TakimArkadasinaIslenemez);
+        }
+
+        let ft = self
+            .elde_bul(oyuncu, tas_id)
+            .ok_or(KuralHatasi::TasEldeYok(tas_id))?;
+
+        let (okey_pos, yeni_dizi, tas_degeri) =
+            self.masa_dizileri[masa_dizi].okey_almayi_degerlendir(ft.tas, self.okey)?;
+
+        // Doğrulama geçti: gerçek taşı okeyin yerine koy, okeyi oyuncunun eline al.
+        // El boyutu değişmediği için son taşla bile okey alınıp elde kalan okey atılabilir.
+        self.elden_cikar(oyuncu, tas_id);
+        let alinan_okey =
+            std::mem::replace(&mut self.masa_dizileri[masa_dizi].taslar[okey_pos], ft);
+        self.masa_dizileri[masa_dizi].dizi = yeni_dizi.clone();
+        self.eller[oyuncu].push(alinan_okey);
+
+        self.bu_turda_masaya_oynadi = true;
+
+        let mut olaylar = vec![Olay::OkeyAlindi {
+            oyuncu,
+            masa_dizi,
+            konan_tas: tas_id,
+            alinan_okey: alinan_okey.id,
             dizi: yeni_dizi,
         }];
 

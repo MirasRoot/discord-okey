@@ -958,17 +958,30 @@ fn test_08_isleme_kurallari() {
     .unwrap();
     assert_eq!(el.masa_dizileri()[0].dizi.deger, 52);
 
-    // Geçerli işleme: Mavi 12 -> Mavi 10-11-[okey] serisine (10-11-12-13 = 46, okey 13'e kayar ve masada kalır).
-    el.uygula(
-        3,
-        Hamle::Isle {
+    // Yeni kural: Mavi 12 -> Mavi 10-11-[okey(12)] serisine Isle ile gönderilince okey 13'e kaymaz;
+    // otomatik OkeyAl uygulanır: dizi 10-11-12 (değer 33, 3 taş) olur ve okey oyuncu 3'ün eline geçer.
+    let okey_al_olaylar = el
+        .uygula(
+            3,
+            Hamle::Isle {
+                masa_dizi: 2,
+                tas: mavi_12_isle.id,
+            },
+        )
+        .unwrap();
+    assert_eq!(el.masa_dizileri()[2].dizi.deger, 33);
+    assert_eq!(el.masa_dizileri()[2].taslar.len(), 3);
+    assert!(el.eller()[3].iter().any(|ft| ft.id == okey_ft.id));
+    assert!(okey_al_olaylar.iter().any(|o| matches!(
+        o,
+        Olay::OkeyAlindi {
+            oyuncu: 3,
             masa_dizi: 2,
-            tas: mavi_12_isle.id,
-        },
-    )
-    .unwrap();
-    assert_eq!(el.masa_dizileri()[2].dizi.deger, 46);
-    assert_eq!(el.masa_dizileri()[2].taslar.len(), 4);
+            konan_tas,
+            alinan_okey,
+            ..
+        } if *konan_tas == mavi_12_isle.id && *alinan_okey == okey_ft.id
+    )));
 
     // Kirmizi 12 -> 12 perine.
     el.uygula(
@@ -2556,4 +2569,845 @@ fn test_16_tek_turda_ciftle_bitis_elden_degil() {
         })
     );
     assert_eq!(el_puanla(&el_cift_ok), [404, -404, 40, 64]);
+}
+
+// ---------------------------------------------------------------------------
+// 17. Yerdeki okeyi gerçek taşla alma (OkeyAl ve Isle otomatik dönüşüm)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_17_okey_al_seri_uc_orta_isle_otomatik_ve_kaymaz() {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let okey_1 = h.al_normal(Renk::Sari, 2);
+    let okey_2 = h.al_normal(Renk::Sari, 2);
+
+    // Oyuncu 1: Mavi 11-12-[okey_1(13)] (36) + Kirmizi 10-[okey_2(11)]-12 (33) + 11x3 (33) = 102
+    let s_uc = vec![
+        h.al_normal(Renk::Mavi, 11),
+        h.al_normal(Renk::Mavi, 12),
+        okey_1,
+    ];
+    let s_orta = vec![
+        h.al_normal(Renk::Kirmizi, 10),
+        okey_2,
+        h.al_normal(Renk::Kirmizi, 12),
+    ];
+    let p11 = vec![
+        h.al_normal(Renk::Sari, 11),
+        h.al_normal(Renk::Mavi, 11),
+        h.al_normal(Renk::Siyah, 11),
+    ];
+    let mavi_10 = h.al_normal(Renk::Mavi, 10);
+    let mavi_13 = h.al_normal(Renk::Mavi, 13);
+    let o1_at = h.al_normal(Renk::Siyah, 1);
+    let o1_kalan = h.al_normal(Renk::Siyah, 2);
+
+    // Oyuncu 2: açılış (39 + 36 + 30 = 105) + Kirmizi 11 (s_orta okeyini alacak)
+    let o2_p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let o2_p12 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        h.al_normal(Renk::Siyah, 12),
+    ];
+    let o2_s = vec![
+        h.al_normal(Renk::Sari, 6),
+        h.al_normal(Renk::Sari, 7),
+        h.al_normal(Renk::Sari, 8),
+        h.al_normal(Renk::Sari, 9),
+    ];
+    let kirmizi_11 = h.al_normal(Renk::Kirmizi, 11);
+    let o2_at = h.al_normal(Renk::Siyah, 3);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&s_uc);
+    el1.extend_from_slice(&s_orta);
+    el1.extend_from_slice(&p11);
+    el1.push(mavi_10);
+    el1.push(mavi_13);
+    el1.push(o1_at);
+    el1.push(o1_kalan);
+
+    let mut el2 = Vec::new();
+    el2.extend_from_slice(&o2_p13);
+    el2.extend_from_slice(&o2_p12);
+    el2.extend_from_slice(&o2_s);
+    el2.push(kirmizi_11);
+    el2.push(o2_at);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![h.al_normal(Renk::Siyah, 5)],
+            el1,
+            el2,
+            vec![h.al_normal(Renk::Siyah, 4)],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    // Oyuncu 1 açar (masa_dizi: 0=s_uc, 1=s_orta, 2=p11)
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&s_uc), idleri(&s_orta), idleri(&p11)],
+        },
+    )
+    .unwrap();
+
+    // Yanlış taşla OkeyAl reddedilir (Mavi 10 uzantıdır, okeyin temsil ettiği 13 değil)
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: mavi_10.id,
+            }
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+
+    // Kendi dizisindeki uç okeyi (11-12-okey(13)) gerçek 13 ile OkeyAl -> cezasız, okey ele gelir
+    let ol_uc = el
+        .uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: mavi_13.id,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ol_uc,
+        vec![Olay::OkeyAlindi {
+            oyuncu: 1,
+            masa_dizi: 0,
+            konan_tas: mavi_13.id,
+            alinan_okey: okey_1.id,
+            dizi: el.masa_dizileri()[0].dizi.clone(),
+        }]
+    );
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 3);
+    assert_eq!(el.masa_dizileri()[0].dizi.deger, 36);
+    assert!(el.eller()[1].iter().any(|ft| ft.id == okey_1.id));
+    assert!(el.cezalar().is_empty());
+
+    el.uygula(1, Hamle::At { tas: o1_at.id }).unwrap();
+
+    // Açmamış oyuncu 2 OkeyAl yapamaz
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    assert_eq!(
+        el.uygula(
+            2,
+            Hamle::OkeyAl {
+                masa_dizi: 1,
+                tas: kirmizi_11.id,
+            }
+        ),
+        Err(KuralHatasi::AcilmamisOyuncu)
+    );
+
+    // Oyuncu 2 açar, sonra başkasının orta-okeyli serisine (10-okey(11)-12) Isle ile Kirmizi 11 gönderir
+    // -> okey 13'e veya 9'a kaymaz; otomatik OkeyAl çalışır ve oyuncu 1'e +110 Islenen cezası yazılır!
+    el.uygula(
+        2,
+        Hamle::Ac {
+            diziler: vec![idleri(&o2_p13), idleri(&o2_p12), idleri(&o2_s)],
+        },
+    )
+    .unwrap();
+    let ol_orta = el
+        .uygula(
+            2,
+            Hamle::Isle {
+                masa_dizi: 1,
+                tas: kirmizi_11.id,
+            },
+        )
+        .unwrap();
+    assert!(ol_orta.iter().any(|o| matches!(
+        o,
+        Olay::OkeyAlindi {
+            oyuncu: 2,
+            masa_dizi: 1,
+            konan_tas,
+            alinan_okey,
+            ..
+        } if *konan_tas == kirmizi_11.id && *alinan_okey == okey_2.id
+    )));
+    assert_eq!(el.masa_dizileri()[1].taslar.len(), 3);
+    assert_eq!(el.masa_dizileri()[1].dizi.deger, 33);
+    assert!(el.eller()[2].iter().any(|ft| ft.id == okey_2.id));
+    assert_eq!(
+        el.cezalar(),
+        &[Ceza {
+            oyuncu: 1,
+            tur: CezaTuru::Islenen,
+            puan: 110,
+        }]
+    );
+    tas_korunumu_dogrula(&el);
+
+    // Ayrıca 11-12-[okey(13)] serisine normal Isle ile gerçek 13 gönderilince okey 10'a KAYMAZ, ele gelir!
+    let mut h2 = Havuz::yeni();
+    let g2 = h2.al_normal(Renk::Sari, 1);
+    let ok = h2.al_normal(Renk::Sari, 2);
+    let s11_12_ok = vec![
+        h2.al_normal(Renk::Mavi, 11),
+        h2.al_normal(Renk::Mavi, 12),
+        ok,
+    ];
+    let p13_b = vec![
+        h2.al_normal(Renk::Sari, 13),
+        h2.al_normal(Renk::Siyah, 13),
+        h2.al_normal(Renk::Kirmizi, 13),
+    ];
+    let p10_b = vec![
+        h2.al_normal(Renk::Sari, 10),
+        h2.al_normal(Renk::Mavi, 10),
+        h2.al_normal(Renk::Siyah, 10),
+    ];
+    let gercek_13 = h2.al_normal(Renk::Mavi, 13);
+    let son_tas = h2.al_normal(Renk::Siyah, 1);
+
+    let mut el_b_tas = Vec::new();
+    el_b_tas.extend_from_slice(&s11_12_ok);
+    el_b_tas.extend_from_slice(&p13_b);
+    el_b_tas.extend_from_slice(&p10_b);
+    el_b_tas.push(gercek_13);
+    el_b_tas.push(son_tas);
+
+    let mut el_b = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g2.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![h2.al_normal(Renk::Siyah, 2)],
+            el_b_tas,
+            vec![h2.al_normal(Renk::Siyah, 3)],
+            vec![h2.al_normal(Renk::Siyah, 4)],
+        ],
+        deste: h2.kalan_hepsi(),
+    })
+    .unwrap();
+
+    el_b.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&s11_12_ok), idleri(&p13_b), idleri(&p10_b)],
+        },
+    )
+    .unwrap();
+    let ol_kaymaz = el_b
+        .uygula(
+            1,
+            Hamle::Isle {
+                masa_dizi: 0,
+                tas: gercek_13.id,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ol_kaymaz[0],
+        Olay::OkeyAlindi {
+            oyuncu: 1,
+            masa_dizi: 0,
+            konan_tas,
+            alinan_okey,
+            ..
+        } if konan_tas == gercek_13.id && alinan_okey == ok.id
+    ));
+    assert_eq!(el_b.masa_dizileri()[0].taslar.len(), 3);
+    assert_eq!(el_b.masa_dizileri()[0].dizi.deger, 36);
+    assert!(el_b.eller()[1].iter().any(|ft| ft.id == ok.id));
+    tas_korunumu_dogrula(&el_b);
+}
+
+#[test]
+fn test_17_okey_al_per_3_ve_4_tasli() {
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let okey_1 = h.al_normal(Renk::Sari, 2);
+    let okey_2 = h.al_normal(Renk::Sari, 2);
+
+    // 3'lü per (36) + 4'lü per (52) + 4-5-6 seri (15) = 103
+    let p3 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        okey_1,
+    ];
+    let p4 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+        okey_2,
+    ];
+    let s_ek = vec![
+        h.al_normal(Renk::Siyah, 4),
+        h.al_normal(Renk::Siyah, 5),
+        h.al_normal(Renk::Siyah, 6),
+    ];
+    let sari_12_dup = h.al_normal(Renk::Sari, 12);
+    let sari_13_dup = h.al_normal(Renk::Sari, 13);
+    let siyah_12 = h.al_normal(Renk::Siyah, 12);
+    let kirmizi_12 = h.al_normal(Renk::Kirmizi, 12);
+    let kirmizi_13 = h.al_normal(Renk::Kirmizi, 13);
+    let kalan = h.al_normal(Renk::Mavi, 1);
+
+    let mut el1 = Vec::new();
+    el1.extend_from_slice(&p3);
+    el1.extend_from_slice(&p4);
+    el1.extend_from_slice(&s_ek);
+    el1.push(sari_12_dup);
+    el1.push(sari_13_dup);
+    el1.push(siyah_12);
+    el1.push(kirmizi_12);
+    el1.push(kirmizi_13);
+    el1.push(kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![h.al_normal(Renk::Mavi, 3)],
+            el1,
+            vec![h.al_normal(Renk::Mavi, 4)],
+            vec![h.al_normal(Renk::Mavi, 5)],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p3), idleri(&p4), idleri(&s_ek)],
+        },
+    )
+    .unwrap();
+
+    // Mevcut renkle OkeyAl reddedilir
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: sari_12_dup.id,
+            }
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 1,
+                tas: sari_13_dup.id,
+            }
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+
+    // 3'lü per -> Isle ile Siyah 12 normal işleme (3->4 uzantısı) olarak kalır, okey masada kalır
+    let ol_uzat = el
+        .uygula(
+            1,
+            Hamle::Isle {
+                masa_dizi: 0,
+                tas: siyah_12.id,
+            },
+        )
+        .unwrap();
+    assert!(matches!(ol_uzat[0], Olay::Islendi { .. }));
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 4);
+    assert!(!el.eller()[1].iter().any(|ft| ft.id == okey_1.id));
+
+    // Artık 4 taşlı olan pere Isle ile son eksik renk (Kirmizi 12) gönderilince otomatik OkeyAl olur
+    let ol_auto = el
+        .uygula(
+            1,
+            Hamle::Isle {
+                masa_dizi: 0,
+                tas: kirmizi_12.id,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ol_auto[0],
+        Olay::OkeyAlindi {
+            alinan_okey,
+            ..
+        } if alinan_okey == okey_1.id
+    ));
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 4);
+    assert!(el.eller()[1].iter().any(|ft| ft.id == okey_1.id));
+
+    // Gerçek okey ile 4'lü perden okey alınamaz
+    assert_eq!(
+        el.uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 1,
+                tas: okey_1.id,
+            }
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+
+    // 4'lü perden yalnız eksik tek renk (Kirmizi 13) ile OkeyAl başarılı
+    let ol_p4 = el
+        .uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 1,
+                tas: kirmizi_13.id,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ol_p4[0],
+        Olay::OkeyAlindi {
+            alinan_okey,
+            ..
+        } if alinan_okey == okey_2.id
+    ));
+    assert_eq!(el.masa_dizileri()[1].taslar.len(), 4);
+    assert!(el.eller()[1].iter().any(|ft| ft.id == okey_2.id));
+    tas_korunumu_dogrula(&el);
+
+    // 3'lü perde doğrudan OkeyAl ile eksik iki renkten herhangi biri (ikinci eksik renk Kirmizi 10) okeyi alır
+    let mut h2 = Havuz::yeni();
+    let g2 = h2.al_normal(Renk::Sari, 1);
+    let ok = h2.al_normal(Renk::Sari, 2);
+    let p3_b = vec![
+        h2.al_normal(Renk::Sari, 10),
+        h2.al_normal(Renk::Mavi, 10),
+        ok,
+    ];
+    let p13_b = vec![
+        h2.al_normal(Renk::Sari, 13),
+        h2.al_normal(Renk::Mavi, 13),
+        h2.al_normal(Renk::Siyah, 13),
+    ];
+    let p11_b = vec![
+        h2.al_normal(Renk::Sari, 11),
+        h2.al_normal(Renk::Mavi, 11),
+        h2.al_normal(Renk::Siyah, 11),
+    ];
+    let kirmizi_10 = h2.al_normal(Renk::Kirmizi, 10);
+    let kalan_b = h2.al_normal(Renk::Siyah, 1);
+
+    let mut el_b_tas = Vec::new();
+    el_b_tas.extend_from_slice(&p3_b);
+    el_b_tas.extend_from_slice(&p13_b);
+    el_b_tas.extend_from_slice(&p11_b);
+    el_b_tas.push(kirmizi_10);
+    el_b_tas.push(kalan_b);
+
+    let mut el_b = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g2.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![h2.al_normal(Renk::Siyah, 2)],
+            el_b_tas,
+            vec![h2.al_normal(Renk::Siyah, 3)],
+            vec![h2.al_normal(Renk::Siyah, 4)],
+        ],
+        deste: h2.kalan_hepsi(),
+    })
+    .unwrap();
+
+    el_b.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&p3_b), idleri(&p13_b), idleri(&p11_b)],
+        },
+    )
+    .unwrap();
+    let ol_p3 = el_b
+        .uygula(
+            1,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: kirmizi_10.id,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        ol_p3[0],
+        Olay::OkeyAlindi {
+            alinan_okey,
+            ..
+        } if alinan_okey == ok.id
+    ));
+    assert_eq!(el_b.masa_dizileri()[0].taslar.len(), 3);
+    assert!(el_b.eller()[1].iter().any(|ft| ft.id == ok.id));
+    tas_korunumu_dogrula(&el_b);
+}
+
+#[test]
+fn test_17_okey_al_cift_soldan_alinan_ve_takimli_es_yasagi() {
+    // 1) Çiftte OkeyAl + başkasının dizisi (+ceza) + soldan alınan taşla OkeyAl
+    let mut h = Havuz::yeni();
+    let g = h.al_normal(Renk::Sari, 1); // okey = Sari 2
+    let okey_1 = h.al_normal(Renk::Sari, 2);
+
+    let o1_ciftler = vec![
+        vec![h.al_normal(Renk::Kirmizi, 8), okey_1],
+        vec![h.al_normal(Renk::Sari, 3), h.al_normal(Renk::Sari, 3)],
+        vec![h.al_normal(Renk::Sari, 4), h.al_normal(Renk::Sari, 4)],
+        vec![h.al_normal(Renk::Sari, 5), h.al_normal(Renk::Sari, 5)],
+        vec![h.al_normal(Renk::Sari, 6), h.al_normal(Renk::Sari, 6)],
+    ];
+    let o1_at1 = h.al_normal(Renk::Mavi, 1);
+    let kirmizi_8_2 = h.al_normal(Renk::Kirmizi, 8);
+    let o1_kalan = h.al_normal(Renk::Mavi, 2);
+
+    let o2_p13 = vec![
+        h.al_normal(Renk::Sari, 13),
+        h.al_normal(Renk::Mavi, 13),
+        h.al_normal(Renk::Siyah, 13),
+    ];
+    let o2_p12 = vec![
+        h.al_normal(Renk::Sari, 12),
+        h.al_normal(Renk::Mavi, 12),
+        h.al_normal(Renk::Siyah, 12),
+    ];
+    let o2_s26 = vec![
+        h.al_normal(Renk::Mavi, 5),
+        h.al_normal(Renk::Mavi, 6),
+        h.al_normal(Renk::Mavi, 7),
+        h.al_normal(Renk::Mavi, 8),
+    ];
+    let mavi_9 = h.al_normal(Renk::Mavi, 9);
+    let o2_at1 = h.al_normal(Renk::Siyah, 1);
+    let o2_kalan = h.al_normal(Renk::Siyah, 2);
+
+    let o3_at = h.al_normal(Renk::Siyah, 3);
+    let o3_kalan = h.al_normal(Renk::Siyah, 4);
+    let o0_at = h.al_normal(Renk::Siyah, 5);
+    let o0_kalan = h.al_normal(Renk::Siyah, 6);
+
+    let mut el1: Vec<FizikselTas> = o1_ciftler.iter().flatten().copied().collect();
+    el1.push(o1_at1);
+    el1.push(kirmizi_8_2);
+    el1.push(o1_kalan);
+
+    let mut el2 = Vec::new();
+    el2.extend_from_slice(&o2_p13);
+    el2.extend_from_slice(&o2_p12);
+    el2.extend_from_slice(&o2_s26);
+    el2.push(mavi_9);
+    el2.push(o2_at1);
+    el2.push(o2_kalan);
+
+    let mut el = El::kurulumdan(ElKurulum {
+        dagitici: 0,
+        gosterge: (
+            g.id,
+            TasDegeri {
+                renk: Renk::Sari,
+                sayi: 1,
+            },
+        ),
+        eller: [
+            vec![o0_at, o0_kalan],
+            el1,
+            el2,
+            vec![o3_at, o3_kalan],
+        ],
+        deste: h.kalan_hepsi(),
+    })
+    .unwrap();
+
+    // Oyuncu 1 çiftle açar (masa_dizi 0 = [Kirmizi 8, okey_1]) ve atar
+    el.uygula(
+        1,
+        Hamle::Ac {
+            diziler: o1_ciftler.iter().map(|c| idleri(c)).collect(),
+        },
+    )
+    .unwrap();
+    el.uygula(1, Hamle::At { tas: o1_at1.id }).unwrap();
+
+    // Oyuncu 2 açar ve atar
+    el.uygula(2, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        2,
+        Hamle::Ac {
+            diziler: vec![idleri(&o2_p13), idleri(&o2_p12), idleri(&o2_s26)],
+        },
+    )
+    .unwrap();
+    el.uygula(2, Hamle::At { tas: o2_at1.id }).unwrap();
+
+    el.uygula(3, Hamle::DestedenCek).unwrap();
+    el.uygula(3, Hamle::At { tas: o3_at.id }).unwrap();
+    el.uygula(0, Hamle::DestedenCek).unwrap();
+    el.uygula(0, Hamle::At { tas: o0_at.id }).unwrap();
+
+    // Oyuncu 1 çeker ve Kirmizi 8 atar
+    el.uygula(1, Hamle::DestedenCek).unwrap();
+    el.uygula(
+        1,
+        Hamle::At {
+            tas: kirmizi_8_2.id,
+        },
+    )
+    .unwrap();
+
+    // Oyuncu 2 soldan Kirmizi 8'i alır
+    el.uygula(2, Hamle::SoldanAl).unwrap();
+    assert!(!el.soldan_alinan_kullanildi_mi(2));
+
+    // Yanlış taşla çiftten OkeyAl reddedilir
+    assert_eq!(
+        el.uygula(
+            2,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: mavi_9.id,
+            }
+        ),
+        Err(KuralHatasi::IslemeBasarisiz)
+    );
+
+    // Soldan alınan Kirmizi 8 ile çiftten OkeyAl -> okey ele gelir, soldan alınan kullanıldı sayılır,
+    // dizi sahibine +80 Islenen (ve soldan atan oyuncu 1'e +80 SoldanKullanilan) cezası yazılır.
+    let ol_cift = el
+        .uygula(
+            2,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: kirmizi_8_2.id,
+            },
+        )
+        .unwrap();
+    assert!(ol_cift.iter().any(|o| matches!(
+        o,
+        Olay::OkeyAlindi {
+            oyuncu: 2,
+            masa_dizi: 0,
+            konan_tas,
+            alinan_okey,
+            ..
+        } if *konan_tas == kirmizi_8_2.id && *alinan_okey == okey_1.id
+    )));
+    assert!(el.soldan_alinan_kullanildi_mi(2));
+    assert_eq!(el.masa_dizileri()[0].dizi.tur, DiziTuru::Cift);
+    assert_eq!(el.masa_dizileri()[0].taslar.len(), 2);
+    assert!(el.eller()[2].iter().any(|ft| ft.id == okey_1.id));
+    assert!(ol_cift.iter().any(|o| matches!(
+        o,
+        Olay::CezaKesildi(c) if c.oyuncu == 1 && c.tur == CezaTuru::Islenen && c.puan == 80
+    )));
+    assert!(ol_cift.iter().any(|o| matches!(
+        o,
+        Olay::CezaKesildi(c) if c.oyuncu == 1 && c.tur == CezaTuru::SoldanKullanilan && c.puan == 80
+    )));
+    // Soldan alınan kullanıldığı için oyuncu 2 artık taş atabilir
+    el.uygula(2, Hamle::At { tas: o2_kalan.id }).unwrap();
+    tas_korunumu_dogrula(&el);
+
+    // 2) Takımlı modda eşin dizisinden OkeyAl yasak (TakimArkadasinaIslenemez), rakipten serbest + ceza
+    let mut ht = Havuz::yeni();
+    let gt = ht.al_normal(Renk::Sari, 1);
+    let ok_t = ht.al_normal(Renk::Sari, 2);
+
+    let t1_s = vec![
+        ht.al_normal(Renk::Mavi, 11),
+        ht.al_normal(Renk::Mavi, 12),
+        ok_t,
+    ];
+    let t1_p13 = vec![
+        ht.al_normal(Renk::Sari, 13),
+        ht.al_normal(Renk::Siyah, 13),
+        ht.al_normal(Renk::Kirmizi, 13),
+    ];
+    let t1_p10 = vec![
+        ht.al_normal(Renk::Sari, 10),
+        ht.al_normal(Renk::Mavi, 10),
+        ht.al_normal(Renk::Siyah, 10),
+    ];
+    let t1_at = ht.al_normal(Renk::Siyah, 1);
+    let t1_kalan = ht.al_normal(Renk::Siyah, 2);
+
+    let t2_p12 = vec![
+        ht.al_normal(Renk::Sari, 12),
+        ht.al_normal(Renk::Mavi, 12),
+        ht.al_normal(Renk::Siyah, 12),
+    ];
+    let t2_p11 = vec![
+        ht.al_normal(Renk::Sari, 11),
+        ht.al_normal(Renk::Siyah, 11),
+        ht.al_normal(Renk::Kirmizi, 11),
+    ];
+    let t2_s = vec![
+        ht.al_normal(Renk::Kirmizi, 7),
+        ht.al_normal(Renk::Kirmizi, 8),
+        ht.al_normal(Renk::Kirmizi, 9),
+        ht.al_normal(Renk::Kirmizi, 10),
+    ];
+    let mavi_13_o2 = ht.al_normal(Renk::Mavi, 13);
+    let t2_at = ht.al_normal(Renk::Siyah, 3);
+
+    let t3_ciftler = vec![
+        vec![ht.al_normal(Renk::Kirmizi, 1), ht.al_normal(Renk::Kirmizi, 1)],
+        vec![ht.al_normal(Renk::Kirmizi, 2), ht.al_normal(Renk::Kirmizi, 2)],
+        vec![ht.al_normal(Renk::Kirmizi, 3), ht.al_normal(Renk::Kirmizi, 3)],
+        vec![ht.al_normal(Renk::Kirmizi, 4), ht.al_normal(Renk::Kirmizi, 4)],
+        vec![ht.al_normal(Renk::Kirmizi, 5), ht.al_normal(Renk::Kirmizi, 5)],
+    ];
+    let mavi_13_o3 = ht.al_normal(Renk::Mavi, 13);
+    let t3_at = ht.al_normal(Renk::Siyah, 4);
+
+    let t0_at = ht.al_normal(Renk::Siyah, 5);
+    let t0_kalan = ht.al_normal(Renk::Siyah, 6);
+
+    let mut tel1 = Vec::new();
+    tel1.extend_from_slice(&t1_s);
+    tel1.extend_from_slice(&t1_p13);
+    tel1.extend_from_slice(&t1_p10);
+    tel1.push(t1_at);
+    tel1.push(t1_kalan);
+
+    let mut tel2 = Vec::new();
+    tel2.extend_from_slice(&t2_p12);
+    tel2.extend_from_slice(&t2_p11);
+    tel2.extend_from_slice(&t2_s);
+    tel2.push(mavi_13_o2);
+    tel2.push(t2_at);
+
+    let mut tel3: Vec<FizikselTas> = t3_ciftler.iter().flatten().copied().collect();
+    tel3.push(mavi_13_o3);
+    tel3.push(t3_at);
+
+    let mut tel = El::kurulumdan_ayarli(
+        ElKurulum {
+            dagitici: 0,
+            gosterge: (
+                gt.id,
+                TasDegeri {
+                    renk: Renk::Sari,
+                    sayi: 1,
+                },
+            ),
+            eller: [vec![t0_at, t0_kalan], tel1, tel2, tel3],
+            deste: ht.kalan_hepsi(),
+        },
+        true,
+    )
+    .unwrap();
+
+    // Oyuncu 1 (B takımı) açar
+    tel.uygula(
+        1,
+        Hamle::Ac {
+            diziler: vec![idleri(&t1_s), idleri(&t1_p13), idleri(&t1_p10)],
+        },
+    )
+    .unwrap();
+    tel.uygula(1, Hamle::At { tas: t1_at.id }).unwrap();
+
+    // Oyuncu 2 (A takımı) açar
+    tel.uygula(2, Hamle::DestedenCek).unwrap();
+    tel.uygula(
+        2,
+        Hamle::Ac {
+            diziler: vec![idleri(&t2_p12), idleri(&t2_p11), idleri(&t2_s)],
+        },
+    )
+    .unwrap();
+    tel.uygula(2, Hamle::At { tas: t2_at.id }).unwrap();
+
+    // Oyuncu 3 (1'in eşi!) açar, eşinin dizisinden OkeyAl veya Isle yapamaz
+    tel.uygula(3, Hamle::DestedenCek).unwrap();
+    tel.uygula(
+        3,
+        Hamle::Ac {
+            diziler: t3_ciftler.iter().map(|c| idleri(c)).collect(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tel.uygula(
+            3,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: mavi_13_o3.id,
+            }
+        ),
+        Err(KuralHatasi::TakimArkadasinaIslenemez)
+    );
+    assert_eq!(
+        tel.uygula(
+            3,
+            Hamle::Isle {
+                masa_dizi: 0,
+                tas: mavi_13_o3.id,
+            }
+        ),
+        Err(KuralHatasi::TakimArkadasinaIslenemez)
+    );
+    tel.uygula(3, Hamle::At { tas: t3_at.id }).unwrap();
+
+    tel.uygula(0, Hamle::DestedenCek).unwrap();
+    tel.uygula(0, Hamle::At { tas: t0_at.id }).unwrap();
+    tel.uygula(1, Hamle::DestedenCek).unwrap();
+    tel.uygula(1, Hamle::At { tas: t1_kalan.id }).unwrap();
+
+    // Rakip oyuncu 2, oyuncu 1'in dizisinden OkeyAl yapabilir -> oyuncu 1'e +130 Islenen cezası
+    tel.uygula(2, Hamle::DestedenCek).unwrap();
+    let ol_rakip = tel
+        .uygula(
+            2,
+            Hamle::OkeyAl {
+                masa_dizi: 0,
+                tas: mavi_13_o2.id,
+            },
+        )
+        .unwrap();
+    assert!(ol_rakip.iter().any(|o| matches!(
+        o,
+        Olay::OkeyAlindi {
+            oyuncu: 2,
+            masa_dizi: 0,
+            alinan_okey,
+            ..
+        } if *alinan_okey == ok_t.id
+    )));
+    assert!(ol_rakip.iter().any(|o| matches!(
+        o,
+        Olay::CezaKesildi(c) if c.oyuncu == 1 && c.tur == CezaTuru::Islenen && c.puan == 130
+    )));
+    tas_korunumu_dogrula(&tel);
 }

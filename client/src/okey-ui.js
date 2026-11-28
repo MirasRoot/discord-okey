@@ -614,9 +614,9 @@ export function sortRackAsCift(handTiles, okey) {
     }
   }
   const restSingles = singles.filter((s) => !usedSingles.has(s)).map((s) => s.ids[0]);
-  if (restSingles.length > 0 || leftoverJokers.length > 0) {
-    groups.push([...restSingles, ...leftoverJokers]);
-  }
+  if (restSingles.length > 0) groups.push(restSingles);
+  // Eşleşmeyen okeyler tekli bloklar: iki okey yan yana 2'li blok (geçersiz çift) olmasın
+  for (const id of leftoverJokers) groups.push([id]);
 
   return placeGroupsIntoRack(groups);
 }
@@ -637,6 +637,7 @@ function createTableState(tableId) {
     siraBitisMs: null, // epoch ms | null
     clockAnchor: null, // { serverMs, localMs } | null
     dusmus: [false, false, false, false],
+    adminKaldirdi: [false, false, false, false],
     selectedTakimli: false, // Başlatma arayüzünde Takımlı/Takımsız (varsayılan: Takımsız)
     rackSlots: new Array(RACK_SIZE).fill(null), // TasId | null
     lastHandKey: '',
@@ -738,6 +739,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     ts.siraBitisMs = null;
     ts.clockAnchor = null;
     ts.dusmus = [false, false, false, false];
+    ts.adminKaldirdi = [false, false, false, false];
     ts.rackSlots = new Array(RACK_SIZE).fill(null);
     ts.lastHandKey = '';
     ts.activeHandKey = '';
@@ -1336,6 +1338,23 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     }
   }
 
+  function attemptTakeTableOkey(ts, masaDiziIdx, tasId) {
+    if (!canTablePlayNow(ts)) return;
+    const myAcilis = ts.gorunum.masa.acilislar[ts.gorunum.oyuncu];
+    if (myAcilis === 'Acilmadi') {
+      showToast('Okey alabilmek için önce elini açmalısın.', 'error');
+      return;
+    }
+    const md = ts.gorunum.masa.masa_dizileri[masaDiziIdx];
+    if (!md) return;
+    const handMap = getHandMap(ts);
+    if (!handMap.has(tasId)) return;
+
+    ts.pendingCiftMeld = null;
+    ts.selectedIds.delete(tasId);
+    sendHamle({ OkeyAl: { masa_dizi: masaDiziIdx, tas: tasId } });
+  }
+
   function handleOpenMelds(ts) {
     if (!canTablePlayNow(ts)) return;
     if (ts.gorunum.masa.acilislar[ts.gorunum.oyuncu] !== 'Acilmadi') return;
@@ -1385,6 +1404,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     const colOrder = isTakimli ? [0, 2, 1, 3] : [0, 1, 2, 3];
     const awayFlags = [0, 1, 2, 3].map((s) => isSeatAway(ts, s));
     const dusmusFlags = [0, 1, 2, 3].map((s) => Boolean(ts.dusmus && ts.dusmus[s]));
+    const adminRemovedFlags = [0, 1, 2, 3].map((s) => Boolean(ts.adminKaldirdi && ts.adminKaldirdi[s]));
     const sig = JSON.stringify({
       tableId: ts.id,
       takimli: isTakimli,
@@ -1394,6 +1414,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       oyuncu_adlari: defter.oyuncu_adlari,
       away: awayFlags,
       dusmus: dusmusFlags,
+      adminKaldirdi: adminRemovedFlags,
       el_gecmisi: defter.el_gecmisi,
       toplamlar: defter.toplamlar,
       aktif_cezalar: defter.aktif_cezalar,
@@ -1457,11 +1478,13 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       const col = document.createElement('div');
       col.className = 'scorebook-cell';
       const base = formatPlayerName(defter.oyuncu_adlari[s] || `O${s + 1}`, s, isTakimli);
-      col.textContent = dusmusFlags[s]
-        ? `${base} (bağlantı koptu)`
-        : awayFlags[s]
-          ? `${base} (uzakta)`
-          : base;
+      col.textContent = adminRemovedFlags[s]
+        ? `${base} (Yönetici kaldırdı — bekleniyor)`
+        : dusmusFlags[s]
+          ? `${base} (bağlantı koptu)`
+          : awayFlags[s]
+            ? `${base} (uzakta)`
+            : base;
       headerRow.appendChild(col);
     }
     body.appendChild(headerRow);
@@ -1723,6 +1746,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       const name = (names && names[s]) || (lobbyP && lobbyP.name) || `Oyuncu ${s + 1}`;
       const occupied = Boolean(active || lobbyP);
       const dusmus = Boolean(ts.dusmus && ts.dusmus[s]);
+      const adminKaldirdi = Boolean(ts.adminKaldirdi && ts.adminKaldirdi[s]);
       return {
         index: s,
         occupied,
@@ -1738,6 +1762,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         isDealer: Boolean(masa && masa.dagitici === s),
         away: isSeatAway(ts, s),
         dusmus,
+        adminKaldirdi,
         disconnected: dusmus || isSeatAway(ts, s),
       };
     });
@@ -1787,6 +1812,9 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     if (active && masa && defter) {
       roundText = `El ${defter.aktif_el_no}/${defter.el_sayisi}`;
 
+      const turnAdminRemoved = Boolean(
+        masa.durum === 'DevamEdiyor' && ts.adminKaldirdi && ts.adminKaldirdi[masa.sira]
+      );
       const turnDisconnected = masa.durum === 'DevamEdiyor' && isSeatDisconnected(ts, masa.sira);
       const rawTurnName = (names && names[masa.sira]) || `Oyuncu ${masa.sira + 1}`;
       const turnName = formatPlayerName(rawTurnName, masa.sira, isTakimli);
@@ -1812,6 +1840,13 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
       } else if (masa.durum !== 'DevamEdiyor') {
         const bitis = masa.durum && masa.durum.Bitti;
         statusText = `${bitisSummaryText(bitis, names, isTakimli)} · Sonraki el bekleniyor`;
+      } else if (turnAdminRemoved) {
+        statusVariant = 'away-wait';
+        statusText = yanciMode
+          ? `Yancı (${watchedName}) · ${turnName}: Yönetici kaldırdı — bekleniyor`
+          : spectatorMode
+            ? `İzleyici Modu · ${turnName}: Yönetici kaldırdı — bekleniyor`
+            : `${turnName}: Yönetici kaldırdı — bekleniyor`;
       } else if (turnDisconnected) {
         statusVariant = 'away-wait';
         statusText = yanciMode
@@ -2078,6 +2113,16 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         } else if (ts.selectedIds.size > 0) {
           const firstId = Array.from(ts.selectedIds)[0];
           attemptMeldToTable(ts, masaDizi, firstId);
+        }
+        return;
+      }
+
+      case 'takeTableOkey': {
+        if (!ts || !isTablePlayerMode(ts)) return;
+        const masaDizi = intent.masaDizi;
+        if (!Number.isInteger(masaDizi)) return;
+        if (intent.tasId !== undefined && intent.tasId !== null) {
+          attemptTakeTableOkey(ts, masaDizi, intent.tasId);
         }
         return;
       }
@@ -2444,6 +2489,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         prevTs.siraBitisMs = null;
         prevTs.clockAnchor = null;
         prevTs.dusmus = [false, false, false, false];
+        prevTs.adminKaldirdi = [false, false, false, false];
         prevTs.activeHandKey = '';
         prevTs.lastPenalties = null;
         prevTs.penaltyHandKey = '';
@@ -2465,6 +2511,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
         prevYTs.siraBitisMs = null;
         prevYTs.clockAnchor = null;
         prevYTs.dusmus = [false, false, false, false];
+        prevYTs.adminKaldirdi = [false, false, false, false];
         prevYTs.rackSlots = new Array(RACK_SIZE).fill(null);
         prevYTs.lastHandKey = '';
         prevYTs.activeHandKey = '';
@@ -2535,6 +2582,9 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     ts.siraBitisMs = Number.isFinite(msg.sira_bitis_ms) ? msg.sira_bitis_ms : null;
     ts.dusmus = Array.isArray(msg.dusmus)
       ? [0, 1, 2, 3].map((i) => Boolean(msg.dusmus[i]))
+      : [false, false, false, false];
+    ts.adminKaldirdi = Array.isArray(msg.admin_kaldirdi)
+      ? [0, 1, 2, 3].map((i) => Boolean(msg.admin_kaldirdi[i]))
       : [false, false, false, false];
 
     const masa = ts.gorunum.masa;

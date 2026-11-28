@@ -1483,6 +1483,18 @@ test('sortRackAsCift: iki okey yan yana 2li blok olmaz, tek taşlarla çift olur
     const b = blocks.find((x) => x.includes(j));
     assert.equal(b.length, 2);
   }
+
+  // Tek taş yokken (yalnız çiftler + 2 okey) okeyler ayrı tekli bloklarda kalır
+  const pairsOnly = [
+    normal(1, 'Kirmizi', 9), normal(2, 'Kirmizi', 9),
+    normal(3, 'Mavi', 3), normal(4, 'Mavi', 3),
+    normal(7, 'Sari', 5), normal(8, 'Sari', 5),
+  ];
+  const b2 = extractRackBlocks(sortRackAsCift(pairsOnly, okey));
+  for (const b of b2) {
+    if (b.length === 2) assert.ok(!(jokerIds.has(b[0]) && jokerIds.has(b[1])), `iki okey çift olmamalı: ${b}`);
+  }
+  assert.deepEqual(b2.flat().sort((a, b) => a - b), [1, 2, 3, 4, 7, 8]);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
