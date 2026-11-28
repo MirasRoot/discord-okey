@@ -6,6 +6,7 @@ import {
   DISCARD_Z,
   GOSTERGE_POS,
   PILE_SCALE,
+  PILE_TOP_TILT,
   RACK_COLS,
   RACK_FRONT_Z,
   RACK_HALF_W,
@@ -78,10 +79,23 @@ const Q_RACK = new THREE.Quaternion().setFromEuler(new THREE.Euler(RACK_TILT_X, 
 const Q_Y_PI = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
 const Q_FACE_DOWN = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0));
 const V_ONE = new THREE.Vector3(1, 1, 1);
+const V_UP = new THREE.Vector3(0, 1, 0);
+const _pileViewQ = new THREE.Quaternion();
+const _plateV = new THREE.Vector3();
+// Atık üst taşının merkez yüksekliği (ölçek 1): PILE_TOP_TILT kadar kalkık taşın alt kenarı yığına değer
+const PILE_TOP_LIFT = TILE_H * 0.5 * Math.sin(PILE_TOP_TILT) + TILE_D * 0.5 * Math.cos(PILE_TOP_TILT);
+// Masada otururken rakip isim plakaları: rakibin ıstakasının arkasında masa kenarında küçük plaka,
+// ekran kenarına ve üst durum levhasının altına kıstırılır (eski konum baş üstü, yan koltukta ekran dışı)
+const PLATE_STAND_Y = 0.86;
+const PLATE_STAND_Z = TABLE_HALF + 0.6;
+const PLATE_SEATED_Y = 0.24;
+const PLATE_SEATED_Z = TABLE_HALF + 0.04;
+const PLATE_ASPECT = 112 / 512;
 
 // --- Açılmış diziler (izleyen çerçevesi) ---
 // Taşlar yüzü yukarı, üstü masa merkezine, izleyene doğru MELD_TILT kadar kalkık (okunurluk).
-const MELD_TILT = 30 * (Math.PI / 180);
+// UI-2 (Plan #1): 30 -> 36 derece; alçalan masa kamerasında karşı/yan diziler daha okunur
+const MELD_TILT = 36 * (Math.PI / 180);
 const MELD_ROT_X = -Math.PI / 2 + MELD_TILT;
 const Q_MELD = new THREE.Quaternion().setFromEuler(new THREE.Euler(MELD_ROT_X, 0, 0));
 const Q_GOSTERGE = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2 + GOSTERGE_TILT, 0, 0));
@@ -671,7 +685,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     });
     const nameSprite = new THREE.Sprite(nameMat);
     // Oturan oyuncunun başının hemen üstü (oturma baş tepesi ~1.62 m, masa yüzeyi TABLE_Y)
-    nameSprite.position.set(0, 0.86, TABLE_HALF + 0.6);
+    nameSprite.position.set(0, PLATE_STAND_Y, PLATE_STAND_Z);
     nameSprite.scale.set(0.56, 0.1225, 1);
     seatGroup.add(nameSprite);
 
@@ -1453,7 +1467,7 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
 
   const _startM = new THREE.Matrix4();
 
-  function updateDiscardPile(node, seat, okey, isTakeable, seatIndex, isGame) {
+  function updateDiscardPile(node, seat, okey, isTakeable, seatIndex, isGame, viewSeat) {
     const discardCount = seat.discardCount || 0;
     const underCount = Math.min(MAX_UNDER_VISIBLE, Math.max(0, discardCount - 1));
     const inst = node.discardUnderStack;
@@ -1496,10 +1510,15 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         node.discardTopFt = null;
       }
     } else {
-      // Yüzü yukarı, kimliğe bağlı sabit küçük dönüş (gerçek yığın gibi hafif dağınık)
-      _tEuler.set(-Math.PI / 2, 0, idJitter(topFt.id, 1) * 0.16);
+      // Yüzü yukarı ve izleyene doğru PILE_TOP_TILT kadar kalkık; sayının üstü izleyenden uzağa bakar
+      // (hangi koltuğun yığını olursa olsun oturan/izleyen oyuncu düz okur). Kimliğe bağlı sabit küçük
+      // dönüş gerçek yığın gibi hafif dağınıklık verir.
+      _tEuler.set(-Math.PI / 2 + PILE_TOP_TILT, 0, idJitter(topFt.id, 1) * 0.08);
       _tQuat.setFromEuler(_tEuler);
-      _tPos.set(idJitter(topFt.id, 2) * 0.004, underCount * TILE_D + TILE_D * 0.5 + 0.0008, idJitter(topFt.id, 3) * 0.004);
+      const vs = Number.isInteger(viewSeat) && viewSeat >= 0 && viewSeat < 4 ? viewSeat : seatIndex;
+      _pileViewQ.setFromAxisAngle(V_UP, seatGroupRotationY(vs) - seatGroupRotationY(seatIndex));
+      _tQuat.premultiply(_pileViewQ);
+      _tPos.set(idJitter(topFt.id, 2) * 0.004, underCount * TILE_D + PILE_TOP_LIFT + 0.0008, idJitter(topFt.id, 3) * 0.004);
 
       if (!node.discardTopMesh || node.discardTopKey !== topKey) {
         const sameTile = node.discardTopMesh && prevTopId === topFt.id;
@@ -2233,7 +2252,8 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
         vm.okey,
         isGame && s === vm.leftSeat && vm.canTakeLeft,
         s,
-        vm.phase === 'game' || vm.phase === 'spectate'
+        vm.phase === 'game' || vm.phase === 'spectate',
+        vm.perspectiveSeat
       );
 
       // Kendi atık alanım (sağımda) oyun boyunca görünür; atabileceğim anda parlak
@@ -2320,8 +2340,57 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     motion.update(_dt);
     // Vekil taşların dünya matrisleri güncel olsun, sonra 2 InstancedMesh'e kopyala
     group.updateMatrixWorld();
+    layoutSeatPlates(seatedView || Boolean(vm.isYanci && Number.isInteger(vm.rackSeat)));
     tileRender.sync();
     monitorPerformance(_dt);
+  }
+
+  // Masada otururken (ya da yancı izlerken) rakip isim plakaları rakibin ıstakası arkasındaki masa
+  // kenarına iner, sabit ekran boyutunda çizilir ve ekran kenarına / üst levhanın altına kıstırılır:
+  // yan koltuk adları kenarda kesilmez ("an 21", "Bot-V" sorunu). Ayakta eski baş üstü konuma döner.
+  // Her karede 3-4 sprite için birkaç matris çarpımı; yeni nesne yok.
+  let platesCompact = false;
+  function layoutSeatPlates(compact) {
+    if (!compact) {
+      if (platesCompact) {
+        platesCompact = false;
+        for (let s = 0; s < 4; s++) {
+          seatNodes[s].nameSprite.position.set(0, PLATE_STAND_Y, PLATE_STAND_Z);
+          seatNodes[s].nameSprite.scale.set(0.56, 0.1225, 1);
+        }
+      }
+      return;
+    }
+    platesCompact = true;
+    const viewH = Math.max(240, (domElement && domElement.clientHeight) || 600);
+    const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+    const aspect = camera.aspect > 0 ? camera.aspect : 16 / 9;
+    // Plaka ekran genişliği (px): 625 px yükseklikte ~170 px (ad ~14 px), küçük pencerede 130 px altına inmez
+    const platePx = Math.min(210, Math.max(130, viewH * 0.27));
+    for (let s = 0; s < 4; s++) {
+      const node = seatNodes[s];
+      const sp = node.nameSprite;
+      if (!sp.visible) continue;
+      _plateV.set(0, PLATE_SEATED_Y, PLATE_SEATED_Z);
+      node.seatGroup.localToWorld(_plateV);
+      _plateV.applyMatrix4(camera.matrixWorldInverse);
+      const depth = -_plateV.z;
+      if (!(depth > 0.1)) continue;
+      const hy = depth * tanV;
+      const hx = hy * aspect;
+      const worldW = (platePx * 2 * hy) / viewH;
+      const worldH = worldW * PLATE_ASPECT;
+      const maxX = Math.max(0, hx * 0.98 - worldW * 0.5);
+      if (_plateV.x > maxX) _plateV.x = maxX;
+      else if (_plateV.x < -maxX) _plateV.x = -maxX;
+      // Üst durum levhası (~%17) ve defter sekmesi altında kalsın
+      const maxY = hy * 0.66 - worldH * 0.5;
+      if (_plateV.y > maxY) _plateV.y = maxY;
+      _plateV.applyMatrix4(camera.matrixWorld);
+      node.seatGroup.worldToLocal(_plateV);
+      sp.position.copy(_plateV);
+      sp.scale.set(worldW, worldH, 1);
+    }
   }
 
   function seatLocalToGroup(seatIndex, lx, ly, lz, out) {
@@ -2340,14 +2409,14 @@ export function createOkeyTable3D({ scene, camera, domElement, onIntent, table =
     leftLabel.sprite.visible = takeable;
     leftLabelIdle.sprite.visible = leftHasTile && !takeable;
     if (leftOk) {
-      seatLocalToGroup(vm.leftSeat, DISCARD_X, 0.17, DISCARD_Z, leftLabel.sprite.position);
+      seatLocalToGroup(vm.leftSeat, DISCARD_X, 0.22, DISCARD_Z, leftLabel.sprite.position);
       leftLabelIdle.sprite.position.copy(leftLabel.sprite.position);
     }
 
     const mineOk = isGame && vm.mySeat !== null && vm.mySeat >= 0 && vm.mySeat < 4;
     discardLabel.sprite.visible = Boolean(mineOk && vm.canPlay);
     if (mineOk) {
-      seatLocalToGroup(vm.mySeat, DISCARD_X, 0.17, DISCARD_Z, discardLabel.sprite.position);
+      seatLocalToGroup(vm.mySeat, DISCARD_X, 0.22, DISCARD_Z, discardLabel.sprite.position);
     }
   }
 

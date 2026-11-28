@@ -13,6 +13,7 @@ import {
   markCachedTexturesForRestore as markOkeyTableTexturesForRestore,
 } from './okey-table3d.js';
 import {
+  SEATED_CAM_FOV,
   TABLE_Y,
   getSeatedCameraPose,
   getYanciCameraPose,
@@ -622,6 +623,18 @@ const CAM_CLOSE_LIFT_FULL = 0.9;
 const AVATAR_FADE_DIST = 0.9;
 const AVATAR_HIDE_DIST = 0.5;
 const AVATAR_FADE_OPACITY = 0.25;
+// UI-2: masada otururken (ya da yancı izlerken) aynı masadaki diğer oyuncular soluklaşır; gizlenmez
+// (kahvehane hissi kalır). Yan komşular kadrajın kenarına düştüğü için daha soluk, karşıdaki hafif.
+const TABLE_PEER_SIDE_OPACITY = 0.3;
+const TABLE_PEER_ACROSS_OPACITY = 0.6;
+
+// İzleyen koltuğa göre aynı masadaki başka oyuncunun avatar opaklığı (masada değilse 1)
+function tablePeerOpacity(p, viewTable, viewSeat) {
+  if (viewTable === null || !p || !Number.isInteger(p.seat) || p.tableId !== viewTable) return 1;
+  const rel = (p.seat - viewSeat + 4) % 4;
+  if (rel === 0) return 1;
+  return rel === 2 ? TABLE_PEER_ACROSS_OPACITY : TABLE_PEER_SIDE_OPACITY;
+}
 
 function constrainCameraToRoom(origin, pos) {
   let t = 1;
@@ -1793,10 +1806,17 @@ function updateCamera(me, dt) {
       if (camera.position.y < minY) camera.position.y = minY;
     }
   } else if (me.seat !== null) {
-    // Oturunca koltuğa özel 3D masa kamerası (FOV 62, hafif parallax)
-    targetFov = 62;
-    // En-boy oranına göre kadraj: ıstaka altta, deste+gösterge ortada, iki atık yığını görünür
-    getSeatedCameraPose(me.seat, seatedCamPos, seatedLookAt, camera.aspect, me.tableId ?? 0);
+    // Oturunca koltuğa özel 3D masa kamerası (göz hizası, FOV 55, hafif parallax)
+    targetFov = SEATED_CAM_FOV;
+    // En-boy oranı + yüksekliğe göre kadraj: ıstaka altta eylem çubuğunun üstünde, deste+gösterge ortada
+    getSeatedCameraPose(
+      me.seat,
+      seatedCamPos,
+      seatedLookAt,
+      camera.aspect,
+      me.tableId ?? 0,
+      lastViewportH
+    );
     camForward.subVectors(seatedLookAt, seatedCamPos).normalize();
     camRight.crossVectors(camForward, camUp).normalize();
     desiredCamPos.copy(seatedCamPos).addScaledVector(camRight, parallaxX * 0.025);
@@ -1951,6 +1971,17 @@ function animate(now) {
     updateLocalMovement(me, dt, now);
   }
 
+  // Masada oturan/izleyen için aynı masadaki diğer avatarlar soluklaşır (UI-2)
+  let peerViewTable = null;
+  let peerViewSeat = 0;
+  if (me && me.salon === null && me.seat !== null && Number.isInteger(me.tableId)) {
+    peerViewTable = me.tableId;
+    peerViewSeat = me.seat;
+  } else if (me && me.salon === null && me.yanci !== null && Number.isInteger(me.yanciTableId)) {
+    peerViewTable = me.yanciTableId;
+    peerViewSeat = me.yanci;
+  }
+
   // Tüm oyuncuların konum, zaman damgalı ara değerleme ve prosedürel animasyonlarını güncelle
   for (const p of players.values()) {
     if (p.id !== myId && p.interp) {
@@ -1967,7 +1998,7 @@ function animate(now) {
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
     if (p.id !== myId) {
-      p.avatar.group.visible = true;
+      p.avatar.setVisibility(true, tablePeerOpacity(p, peerViewTable, peerViewSeat));
     }
     p.avatar.update(dt, p.anim, p.speed);
   }
