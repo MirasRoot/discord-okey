@@ -16,6 +16,15 @@ const SCENE_ASSET_URLS = {
   tabela_zemin: new URL('./assets/sahne/tabela_zemin.webp', import.meta.url).href,
 };
 
+// world.js'de RepeatWrapping ile döşenen sahne dokuları (tek seferlik tablo/afiş/TV/tabela/kilim hariç)
+const TILEABLE_SCENE_ASSETS = new Set([
+  'parke',
+  'masa_ahsap',
+  'kece_yesil',
+  'cini_duvar',
+  'cini_kusak',
+]);
+
 let currentAnisotropy = 4;
 let currentMaxSize = 0; // 0 = orijinal boyut; orta/düşük kalitede en büyük kenar (px)
 
@@ -75,27 +84,182 @@ export function markCachedTexturesForRestore() {
   }
 }
 
+// Tekrar eden sahne dokularındaki kenar parlaklık farkı ve dikiş çizgisini giderir (DOM'suz, saf).
+// 1) Görüntüyü flattenCells x flattenCells hücreye bölüp bilinear kazanç haritasıyla parlaklığı dengeler.
+// 2) blendFrac genişliğindeki sol-sağ ve üst-alt kenar şeritlerini karşı kenarla doğrusal karıştırır.
+export function makeTileable(imageData, { flattenCells = 8, blendFrac = 0.08 } = {}) {
+  const w = imageData && Number.isFinite(imageData.width) ? Math.max(0, Math.floor(imageData.width)) : 0;
+  const h = imageData && Number.isFinite(imageData.height) ? Math.max(0, Math.floor(imageData.height)) : 0;
+  const src = imageData && imageData.data;
+  const pixelCount = w * h;
+  if (pixelCount === 0 || !src || src.length < pixelCount * 4) {
+    return { width: w, height: h, data: new Uint8ClampedArray(pixelCount * 4) };
+  }
+
+  // 1) Parlaklık düzleme (RGB aynı kazançla çarpılır -> renk tonu korunur)
+  const flat = new Uint8ClampedArray(pixelCount * 4);
+  const rawCells = Number.isFinite(flattenCells) ? Math.floor(flattenCells) : 0;
+  if (rawCells >= 1) {
+    const cellsX = Math.min(w, rawCells);
+    const cellsY = Math.min(h, rawCells);
+    const cellTotal = cellsX * cellsY;
+    const cellLumaSum = new Float64Array(cellTotal);
+    const cellPixelCount = new Uint32Array(cellTotal);
+    let globalLumaSum = 0;
+
+    for (let y = 0; y < h; y++) {
+      const cy = Math.min(cellsY - 1, Math.floor((y * cellsY) / h));
+      const rowOff = y * w;
+      for (let x = 0; x < w; x++) {
+        const cx = Math.min(cellsX - 1, Math.floor((x * cellsX) / w));
+        const idx = (rowOff + x) * 4;
+        const luma = 0.2126 * src[idx] + 0.7152 * src[idx + 1] + 0.0722 * src[idx + 2];
+        const ci = cy * cellsX + cx;
+        cellLumaSum[ci] += luma;
+        cellPixelCount[ci] += 1;
+        globalLumaSum += luma;
+      }
+    }
+
+    const globalMean = globalLumaSum / pixelCount;
+    const cellGain = new Float64Array(cellTotal);
+    for (let ci = 0; ci < cellTotal; ci++) {
+      if (globalMean <= 1e-6) {
+        cellGain[ci] = 1;
+      } else {
+        const cellMean = cellPixelCount[ci] > 0 ? cellLumaSum[ci] / cellPixelCount[ci] : globalMean;
+        const rawGain = cellMean > 1e-6 ? globalMean / cellMean : 1.6;
+        cellGain[ci] = Math.max(0.6, Math.min(1.6, rawGain));
+      }
+    }
+
+    for (let y = 0; y < h; y++) {
+      const gy = Math.max(0, Math.min(cellsY - 1, ((y + 0.5) * cellsY) / h - 0.5));
+      const y0 = Math.floor(gy);
+      const y1 = Math.min(cellsY - 1, y0 + 1);
+      const ty = gy - y0;
+      const rowOff = y * w;
+      const cRow0 = y0 * cellsX;
+      const cRow1 = y1 * cellsX;
+
+      for (let x = 0; x < w; x++) {
+        const gx = Math.max(0, Math.min(cellsX - 1, ((x + 0.5) * cellsX) / w - 0.5));
+        const x0 = Math.floor(gx);
+        const x1 = Math.min(cellsX - 1, x0 + 1);
+        const tx = gx - x0;
+
+        const g00 = cellGain[cRow0 + x0];
+        const g10 = cellGain[cRow0 + x1];
+        const g01 = cellGain[cRow1 + x0];
+        const g11 = cellGain[cRow1 + x1];
+        const gTop = g00 + (g10 - g00) * tx;
+        const gBot = g01 + (g11 - g01) * tx;
+        const gain = gTop + (gBot - gTop) * ty;
+
+        const idx = (rowOff + x) * 4;
+        flat[idx] = Math.round(src[idx] * gain);
+        flat[idx + 1] = Math.round(src[idx + 1] * gain);
+        flat[idx + 2] = Math.round(src[idx + 2] * gain);
+        flat[idx + 3] = src[idx + 3];
+      }
+    }
+  } else {
+    for (let i = 0; i < pixelCount * 4; i++) {
+      flat[i] = src[i];
+    }
+  }
+
+  // 2) Kenar çapraz geçişi (sol↔sağ ve üst↔alt şeritlerde doğrusal sarmal süreklilik)
+  const frac = Number.isFinite(blendFrac) && blendFrac > 0 ? blendFrac : 0;
+  const bw = frac > 0 && w >= 2 ? Math.min(Math.floor(w / 2), Math.max(1, Math.round(w * frac))) : 0;
+  const bh = frac > 0 && h >= 2 ? Math.min(Math.floor(h / 2), Math.max(1, Math.round(h * frac))) : 0;
+
+  // Yatay geçiş: flat -> horiz
+  const horiz = new Uint8ClampedArray(flat);
+  if (bw > 0) {
+    for (let y = 0; y < h; y++) {
+      const rowOff = y * w;
+      for (let d = 0; d < bw; d++) {
+        const wOpp = 0.5 * (1 - d / bw);
+        const wSelf = 1 - wOpp;
+        const iL = (rowOff + d) * 4;
+        const iR = (rowOff + (w - 1 - d)) * 4;
+        for (let c = 0; c < 4; c++) {
+          const vL = flat[iL + c];
+          const vR = flat[iR + c];
+          horiz[iL + c] = Math.round(vL * wSelf + vR * wOpp);
+          horiz[iR + c] = Math.round(vR * wSelf + vL * wOpp);
+        }
+      }
+    }
+  }
+
+  // Dikey geçiş: horiz -> out
+  const out = new Uint8ClampedArray(horiz);
+  if (bh > 0) {
+    for (let d = 0; d < bh; d++) {
+      const wOpp = 0.5 * (1 - d / bh);
+      const wSelf = 1 - wOpp;
+      const topRowOff = d * w;
+      const botRowOff = (h - 1 - d) * w;
+      for (let x = 0; x < w; x++) {
+        const iT = (topRowOff + x) * 4;
+        const iB = (botRowOff + x) * 4;
+        for (let c = 0; c < 4; c++) {
+          const vT = horiz[iT + c];
+          const vB = horiz[iB + c];
+          out[iT + c] = Math.round(vT * wSelf + vB * wOpp);
+          out[iB + c] = Math.round(vB * wSelf + vT * wOpp);
+        }
+      }
+    }
+  }
+
+  return { width: w, height: h, data: out };
+}
+
 function scaledImageFor(entry, maxSize) {
   const img = entry.img;
   if (!img) return null;
   const w = img.naturalWidth || img.width || 0;
   const h = img.naturalHeight || img.height || 0;
-  if (!maxSize || (w <= maxSize && h <= maxSize) || w === 0 || h === 0) {
+  if (w === 0 || h === 0) return img;
+
+  const shouldTile = TILEABLE_SCENE_ASSETS.has(entry.name);
+  const needsScale = Boolean(maxSize && (w > maxSize || h > maxSize));
+  if (!needsScale && !shouldTile) {
     return img;
   }
-  let cached = entry.scaled.get(maxSize);
-  if (cached) return cached;
-  const scale = maxSize / Math.max(w, h);
+  if (typeof document === 'undefined') {
+    return img;
+  }
+
+  const scale = needsScale ? maxSize / Math.max(w, h) : 1;
   const tw = Math.max(1, Math.round(w * scale));
   const th = Math.max(1, Math.round(h * scale));
+  const cacheKey = `${tw}x${th}`;
+
+  const cached = entry.scaled.get(cacheKey);
+  if (cached) return cached;
+
   const c = makeCanvas(tw, th);
   const g = c.getContext('2d');
   if (g) {
     g.imageSmoothingEnabled = true;
     g.imageSmoothingQuality = 'high';
     g.drawImage(img, 0, 0, tw, th);
+    if (shouldTile) {
+      try {
+        const srcData = g.getImageData(0, 0, tw, th);
+        const tiled = makeTileable(srcData);
+        srcData.data.set(tiled.data);
+        g.putImageData(srcData, 0, 0);
+      } catch {
+        // getImageData/putImageData başarısız olursa ölçekli çizimle devam et
+      }
+    }
   }
-  entry.scaled.set(maxSize, c);
+  entry.scaled.set(cacheKey, c);
   return c;
 }
 

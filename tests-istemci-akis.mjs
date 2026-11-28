@@ -42,6 +42,7 @@ import {
 import { LOUNGE_SEATS, OKEY_TABLES } from './client/src/constants.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
+import { makeTileable } from './client/src/world-textures.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -1495,6 +1496,117 @@ test('sortRackAsCift: iki okey yan yana 2li blok olmaz, tek taşlarla çift olur
     if (b.length === 2) assert.ok(!(jokerIds.has(b[0]) && jokerIds.has(b[1])), `iki okey çift olmamalı: ${b}`);
   }
   assert.deepEqual(b2.flat().sort((a, b) => a - b), [1, 2, 3, 4, 7, 8]);
+});
+
+// --- 14) Doku dikişi giderme (makeTileable) ---
+function meanHalfLumaDiff(img) {
+  const { width: w, height: h, data } = img;
+  const half = Math.floor(w / 2);
+  let leftSum = 0;
+  let rightSum = 0;
+  let leftCount = 0;
+  let rightCount = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const luma = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+      if (x < half) {
+        leftSum += luma;
+        leftCount += 1;
+      } else {
+        rightSum += luma;
+        rightCount += 1;
+      }
+    }
+  }
+  return Math.abs(leftSum / leftCount - rightSum / rightCount);
+}
+
+test('makeTileable: solu parlak sağı koyu 32x32 görüntüde yarı parlaklık farkı belirgin azalır', () => {
+  const w = 32;
+  const h = 32;
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const t = x / (w - 1);
+      const i = (y * w + x) * 4;
+      data[i] = Math.round(215 - 125 * t);
+      data[i + 1] = Math.round(180 - 105 * t);
+      data[i + 2] = Math.round(145 - 85 * t);
+      data[i + 3] = 255;
+    }
+  }
+  const input = { width: w, height: h, data };
+  const beforeDiff = meanHalfLumaDiff(input);
+  const out = makeTileable(input);
+  const afterDiff = meanHalfLumaDiff(out);
+
+  assert.equal(out.width, w);
+  assert.equal(out.height, h);
+  assert.notEqual(out.data, data);
+  assert.equal(data[0], 215); // girdi değişmemeli
+  assert.ok(beforeDiff > 40, `önceki parlaklık farkı büyük olmalı: ${beforeDiff}`);
+  assert.ok(
+    afterDiff < beforeDiff * 0.25,
+    `işlem sonrası yarı parlaklık farkı belirgin azalmalı: önce=${beforeDiff.toFixed(2)}, sonra=${afterDiff.toFixed(2)}`
+  );
+});
+
+test('makeTileable: işlem sonrası sol-sağ (x=0/w-1) ve üst-alt (y=0/h-1) kenar pikselleri yakınlaşır', () => {
+  const w = 32;
+  const h = 32;
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      data[i] = 40 + Math.round((x / (w - 1)) * 180);
+      data[i + 1] = 50 + Math.round((y / (h - 1)) * 170);
+      data[i + 2] = 60 + ((x * 11 + y * 17) % 120);
+      data[i + 3] = 255;
+    }
+  }
+  const out = makeTileable({ width: w, height: h, data });
+
+  for (let y = 0; y < h; y++) {
+    const iL = (y * w) * 4;
+    const iR = (y * w + (w - 1)) * 4;
+    for (let c = 0; c < 4; c++) {
+      const diff = Math.abs(out.data[iL + c] - out.data[iR + c]);
+      assert.ok(diff <= 6, `satır ${y} kanal ${c} sol-sağ farkı fazla: ${diff}`);
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    const iT = x * 4;
+    const iB = ((h - 1) * w + x) * 4;
+    for (let c = 0; c < 4; c++) {
+      const diff = Math.abs(out.data[iT + c] - out.data[iB + c]);
+      assert.ok(diff <= 6, `sütun ${x} kanal ${c} üst-alt farkı fazla: ${diff}`);
+    }
+  }
+});
+
+test('makeTileable: düz renkli görüntü işlem sonrası değişmeden kalır', () => {
+  const w = 32;
+  const h = 32;
+  for (const [r, g, b, a] of [
+    [142, 97, 63, 255],
+    [0, 0, 0, 255],
+  ]) {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = r;
+      data[i + 1] = g;
+      data[i + 2] = b;
+      data[i + 3] = a;
+    }
+    const out = makeTileable({ width: w, height: h, data });
+    assert.equal(out.width, w);
+    assert.equal(out.height, h);
+    for (let i = 0; i < data.length; i++) {
+      const diff = Math.abs(out.data[i] - data[i]);
+      assert.ok(diff <= 2, `düz renkte piksel sapması fazla (indeks ${i}): ${diff}`);
+    }
+  }
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
