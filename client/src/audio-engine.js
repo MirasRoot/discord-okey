@@ -30,10 +30,16 @@ export function volumeToGain(v) {
   return clamped * clamped;
 }
 
-// Etkin lineer kazanç: sekme gizliyse veya kanal kapalıysa 0, aksi halde master ve kanal kazancı çarpımı
+// Kanal (müzik/efekt) seviyesi doğrusal: [0..1] kıstırılır, NaN/sayı dışı -> 0
+export function channelToGain(v) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, v));
+}
+
+// Etkin lineer kazanç: sekme gizliyse veya kanal kapalıysa 0, aksi halde master (kuadratik) x kanal (doğrusal)
 export function effectiveGain({ master = 1, kanal = 1, enabled: isOn = true, hidden: isHidden = false } = {}) {
   if (isHidden || !isOn) return 0;
-  return volumeToGain(master) * volumeToGain(kanal);
+  return volumeToGain(master) * channelToGain(kanal);
 }
 
 function applyMasterGain({ rampSec = 0 } = {}) {
@@ -63,7 +69,7 @@ function applyMasterGain({ rampSec = 0 } = {}) {
 function applyChannelGain(channel) {
   const node = channel === 'music' ? musicGain : channel === 'sfx' ? sfxGain : null;
   if (!ctx || !node) return;
-  const target = enabled[channel] ? volumeToGain(volumes[channel]) : 0;
+  const target = enabled[channel] ? channelToGain(volumes[channel]) : 0;
   const param = node.gain;
   try {
     param.cancelScheduledValues(ctx.currentTime);
@@ -114,11 +120,11 @@ function ensureContext() {
   masterGain.connect(ctx.destination);
 
   musicGain = ctx.createGain();
-  musicGain.gain.value = enabled.music ? volumeToGain(volumes.music) : 0;
+  musicGain.gain.value = enabled.music ? channelToGain(volumes.music) : 0;
   musicGain.connect(masterGain);
 
   sfxGain = ctx.createGain();
-  sfxGain.gain.value = enabled.sfx ? volumeToGain(volumes.sfx) : 0;
+  sfxGain.gain.value = enabled.sfx ? channelToGain(volumes.sfx) : 0;
   sfxGain.connect(masterGain);
 
   return ctx;

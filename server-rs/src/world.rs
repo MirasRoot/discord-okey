@@ -40,6 +40,9 @@ const SIT_RANGE: f64 = 2.5;
 const TABLE_HALF_EXTENT: f64 = 1.5;
 pub const LOUNGE_SEAT_COUNT: usize = LOUNGE_SEATS.len();
 
+/// Admin kaldırmada dondurulan hamle süresinin alt sınırı: son tarih geçmiş ama tick işlememişse
+/// oyuncu geri oturunca anında zaman aşımı yemesin.
+const MIN_DONMUS_SIRA_KALAN: Duration = Duration::from_secs(5);
 const PUNCH_COOLDOWN: Duration = Duration::from_millis(1000);
 const TEA_COOLDOWN: Duration = Duration::from_millis(3000);
 const KNOCKBACK_LOCK: Duration = Duration::from_millis(220);
@@ -139,6 +142,9 @@ struct OkeyTable {
     occupants: [Option<String>; SEATS_PER_TABLE],
     /// Masa başına en fazla 1 yancı: (izlenen oyuncu koltuğu, yancı oyuncu id)
     yanci: Option<(usize, String)>,
+    /// Geçerli oyun boyunca bu masada yancı olmuş kimlikler (Discord kimliği varsa o, yoksa oyuncu
+    /// id'si). Yeni oyun başlayınca sıfırlanır; rakip elini görmüş biri admin ile oturtulamaz.
+    yanci_olmuslar: HashSet<String>,
     okey: Option<OkeySession>,
 }
 
@@ -214,6 +220,7 @@ impl OkeyTable {
             ],
             occupants: [None, None, None, None],
             yanci: None,
+            yanci_olmuslar: HashSet::new(),
             okey: None,
         }
     }
@@ -1272,6 +1279,16 @@ impl World {
         true
     }
 
+    /// Yancı geçmişi için kalıcı kimlik: Discord kimliği varsa o (yeni pid ile dönüşte aşılamasın),
+    /// yoksa oyuncu id'si.
+    fn yanci_kimligi(&self, player_id: &str) -> Option<String> {
+        let p = self.players.get(player_id)?;
+        Some(match p.discord_id.as_deref() {
+            Some(did) => format!("d:{did}"),
+            None => format!("p:{player_id}"),
+        })
+    }
+
     /// Yancı sandalyesine oturma: masa başına en fazla 1 yancı, izlenen koltuk dolu olmalı,
     /// mesafe ve mevcut oturma çakışması denetlenir.
     pub fn handle_yanci_otur(
@@ -1348,6 +1365,10 @@ impl World {
         };
 
         self.tables[masa].yanci = Some((koltuk, player_id.to_owned()));
+        // Rakip elini görmüş kimliği oyun boyunca hatırla (admin oturtma hilesini önler).
+        if let Some(kimlik) = self.yanci_kimligi(player_id) {
+            self.tables[masa].yanci_olmuslar.insert(kimlik);
+        }
 
         let mut deliveries = Vec::with_capacity(4);
         deliveries.extend(self.build_state_deliveries());
@@ -1826,6 +1847,12 @@ impl World {
             self.discord_not_in_instance_since = None;
         }
 
+        // Yeni oyun: yancı geçmişi sıfırlanır; şu an izleyen varsa kaydedilir.
+        let mevcut_yanci = self.tables[masa]
+            .yanci
+            .as_ref()
+            .and_then(|(_, pid)| self.yanci_kimligi(pid));
+        self.tables[masa].yanci_olmuslar = mevcut_yanci.into_iter().collect();
         self.tables[masa].okey = Some(OkeySession {
             el_no: 1,
             oyun,
@@ -2511,7 +2538,8 @@ impl World {
                 {
                     let remaining = session
                         .sira_bitis
-                        .map_or(turn_base, |deadline| deadline.saturating_duration_since(now));
+                        .map_or(turn_base, |deadline| deadline.saturating_duration_since(now))
+                        .max(MIN_DONMUS_SIRA_KALAN.min(turn_base));
                     session.donmus_sira_kalan = Some(remaining);
                     session.sira_bitis = None;
                 }
@@ -2643,6 +2671,16 @@ impl World {
                 || target.seat.is_some()
             {
                 return Vec::new();
+            }
+            // Aynı masanın yancısı bir rakibin elini görür; oturtulması hile olur.
+            if matches!(target.yanci, Some((m, _)) if m == masa) {
+                return Vec::new();
+            }
+            // Bu oyunda bu masada daha önce yancı olmuş biri de (kalkmış olsa bile) oturtulamaz.
+            if let Some(kimlik) = self.yanci_kimligi(hedef_id) {
+                if self.tables[masa].yanci_olmuslar.contains(&kimlik) {
+                    return Vec::new();
+                }
             }
             (
                 target.name.clone(),
@@ -7016,6 +7054,76 @@ mod tests {
         // Uzun süre geçse bile zaman aşımı olmaz
         assert!(world.tick_okey(t1 + Duration::from_secs(600)).is_empty());
         assert_eq!(world.tables[0].okey.as_ref().unwrap().el.sira(), next_seat);
+    }
+
+    #[test]
+    fn admin_kaldir_suresi_gecmis_siradaki_icin_alt_sinir_uygular() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000099";
+        let (mut world, pids, _rxs, _kicks) = setup_discord_okey_game(&[admin_did], t0);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let sira = world.tables[0].okey.as_ref().unwrap().el.sira();
+        let turn_base = OkeyTiming::default().turn_base;
+
+        // Son tarih geçmiş ama tick işlememiş: kalan 0 yerine alt sınır donar
+        let t1 = t0 + turn_base + Duration::from_secs(5);
+        world.handle_admin_kaldir(&admin_pid, &pids[sira], t1);
+        let sess = world.tables[0].okey.as_ref().unwrap();
+        assert_eq!(sess.donmus_sira_kalan, Some(MIN_DONMUS_SIRA_KALAN));
+        assert!(sess.sira_bitis.is_none());
+    }
+
+    #[test]
+    fn admin_oturt_ayni_masanin_yancisini_reddeder() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let (mut world, pids, _rxs, _kicks) = setup_discord_okey_game(&[admin_did], t0);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (y_pid, mut y_rx, _ky) = join_discord(&mut world, "Yanci", "900000000000000005", t0);
+        drain_json(&mut y_rx);
+
+        // Koltuk 2 admin tarafından boşaltılır
+        world.handle_admin_kaldir(&admin_pid, &pids[2], t0);
+        assert!(world.tables[0].okey.as_ref().unwrap().admin_kaldirdi[2]);
+
+        // Aynı masada koltuk 1'i izleyen yancı koltuk 2'ye oturtulamaz
+        let y_def = world.tables[0].yanci_seats[1];
+        place(&mut world, &y_pid, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&y_pid, 0, 1, t0));
+        assert!(world.players[&y_pid].yanci.is_some());
+        assert!(world
+            .handle_admin_oturt(&admin_pid, 0, 2, &y_pid, t0)
+            .is_empty());
+        assert!(world.players[&y_pid].yanci.is_some());
+        assert_eq!(world.players[&y_pid].seat, None);
+        // release_seat koltuğu boşaltır; el ise pids[2]'ye ait kalır
+        assert!(world.tables[0].occupants[2].is_none());
+        assert_eq!(world.tables[0].okey.as_ref().unwrap().oyuncu_idleri[2], pids[2]);
+    }
+
+    #[test]
+    fn admin_oturt_yancilik_gecmisi_olanlari_reddeder() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let (mut world, pids, _rxs, _kicks) = setup_discord_okey_game(&[admin_did], t0);
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (y_pid, mut y_rx, _ky) = join_discord(&mut world, "Yanci", "900000000000000005", t0);
+        drain_json(&mut y_rx);
+
+        let y_def = world.tables[0].yanci_seats[1];
+        place(&mut world, &y_pid, y_def.stand_x, y_def.stand_z);
+        dispatch_deliveries(world.handle_yanci_otur(&y_pid, 0, 1, t0));
+        assert!(world.players[&y_pid].yanci.is_some());
+        // Yancı kalkar, sonra admin koltuk 2'yi boşaltır
+        dispatch_deliveries(world.handle_stand(&y_pid, t0));
+        assert!(world.players[&y_pid].yanci.is_none());
+        world.handle_admin_kaldir(&admin_pid, &pids[2], t0);
+        assert!(world.tables[0].okey.as_ref().unwrap().admin_kaldirdi[2]);
+
+        assert!(world
+            .handle_admin_oturt(&admin_pid, 0, 2, &y_pid, t0)
+            .is_empty());
+        assert_eq!(world.players[&y_pid].seat, None);
     }
 
     #[test]
