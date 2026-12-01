@@ -19,7 +19,7 @@ const RUGS = [...RED_RUG_SPOTS, ...BLUE_RUG_SPOTS];
 export const PARKE_ADIM = {
   // Topuk klik: bant geçiren gürültü merkez frekansı (Hz), Q, süre (sn), kazanç
   klik: { frekans: 3200, q: 0.9, sure: 0.006, kazanc: 0.5 },
-  // Ahşap modları: frekans (Hz), sönüm süresi (sn, ~-66 dB'e iniş), kazanç.
+  // Ahşap modları: frekans (Hz), sönüm süresi (sn, ~-44..-54 dB'e iniş), kazanç.
   // 200-700 Hz gövde modları + 1-2 kHz "tahta" parlaklığı. Düşük mod en uzun sürer.
   modlar: [
     { frekans: 225, sure: 0.09, kazanc: 0.16 },
