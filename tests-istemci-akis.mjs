@@ -3,6 +3,7 @@
 
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { shouldShowIntro, shouldShowIntroNow, todayISO } from './client/src/intro.js';
 import {
   diffPenalties,
   formatPenaltyNotice,
@@ -1874,6 +1875,37 @@ test('ses ayarları normalizasyonu: eski kayıtta yeni alanlar varsayılanla gel
       perfKatmani: false,
     }
   );
+});
+
+test('intro: ilk girişte (kayıt yok) gösterilir', () => {
+  assert.equal(shouldShowIntro(null, '2026-12-01'), true);
+  assert.equal(shouldShowIntro(undefined, '2026-12-01'), true);
+});
+
+test('intro: aynı gün tekrar gösterilmez', () => {
+  assert.equal(shouldShowIntro('2026-12-01', '2026-12-01'), false);
+});
+
+test('intro: ertesi gün tekrar gösterilir', () => {
+  assert.equal(shouldShowIntro('2026-12-01', '2026-12-02'), true);
+});
+
+test('intro: geçersiz kayıtlı değer gösterimi tetikler', () => {
+  assert.equal(shouldShowIntro('bozuk', '2026-12-01'), true);
+  assert.equal(shouldShowIntro('', '2026-12-01'), true);
+  assert.equal(shouldShowIntro(12345, '2026-12-01'), true);
+});
+
+test('intro: depolama hata fırlatırsa gösterilir, çökmez', () => {
+  const patlayan = {
+    getItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.equal(shouldShowIntroNow({ storage: patlayan, now: new Date(2026, 11, 1) }), true);
+  const bugunKayitli = { getItem: () => '2026-12-01' };
+  assert.equal(shouldShowIntroNow({ storage: bugunKayitli, now: new Date(2026, 11, 1) }), false);
+  assert.equal(todayISO(new Date(2026, 0, 5)), '2026-01-05');
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
