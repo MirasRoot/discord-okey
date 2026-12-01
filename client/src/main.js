@@ -715,6 +715,7 @@ function addPlayer(data) {
     yanci: yanciInfo.seat,
     salon: extractSalon(data),
     away: isAway,
+    bot: Boolean(data.bot),
     discordId: typeof data.discord_id === 'string' ? data.discord_id : null,
     engelli: Boolean(data.engelli),
     anim: data.anim || 'idle',
@@ -1198,6 +1199,7 @@ function handleServerMessage(msg) {
         me.name = sp.name;
         me.teaGiven = sp.teaGiven || 0;
         me.away = Boolean(sp.away);
+        me.bot = Boolean(sp.bot);
         me.discordId = typeof sp.discord_id === 'string' ? sp.discord_id : null;
         me.engelli = Boolean(sp.engelli);
 
@@ -1246,6 +1248,7 @@ function handleServerMessage(msg) {
         remote.yanci = yanciInfo.seat;
         remote.salon = salon;
         remote.away = Boolean(sp.away);
+        remote.bot = Boolean(sp.bot);
         remote.discordId = typeof sp.discord_id === 'string' ? sp.discord_id : null;
         remote.engelli = Boolean(sp.engelli);
 

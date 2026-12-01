@@ -129,6 +129,15 @@ pub enum ClientMsg {
     AdminBoz {
         masa: usize,
     },
+    /// Admin: masadaki boş koltuklara bot ekleme (`{ t: "admin_bot_ekle", masa, adet }`, adet 1..=3)
+    AdminBotEkle {
+        masa: usize,
+        adet: usize,
+    },
+    /// Admin: aktif oyun yokken o masadaki botları kaldırma (`{ t: "admin_bot_kaldir", masa }`)
+    AdminBotKaldir {
+        masa: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -189,6 +198,8 @@ pub struct PlayerSnapshot {
     pub yanci: Option<SeatRef>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bot: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
     /// Yalnız admin'e giden state yayınında doldurulur; diğerlerine asla gönderilmez.
@@ -437,6 +448,18 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
         "admin_boz" => {
             let masa = parse_index(obj.get("masa")?, table_count)?;
             Some(ClientMsg::AdminBoz { masa })
+        }
+        "admin_bot_ekle" => {
+            let masa = parse_index(obj.get("masa")?, table_count)?;
+            let adet = parse_index(obj.get("adet")?, 4)?;
+            if !(1..=3).contains(&adet) {
+                return None;
+            }
+            Some(ClientMsg::AdminBotEkle { masa, adet })
+        }
+        "admin_bot_kaldir" => {
+            let masa = parse_index(obj.get("masa")?, table_count)?;
+            Some(ClientMsg::AdminBotKaldir { masa })
         }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
@@ -868,5 +891,63 @@ mod tests {
         assert!(parse_client_msg(r#"{"t":"admin_boz","masa":2}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"admin_boz","masa":-1}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"admin_boz"}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0,"adet":1}"#, 4, 2),
+            Some(ClientMsg::AdminBotEkle { masa: 0, adet: 1 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_bot_ekle","masa":1,"adet":3}"#, 4, 2),
+            Some(ClientMsg::AdminBotEkle { masa: 1, adet: 3 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0,"adet":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0,"adet":4}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0,"adet":-1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0,"adet":1.5}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0,"adet":"2"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","masa":2,"adet":1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_ekle","adet":1}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_bot_kaldir","masa":0}"#, 4, 2),
+            Some(ClientMsg::AdminBotKaldir { masa: 0 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_bot_kaldir","masa":1}"#, 4, 2),
+            Some(ClientMsg::AdminBotKaldir { masa: 1 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"admin_bot_kaldir","masa":2}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_kaldir","masa":-1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bot_kaldir"}"#, 4, 2).is_none());
+
+        let normal_snap = PlayerSnapshot {
+            id: "p1".to_owned(),
+            name: "Ali".to_owned(),
+            color: "#d9534f".to_owned(),
+            x: 0.0,
+            z: 0.0,
+            ry: 0.0,
+            anim: "idle",
+            tea_given: 0,
+            seat: None,
+            koltuk: None,
+            salon: None,
+            yanci: None,
+            away: false,
+            bot: false,
+            avatar: None,
+            discord_id: None,
+            engelli: false,
+        };
+        let normal_json = serde_json::to_value(&normal_snap).expect("normal snapshot JSON");
+        assert!(normal_json.get("bot").is_none());
+
+        let bot_snap = PlayerSnapshot {
+            bot: true,
+            ..normal_snap
+        };
+        let bot_json = serde_json::to_value(&bot_snap).expect("bot snapshot JSON");
+        assert_eq!(bot_json["bot"], true);
     }
 }

@@ -1,3 +1,4 @@
+mod bot;
 mod dev_dagitim;
 mod discord;
 mod okey;
@@ -341,6 +342,11 @@ async fn main() {
         eprintln!("DEV DAĞITIM AÇIK - yalnız yerel test");
     }
 
+    let dev_admin = dev_dagitim::dev_admin_from_env(web_mode, discord.is_some());
+    if dev_admin {
+        eprintln!("UYARI: KAHVEHANE_DEV_ADMIN AÇIK - web modundaki herkes admin; yalnız yerel test, prod'da kullanma");
+    }
+
     let admin_discord_ids = if discord.is_some() {
         admin_discord_ids_from_env()
     } else {
@@ -352,6 +358,12 @@ async fn main() {
         dev_dagitim,
         admin_discord_ids,
     )));
+    if dev_admin {
+        let web_world = rooms.lock().await.rooms.get(WEB_ROOM_KEY).cloned();
+        if let Some(w) = web_world {
+            w.lock().await.set_dev_admin(true);
+        }
+    }
     let mut state = AppState::new(Arc::clone(&rooms), discord);
     state.client_ip_header = client_ip_header_from_env();
     state.web_mode = web_mode;
@@ -438,7 +450,8 @@ async fn tick_all_rooms(
     for (key, world_arc) in &snapshot {
         let (deliveries, is_empty) = {
             let mut world = world_arc.lock().await;
-            let mut out = world.tick_okey(now);
+            let mut out = world.bot_tick(now);
+            out.extend(world.tick_okey(now));
             out.extend(world.expire_disconnected(now));
             out.extend(world.build_state_deliveries());
             (out, world.is_empty())
@@ -1030,6 +1043,16 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         true,
                                         false,
                                         world.handle_admin_boz(pid, masa, now),
+                                    ),
+                                    ClientMsg::AdminBotEkle { masa, adet } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_bot_ekle(pid, masa, adet, now),
+                                    ),
+                                    ClientMsg::AdminBotKaldir { masa } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_bot_kaldir(pid, masa, now),
                                     ),
                                 }
                             }
@@ -3381,6 +3404,8 @@ mod tests {
         )
         .await;
         ws_send_text(&mut s1, r#"{"t":"admin_boz","masa":0}"#).await;
+        ws_send_text(&mut s1, r#"{"t":"admin_bot_ekle","masa":0,"adet":2}"#).await;
+        ws_send_text(&mut s1, r#"{"t":"admin_bot_kaldir","masa":0}"#).await;
 
         // Ping göndererek önceki mesajların işlendiğini senkronize et; arada admin cevabı olmamalı
         ws_send_text(&mut s1, r#"{"t":"ping","id":77}"#).await;

@@ -112,11 +112,24 @@ function ensureAdminStyles() {
       align-items: stretch;
       gap: 6px;
     }
+    .admin-table-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
     .admin-info {
       display: flex;
       flex-direction: column;
       min-width: 0;
       flex: 1 1 auto;
+    }
+    .admin-name-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
     }
     .admin-name {
       font-size: 0.82rem;
@@ -125,6 +138,18 @@ function ensureAdminStyles() {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .admin-bot-tag {
+      flex-shrink: 0;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 0.66rem;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
+      color: var(--kh-cream, #fbf1dc);
+      background: rgba(95, 179, 230, 0.2);
+      border: 1px solid rgba(95, 179, 230, 0.45);
     }
     .admin-meta {
       font-size: 0.72rem;
@@ -135,6 +160,7 @@ function ensureAdminStyles() {
       align-items: center;
       gap: 5px;
       flex-shrink: 0;
+      flex-wrap: wrap;
     }
     .admin-actions .okey-btn {
       padding: 4px 8px;
@@ -149,6 +175,11 @@ function ensureAdminStyles() {
       background: rgba(18, 10, 6, 0.88);
       color: var(--kh-cream, #fbf1dc);
       font-size: 0.76rem;
+    }
+    .admin-select-compact {
+      flex: 0 0 auto;
+      width: auto;
+      min-width: 44px;
     }
     .admin-select:focus-visible {
       outline: 2px solid var(--kh-cini-hi, #5fb3e6);
@@ -226,6 +257,7 @@ export function createAdminPanel({
   let headerEl = null;
   let bodyEl = null;
   const selectedCandidates = new Map();
+  const selectedBotCounts = new Map();
 
   function ensureShell() {
     if (headerEl && bodyEl && root.contains(headerEl) && root.contains(bodyEl)) return;
@@ -250,6 +282,7 @@ export function createAdminPanel({
       headerEl = null;
       bodyEl = null;
       selectedCandidates.clear();
+      selectedBotCounts.clear();
       clearFocus();
       root.classList.add('hidden');
       root.replaceChildren();
@@ -267,6 +300,7 @@ export function createAdminPanel({
       root.classList.add('hidden');
       lastSig = '';
       selectedCandidates.clear();
+      selectedBotCounts.clear();
       return;
     }
     root.classList.remove('hidden');
@@ -315,7 +349,7 @@ export function createAdminPanel({
       players
         .map(
           (p) =>
-            `${p.id}:${p.name}:${p.tableId ?? '-'}:${p.seat ?? '-'}:${p.yanciTableId ?? '-'}:${p.yanci ?? '-'}:${p.salon ?? '-'}:${p.away ? 1 : 0}:${p.discordId || ''}:${p.engelli ? 1 : 0}`
+            `${p.id}:${p.name}:${p.tableId ?? '-'}:${p.seat ?? '-'}:${p.yanciTableId ?? '-'}:${p.yanci ?? '-'}:${p.salon ?? '-'}:${p.away ? 1 : 0}:${p.bot ? 1 : 0}:${p.discordId || ''}:${p.engelli ? 1 : 0}`
         )
         .join('|'),
       offlineBlocked.join(','),
@@ -332,6 +366,14 @@ export function createAdminPanel({
         selectedCandidates.set(key, sel.value);
       }
     }
+    const existingBotSelects = root.querySelectorAll('select[data-bot-masa]');
+    for (let i = 0; i < existingBotSelects.length; i++) {
+      const sel = existingBotSelects[i];
+      const masaKey = sel.dataset.botMasa;
+      if (masaKey !== undefined && sel.value) {
+        selectedBotCounts.set(masaKey, sel.value);
+      }
+    }
     const activeSeatKeys = new Set();
 
     const frag = document.createDocumentFragment();
@@ -345,12 +387,19 @@ export function createAdminPanel({
     const tablesList = document.createElement('div');
     tablesList.className = 'admin-list';
 
-    const eligibleForSeat = players.filter((p) => !p.away && p.seat === null && !p.engelli);
+    const eligibleForSeat = players.filter((p) => !p.away && !p.bot && p.seat === null && !p.engelli);
 
     for (let i = 0; i < tables.length; i++) {
       const tbl = tables[i];
+      const seatedAtTable = players.filter((p) => p.tableId === tbl.id && p.seat !== null);
+      const emptySeats = Math.max(0, 4 - seatedAtTable.length);
+      const tableBotCount = seatedAtTable.filter((p) => p.bot).length;
+
       const row = document.createElement('div');
-      row.className = 'admin-row';
+      row.className = 'admin-row admin-row-col';
+
+      const head = document.createElement('div');
+      head.className = 'admin-table-head';
 
       const info = document.createElement('div');
       info.className = 'admin-info';
@@ -359,12 +408,16 @@ export function createAdminPanel({
       nameEl.textContent = `Masa ${tbl.id + 1}`;
       const metaEl = document.createElement('span');
       metaEl.className = 'admin-meta';
-      metaEl.textContent = tbl.ongoing ? 'Aktif oyun' : tbl.hasSession ? 'Oyun bitti' : 'Açık';
+      metaEl.textContent = tbl.ongoing
+        ? 'Aktif oyun'
+        : tbl.hasSession
+          ? 'Oyun bitti'
+          : `Açık · ${seatedAtTable.length}/4`;
       info.appendChild(nameEl);
       info.appendChild(metaEl);
 
-      const actions = document.createElement('div');
-      actions.className = 'admin-actions';
+      const headActions = document.createElement('div');
+      headActions.className = 'admin-actions';
       const bozBtn = document.createElement('button');
       bozBtn.type = 'button';
       bozBtn.className = 'okey-btn okey-btn-danger';
@@ -373,10 +426,63 @@ export function createAdminPanel({
       bozBtn.addEventListener('click', () => {
         send?.({ t: 'admin_boz', masa: tbl.id });
       });
-      actions.appendChild(bozBtn);
+      headActions.appendChild(bozBtn);
 
-      row.appendChild(info);
-      row.appendChild(actions);
+      head.appendChild(info);
+      head.appendChild(headActions);
+
+      const botActions = document.createElement('div');
+      botActions.className = 'admin-actions';
+
+      const botMasaKey = String(tbl.id);
+      const botSelect = document.createElement('select');
+      botSelect.className = 'admin-select admin-select-compact';
+      botSelect.dataset.botMasa = botMasaKey;
+      botSelect.setAttribute('aria-label', `Masa ${tbl.id + 1} bot adedi`);
+      for (let count = 1; count <= 3; count++) {
+        const opt = document.createElement('option');
+        opt.value = String(count);
+        opt.textContent = String(count);
+        botSelect.appendChild(opt);
+      }
+      const prevBotCount = selectedBotCounts.get(botMasaKey);
+      if (prevBotCount === '1' || prevBotCount === '2' || prevBotCount === '3') {
+        botSelect.value = prevBotCount;
+      } else {
+        botSelect.value = '1';
+        selectedBotCounts.set(botMasaKey, '1');
+      }
+      botSelect.disabled = tbl.ongoing || emptySeats === 0;
+      botSelect.addEventListener('change', () => {
+        selectedBotCounts.set(botMasaKey, botSelect.value);
+      });
+
+      const addBotBtn = document.createElement('button');
+      addBotBtn.type = 'button';
+      addBotBtn.className = 'okey-btn okey-btn-gold';
+      addBotBtn.textContent = 'Bot Ekle';
+      addBotBtn.disabled = tbl.ongoing || emptySeats === 0;
+      addBotBtn.addEventListener('click', () => {
+        const adet = Number.parseInt(botSelect.value, 10);
+        if (!Number.isInteger(adet) || adet < 1 || adet > 3) return;
+        send?.({ t: 'admin_bot_ekle', masa: tbl.id, adet });
+      });
+
+      const removeBotsBtn = document.createElement('button');
+      removeBotsBtn.type = 'button';
+      removeBotsBtn.className = 'okey-btn';
+      removeBotsBtn.textContent = 'Botları Kaldır';
+      removeBotsBtn.disabled = tbl.ongoing || tableBotCount === 0;
+      removeBotsBtn.addEventListener('click', () => {
+        send?.({ t: 'admin_bot_kaldir', masa: tbl.id });
+      });
+
+      botActions.appendChild(botSelect);
+      botActions.appendChild(addBotBtn);
+      botActions.appendChild(removeBotsBtn);
+
+      row.appendChild(head);
+      row.appendChild(botActions);
       tablesList.appendChild(row);
 
       if (tbl.ongoing) {
@@ -467,13 +573,22 @@ export function createAdminPanel({
 
         const info = document.createElement('div');
         info.className = 'admin-info';
+        const nameRow = document.createElement('div');
+        nameRow.className = 'admin-name-row';
         const nameEl = document.createElement('span');
         nameEl.className = 'admin-name';
         nameEl.textContent = p.id === myId ? `${p.name} (sen)` : p.name;
+        nameRow.appendChild(nameEl);
+        if (p.bot) {
+          const botTag = document.createElement('span');
+          botTag.className = 'admin-bot-tag';
+          botTag.textContent = 'Bot';
+          nameRow.appendChild(botTag);
+        }
         const metaEl = document.createElement('span');
         metaEl.className = 'admin-meta';
         metaEl.textContent = formatPlayerLocation(p);
-        info.appendChild(nameEl);
+        info.appendChild(nameRow);
         info.appendChild(metaEl);
 
         const actions = document.createElement('div');
@@ -491,7 +606,7 @@ export function createAdminPanel({
           actions.appendChild(kickBtn);
         }
 
-        if (typeof p.discordId === 'string' && p.discordId && p.id !== myId) {
+        if (!p.bot && typeof p.discordId === 'string' && p.discordId && p.id !== myId) {
           const blockBtn = document.createElement('button');
           blockBtn.type = 'button';
           blockBtn.className = p.engelli ? 'okey-btn okey-btn-primary' : 'okey-btn';

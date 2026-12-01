@@ -55,6 +55,12 @@ pub const ADMIN_DISCORD_IDS_ENV: &str = "KAHVEHANE_ADMIN_DISCORD_IDS";
 pub const ERR_TABLE_BLOCKED: &str = "Masaya oturman yönetici tarafından engellendi.";
 const MAX_ADMIN_DISCORD_IDS: usize = 64;
 const MAX_BLOCKED_DISCORD_IDS: usize = 256;
+const BOT_AUTO_START_DELAY: Duration = Duration::from_secs(3);
+const BOT_HAZIR_MIN_MS: u64 = 1_000;
+const BOT_HAZIR_MAX_MS: u64 = 2_000;
+const BOT_TURN_MIN_MS: u64 = 1_000;
+const BOT_TURN_MAX_MS: u64 = 3_000;
+const BOT_DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 
 /// `KAHVEHANE_ADMIN_DISCORD_IDS` virgülle ayrılmış Discord kullanıcı kimliklerini ayrıştırır.
 /// Boşlukları kırpar; yalnızca geçerli Discord snowflake kimliklerini (17-20 ASCII rakam, u64) kabul eder.
@@ -146,6 +152,8 @@ struct OkeyTable {
     /// id'si). Yeni oyun başlayınca sıfırlanır; rakip elini görmüş biri admin ile oturtulamaz.
     yanci_olmuslar: HashSet<String>,
     okey: Option<OkeySession>,
+    /// Koltuk 0 bot ve 4 koltuk doluysa otomatik oyun başlatma zamanı.
+    bot_auto_start_at: Option<Instant>,
 }
 
 impl OkeyTable {
@@ -222,6 +230,7 @@ impl OkeyTable {
             yanci: None,
             yanci_olmuslar: HashSet::new(),
             okey: None,
+            bot_auto_start_at: None,
         }
     }
 }
@@ -270,6 +279,40 @@ pub struct ReconcileOutcome {
     pub recheck_after: Option<Duration>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotPhase {
+    Hazir { masa: usize, el_no: u64 },
+    Play { masa: usize, el_kimlik: u64 },
+}
+
+struct BotState {
+    next_action_at: Option<Instant>,
+    phase: Option<BotPhase>,
+    last_el_kimlik: Option<u64>,
+    turn_melds: u8,
+    tried_open: bool,
+    tried_melds: HashSet<(usize, TasId)>,
+}
+
+impl BotState {
+    fn new() -> Self {
+        Self {
+            next_action_at: None,
+            phase: None,
+            last_el_kimlik: None,
+            turn_melds: 0,
+            tried_open: false,
+            tried_melds: HashSet::new(),
+        }
+    }
+
+    fn reset_turn(&mut self) {
+        self.turn_melds = 0;
+        self.tried_open = false;
+        self.tried_melds.clear();
+    }
+}
+
 struct Player {
     id: String,
     discord_id: Option<String>,
@@ -296,6 +339,8 @@ struct Player {
     last_punch_at: Option<Instant>,
     last_tea_at: Option<Instant>,
     knockback_lock_until: Option<Instant>,
+    bot: bool,
+    bot_state: Option<BotState>,
 }
 
 /// Paylaşılan kahvehane dünya durumu
@@ -307,6 +352,8 @@ pub struct World {
     next_color_idx: usize,
     okey_timing: OkeyTiming,
     dev_dagitim: bool,
+    /// Yerel dev admin kapısı (`KAHVEHANE_DEV_ADMIN=1`, yalnız web modu): bot olmayan herkes admin.
+    dev_admin: bool,
     discord_not_in_instance_since: Option<Instant>,
     admin_discord_ids: HashSet<String>,
     blocked_discord_ids: HashSet<String>,
@@ -356,15 +403,24 @@ impl World {
             next_color_idx: 0,
             okey_timing,
             dev_dagitim,
+            dev_admin: false,
             discord_not_in_instance_since: None,
             admin_discord_ids: validated_admins,
             blocked_discord_ids: HashSet::new(),
         }
     }
 
+    /// Yerel dev admin kapısını açar/kapatır. Çağıran, kapıyı `dev_dagitim::dev_admin_etkin_mi` ile doğrulamalıdır.
+    pub fn set_dev_admin(&mut self, etkin: bool) {
+        self.dev_admin = etkin;
+    }
+
     /// Oyuncunun yönetici olup olmadığını yalnız sunucunun doğruladığı `discord_id` üzerinden denetler.
     /// Web modunda (`discord_id == None`) asla `true` dönmez.
     pub fn is_admin(&self, player_id: &str) -> bool {
+        if self.dev_admin {
+            return self.players.get(player_id).is_some_and(|p| !p.bot);
+        }
         if self.admin_discord_ids.is_empty() {
             return false;
         }
@@ -641,8 +697,88 @@ impl World {
         }
     }
 
+    fn has_real_players(&self) -> bool {
+        self.players.values().any(|p| !p.bot)
+    }
+
+    fn clear_all_bots(&mut self) {
+        let bot_ids: HashSet<String> = self
+            .players
+            .values()
+            .filter(|p| p.bot)
+            .map(|p| p.id.clone())
+            .collect();
+        if bot_ids.is_empty() {
+            return;
+        }
+        for pid in &bot_ids {
+            self.players.remove(pid);
+        }
+        for table in &mut self.tables {
+            for slot in &mut table.occupants {
+                if slot.as_ref().is_some_and(|pid| bot_ids.contains(pid)) {
+                    *slot = None;
+                }
+            }
+            if table
+                .yanci
+                .as_ref()
+                .is_some_and(|(_, pid)| bot_ids.contains(pid))
+            {
+                table.yanci = None;
+            }
+            table.bot_auto_start_at = None;
+            if table
+                .okey
+                .as_ref()
+                .is_some_and(|s| s.oyuncu_idleri.iter().any(|pid| bot_ids.contains(pid)))
+            {
+                table.okey = None;
+            }
+        }
+    }
+
+    fn next_unique_bot_name(&self) -> String {
+        let mut num = 1usize;
+        loop {
+            let candidate = format!("Bot {num}");
+            if !self.players.values().any(|p| p.name == candidate) {
+                return candidate;
+            }
+            num += 1;
+        }
+    }
+
+    fn is_table_ready_for_bot_auto_start(&self, masa: usize) -> bool {
+        let Some(table) = self.tables.get(masa) else {
+            return false;
+        };
+        if table.okey.is_some() {
+            return false;
+        }
+        if !table.occupants.iter().all(Option::is_some) {
+            return false;
+        }
+        table.occupants[0]
+            .as_deref()
+            .and_then(|pid| self.players.get(pid))
+            .is_some_and(|p| p.bot)
+    }
+
+    fn refresh_table_bot_auto_start(&mut self, masa: usize, now: Instant) {
+        if self.is_table_ready_for_bot_auto_start(masa) {
+            if let Some(table) = self.tables.get_mut(masa) {
+                if table.bot_auto_start_at.is_none() {
+                    table.bot_auto_start_at = Some(now + BOT_AUTO_START_DELAY);
+                }
+            }
+        } else if let Some(table) = self.tables.get_mut(masa) {
+            table.bot_auto_start_at = None;
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.players.is_empty()
+        !self.has_real_players()
     }
 
     pub fn has_discord_player(&self, discord_id: &str) -> bool {
@@ -685,7 +821,7 @@ impl World {
             None => resume_token.and_then(|tok| {
                 self.players
                     .values()
-                    .find(|p| p.resume_token == tok && p.discord_id.is_none())
+                    .find(|p| !p.bot && p.resume_token == tok && p.discord_id.is_none())
                     .map(|p| p.id.clone())
             }),
         };
@@ -864,6 +1000,8 @@ impl World {
             last_punch_at: None,
             last_tea_at: None,
             knockback_lock_until: None,
+            bot: false,
+            bot_state: None,
         };
         self.players.insert(client_id.clone(), player);
         if discord_id.is_some() {
@@ -1216,6 +1354,7 @@ impl World {
             return deliveries;
         }
 
+        self.refresh_table_bot_auto_start(masa, now);
         self.build_state_deliveries()
     }
 
@@ -1722,6 +1861,9 @@ impl World {
                 }
             }
         }
+        if !self.has_real_players() {
+            self.clear_all_bots();
+        }
         deliveries
     }
 
@@ -1776,10 +1918,23 @@ impl World {
                 .into_iter()
                 .collect();
         }
+        self.start_okey_table_inner(Some(player_id), masa, takimli, now)
+    }
+
+    fn start_okey_table_inner(
+        &mut self,
+        starter_id: Option<&str>,
+        masa: usize,
+        takimli: bool,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        if masa >= self.tables.len() {
+            return Vec::new();
+        }
         if let Some(session) = self.tables[masa].okey.as_ref() {
             if !session.oyun.bitti_mi() {
-                return self
-                    .make_okey_error(player_id, masa, "Oyun zaten devam ediyor.")
+                return starter_id
+                    .and_then(|pid| self.make_okey_error(pid, masa, "Oyun zaten devam ediyor."))
                     .into_iter()
                     .collect();
             }
@@ -1789,18 +1944,22 @@ impl World {
         let mut oyuncu_adlari_vec = Vec::with_capacity(OYUNCU_SAYISI);
         for seat_slot in &self.tables[masa].occupants {
             let Some(pid) = seat_slot.as_ref() else {
-                return self
-                    .make_okey_error(
-                        player_id,
-                        masa,
-                        "Oyunu başlatmak için 4 sandalye de dolu olmalıdır.",
-                    )
+                return starter_id
+                    .and_then(|spid| {
+                        self.make_okey_error(
+                            spid,
+                            masa,
+                            "Oyunu başlatmak için 4 sandalye de dolu olmalıdır.",
+                        )
+                    })
                     .into_iter()
                     .collect();
             };
             let Some(p) = self.players.get(pid) else {
-                return self
-                    .make_okey_error(player_id, masa, "Masadaki bir oyuncu bulunamadı.")
+                return starter_id
+                    .and_then(|spid| {
+                        self.make_okey_error(spid, masa, "Masadaki bir oyuncu bulunamadı.")
+                    })
                     .into_iter()
                     .collect();
             };
@@ -1853,6 +2012,7 @@ impl World {
             .as_ref()
             .and_then(|(_, pid)| self.yanci_kimligi(pid));
         self.tables[masa].yanci_olmuslar = mevcut_yanci.into_iter().collect();
+        self.tables[masa].bot_auto_start_at = None;
         self.tables[masa].okey = Some(OkeySession {
             el_no: 1,
             oyun,
@@ -1881,6 +2041,15 @@ impl World {
         hamle: Hamle,
         now: Instant,
     ) -> Vec<Delivery> {
+        self.handle_okey_hamle_checked(player_id, hamle, now).1
+    }
+
+    fn handle_okey_hamle_checked(
+        &mut self,
+        player_id: &str,
+        hamle: Hamle,
+        now: Instant,
+    ) -> (bool, Vec<Delivery>) {
         let Some(masa) = self.okey_table_of(player_id) else {
             let (err_masa, is_yanci) = self
                 .players
@@ -1899,10 +2068,12 @@ impl World {
             } else {
                 "Aktif bir 101 Okey oyunu yok."
             };
-            return self
-                .make_okey_error(player_id, err_masa, msg)
-                .into_iter()
-                .collect();
+            return (
+                false,
+                self.make_okey_error(player_id, err_masa, msg)
+                    .into_iter()
+                    .collect(),
+            );
         };
 
         let timing = self.okey_timing;
@@ -1992,13 +2163,18 @@ impl World {
         })();
 
         if let Err(msg) = apply_res {
-            return self
-                .make_okey_error(player_id, masa, &msg)
-                .into_iter()
-                .collect();
+            return (
+                false,
+                self.make_okey_error(player_id, masa, &msg)
+                    .into_iter()
+                    .collect(),
+            );
         }
 
-        self.build_okey_post_move_deliveries(masa, hand_ended, game_finished, now)
+        (
+            true,
+            self.build_okey_post_move_deliveries(masa, hand_ended, game_finished, now),
+        )
     }
 
     /// Oyuncunun kendi ıstakasındaki bir taşı ters çevirmesi / geri çevirmesi (yüzü kapalı).
@@ -2324,6 +2500,332 @@ impl World {
         }
     }
 
+    /// Sunucu içi botların zamanlayıcılarını ilerletir (otomatik başlatma, el sonu hazır, tur hamlesi).
+    /// `tick_okey`'den önce çağrılmalıdır; tick başına bot başına en çok bir eylem üretir.
+    pub fn bot_tick(&mut self, now: Instant) -> Vec<Delivery> {
+        if !self.has_real_players() {
+            self.clear_all_bots();
+            return Vec::new();
+        }
+
+        let mut deliveries = Vec::new();
+        let table_count = self.tables.len();
+
+        // 1) Koltuk 0 bot olan ve 4 koltuğu dolu ama oyunu başlamamış masaları ~3 sn sonra başlat
+        for masa in 0..table_count {
+            if self.is_table_ready_for_bot_auto_start(masa) {
+                let start_at = match self.tables[masa].bot_auto_start_at {
+                    Some(ts) => ts,
+                    None => {
+                        let ts = now + BOT_AUTO_START_DELAY;
+                        self.tables[masa].bot_auto_start_at = Some(ts);
+                        ts
+                    }
+                };
+                if now >= start_at {
+                    self.tables[masa].bot_auto_start_at = None;
+                    deliveries.extend(self.start_okey_table_inner(None, masa, false, now));
+                }
+            } else {
+                self.tables[masa].bot_auto_start_at = None;
+            }
+        }
+
+        // 2) Aktif oyunlardaki botlar: tick başına bot başına en çok bir eylem
+        let mut acted_bots: HashSet<String> = HashSet::new();
+        let deadline_margin = BOT_DEADLINE_MARGIN.min(self.okey_timing.turn_base / 4);
+
+        for masa in 0..table_count {
+            // 2a) El sonu "Hazırım" bekleyen masadaki botlar (1-2 sn sonra otomatik hazır)
+            let hazir_candidates: Option<(u64, Vec<String>)> = self.tables[masa]
+                .okey
+                .as_ref()
+                .filter(|s| s.sonraki_el_bekliyor && !s.oyun.bitti_mi())
+                .map(|s| {
+                    let bots = (0..OYUNCU_SAYISI)
+                        .filter(|&seat| !s.hazir[seat] && !s.admin_kaldirdi[seat])
+                        .filter_map(|seat| {
+                            let pid = &s.oyuncu_idleri[seat];
+                            self.players
+                                .get(pid)
+                                .is_some_and(|p| p.bot)
+                                .then(|| pid.clone())
+                        })
+                        .collect();
+                    (s.el_no, bots)
+                });
+
+            if let Some((el_no, bots)) = hazir_candidates {
+                for bot_id in bots {
+                    if acted_bots.contains(&bot_id) {
+                        continue;
+                    }
+                    let ready_now = {
+                        let Some(player) = self.players.get_mut(&bot_id) else {
+                            continue;
+                        };
+                        let state = player.bot_state.get_or_insert_with(BotState::new);
+                        let desired = BotPhase::Hazir { masa, el_no };
+                        if state.phase != Some(desired) {
+                            let delay_ms = rand::thread_rng()
+                                .gen_range(BOT_HAZIR_MIN_MS..=BOT_HAZIR_MAX_MS);
+                            state.phase = Some(desired);
+                            state.next_action_at = Some(now + Duration::from_millis(delay_ms));
+                            state.reset_turn();
+                            false
+                        } else if state.next_action_at.is_some_and(|t| now >= t) {
+                            state.phase = None;
+                            state.next_action_at = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if ready_now {
+                        acted_bots.insert(bot_id.clone());
+                        deliveries.extend(self.handle_okey_hazir(&bot_id, Some(masa), now));
+                    }
+                }
+                continue;
+            }
+
+            // 2b) Devam eden elde sırası gelen bot (1-3 sn rastgele, süre dolmadan)
+            let active_bot: Option<(usize, String, u64, Option<Instant>)> = self.tables[masa]
+                .okey
+                .as_ref()
+                .filter(|s| !s.oyun.bitti_mi() && !s.sonraki_el_bekliyor && !s.el.bitti_mi())
+                .and_then(|s| {
+                    let seat = s.el.sira();
+                    if s.admin_kaldirdi[seat] {
+                        return None;
+                    }
+                    let pid = &s.oyuncu_idleri[seat];
+                    self.players
+                        .get(pid)
+                        .is_some_and(|p| p.bot)
+                        .then(|| (seat, pid.clone(), s.el.kimlik(), s.sira_bitis))
+                });
+
+            if let Some(session) = self.tables[masa].okey.as_ref() {
+                let active_seat = active_bot.as_ref().map(|(s, _, _, _)| *s);
+                for seat in 0..OYUNCU_SAYISI {
+                    if active_seat == Some(seat) {
+                        continue;
+                    }
+                    let pid = &session.oyuncu_idleri[seat];
+                    if let Some(player) = self.players.get_mut(pid) {
+                        if player.bot {
+                            if let Some(state) = player.bot_state.as_mut() {
+                                if !matches!(state.phase, Some(BotPhase::Hazir { .. })) {
+                                    state.phase = None;
+                                    state.next_action_at = None;
+                                    state.reset_turn();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some((seat, bot_id, el_kimlik, sira_bitis)) = active_bot else {
+                continue;
+            };
+            if acted_bots.contains(&bot_id) {
+                continue;
+            }
+
+            let urgent = sira_bitis.is_some_and(|dl| now + deadline_margin >= dl);
+            let should_act = {
+                let Some(player) = self.players.get_mut(&bot_id) else {
+                    continue;
+                };
+                let state = player.bot_state.get_or_insert_with(BotState::new);
+                if state.last_el_kimlik != Some(el_kimlik) {
+                    state.last_el_kimlik = Some(el_kimlik);
+                    state.reset_turn();
+                    state.phase = None;
+                    state.next_action_at = None;
+                }
+                let desired = BotPhase::Play { masa, el_kimlik };
+                if state.phase != Some(desired) {
+                    if urgent {
+                        state.phase = None;
+                        state.next_action_at = None;
+                        true
+                    } else {
+                        let delay_ms = rand::thread_rng()
+                            .gen_range(BOT_TURN_MIN_MS..=BOT_TURN_MAX_MS);
+                        let raw_target = now + Duration::from_millis(delay_ms);
+                        let clamped_target = sira_bitis
+                            .and_then(|dl| dl.checked_sub(deadline_margin))
+                            .map_or(raw_target, |safe_dl| raw_target.min(safe_dl));
+                        if now >= clamped_target {
+                            state.phase = None;
+                            state.next_action_at = None;
+                            true
+                        } else {
+                            state.phase = Some(desired);
+                            state.next_action_at = Some(clamped_target);
+                            false
+                        }
+                    }
+                } else if urgent || state.next_action_at.is_some_and(|t| now >= t) {
+                    state.phase = None;
+                    state.next_action_at = None;
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if !should_act {
+                continue;
+            }
+            acted_bots.insert(bot_id.clone());
+
+            let (tried_open, turn_melds, tried_melds) = {
+                let state = self
+                    .players
+                    .get(&bot_id)
+                    .and_then(|p| p.bot_state.as_ref());
+                match state {
+                    Some(st) => (st.tried_open, st.turn_melds, st.tried_melds.clone()),
+                    None => (false, 0, HashSet::new()),
+                }
+            };
+
+            let mut rng = rand::thread_rng();
+            let (karar, prev_hand_len) = {
+                let Some(session) = self.tables[masa].okey.as_ref() else {
+                    continue;
+                };
+                let prev_len = session.el.eller()[seat].len();
+                let k = crate::bot::sonraki_hamle_sec(
+                    &session.el,
+                    seat,
+                    tried_open,
+                    turn_melds,
+                    &tried_melds,
+                    &mut rng,
+                );
+                (k, prev_len)
+            };
+
+            let Some(karar) = karar else {
+                continue;
+            };
+
+            let (hamle, is_at, is_cek, is_isle) = match karar {
+                crate::bot::BotHamleKarari::Cek(h) => (h, false, true, false),
+                crate::bot::BotHamleKarari::Ac(h) => {
+                    if let Some(st) = self
+                        .players
+                        .get_mut(&bot_id)
+                        .and_then(|p| p.bot_state.as_mut())
+                    {
+                        st.tried_open = true;
+                    }
+                    (h, false, false, false)
+                }
+                crate::bot::BotHamleKarari::Isle {
+                    masa_dizi,
+                    tas,
+                    hamle,
+                } => {
+                    if let Some(st) = self
+                        .players
+                        .get_mut(&bot_id)
+                        .and_then(|p| p.bot_state.as_mut())
+                    {
+                        st.tried_melds.insert((masa_dizi, tas));
+                    }
+                    (hamle, false, false, true)
+                }
+                crate::bot::BotHamleKarari::At(h) => (h, true, false, false),
+            };
+
+            if is_cek {
+                if let Some(st) = self
+                    .players
+                    .get_mut(&bot_id)
+                    .and_then(|p| p.bot_state.as_mut())
+                {
+                    st.reset_turn();
+                }
+            }
+
+            let (ok, move_dels) = self.handle_okey_hamle_checked(&bot_id, hamle, now);
+            deliveries.extend(move_dels);
+
+            if ok {
+                if is_at {
+                    if let Some(st) = self
+                        .players
+                        .get_mut(&bot_id)
+                        .and_then(|p| p.bot_state.as_mut())
+                    {
+                        st.reset_turn();
+                    }
+                } else if is_isle {
+                    let new_hand_len = self.tables[masa]
+                        .okey
+                        .as_ref()
+                        .map_or(prev_hand_len, |s| s.el.eller()[seat].len());
+                    if new_hand_len < prev_hand_len {
+                        if let Some(st) = self
+                            .players
+                            .get_mut(&bot_id)
+                            .and_then(|p| p.bot_state.as_mut())
+                        {
+                            st.turn_melds = st.turn_melds.saturating_add(1);
+                        }
+                    }
+                }
+            } else {
+                // Geçersiz hamle güvenli geri dönüşü: el oynama aşamasındaysa rastgele geçerli taş at
+                if let Some(st) = self
+                    .players
+                    .get_mut(&bot_id)
+                    .and_then(|p| p.bot_state.as_mut())
+                {
+                    st.reset_turn();
+                }
+                let fallback_hamle = self.tables[masa].okey.as_ref().and_then(|s| {
+                    if s.oyun.bitti_mi()
+                        || s.sonraki_el_bekliyor
+                        || s.el.bitti_mi()
+                        || s.el.sira() != seat
+                    {
+                        return None;
+                    }
+                    match s.el.tur_asamasi() {
+                        okey_kural::TurAsamasi::Oynama => crate::bot::atilacak_tas_sec(
+                            &s.el.eller()[seat],
+                            s.el.masa_dizileri(),
+                            s.el.okey(),
+                            &mut rng,
+                        )
+                        .map(|tas| Hamle::At { tas })
+                        .or_else(|| crate::bot::guvenli_at_hamlesi(&s.el, seat, &mut rng)),
+                        okey_kural::TurAsamasi::Cekme => {
+                            if s.el.deste().is_empty() {
+                                Some(Hamle::SoldanAlma)
+                            } else {
+                                Some(Hamle::DestedenCek)
+                            }
+                        }
+                    }
+                });
+                if let Some(fb) = fallback_hamle {
+                    let (_, fb_dels) = self.handle_okey_hamle_checked(&bot_id, fb, now);
+                    deliveries.extend(fb_dels);
+                }
+            }
+        }
+
+        deliveries
+    }
+
     pub fn tick_okey(&mut self, now: Instant) -> Vec<Delivery> {
         let mut deliveries = Vec::new();
         let table_count = self.tables.len();
@@ -2570,6 +3072,10 @@ impl World {
                 }
             }
             out
+        } else if self.players.get(hedef_id).is_some_and(|p| p.bot) {
+            let mut out = self.remove_player(hedef_id);
+            out.extend(self.build_state_deliveries());
+            out
         } else {
             self.handle_stand(hedef_id, now)
         };
@@ -2703,8 +3209,16 @@ impl World {
             self.release_yanci(hedef_id, now);
         }
 
+        let mut removed_bot_left: Option<Delivery> = None;
         if old_pid != hedef_id {
-            if let Some(old_player) = self.players.get_mut(&old_pid) {
+            if self.players.get(&old_pid).is_some_and(|p| p.bot) {
+                self.players.remove(&old_pid);
+                let left_msg = LeftMsg {
+                    t: "left",
+                    id: &old_pid,
+                };
+                removed_bot_left = self.make_broadcast(&left_msg);
+            } else if let Some(old_player) = self.players.get_mut(&old_pid) {
                 if old_player.seat == Some((masa, koltuk)) {
                     old_player.seat = None;
                     old_player.discord_missing_since = None;
@@ -2732,7 +3246,11 @@ impl World {
             .as_ref()
             .is_some_and(|s| s.sonraki_el_bekliyor && !s.oyun.bitti_mi());
 
-        let mut deliveries = self.build_state_deliveries();
+        let mut deliveries = Vec::new();
+        if let Some(d) = removed_bot_left {
+            deliveries.push(d);
+        }
+        deliveries.extend(self.build_state_deliveries());
         deliveries.extend(self.build_okey_state_deliveries(masa, now));
         if is_waiting_next_hand {
             if let Some(d) = self.build_okey_el_sonu_broadcast(masa) {
@@ -2754,6 +3272,148 @@ impl World {
             return Vec::new();
         }
         self.abort_okey_table_inner(masa, "admin", 0, false, Some("Yönetici"), now)
+    }
+
+    /// Admin yetkisi #5: belirtilen masadaki boş koltuklara en fazla `adet` sunucu içi bot ekler.
+    /// Aktif oyun varsa eklemez; dolu masaya fazla bot eklemez; `MAX_PLAYERS` sınırına uyar.
+    /// Admin olmayandan gelirse sessizce yok sayılır.
+    pub fn handle_admin_bot_ekle(
+        &mut self,
+        admin_id: &str,
+        masa: usize,
+        adet: usize,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        if !self.is_admin(admin_id) || masa >= self.tables.len() || adet == 0 {
+            return Vec::new();
+        }
+        if self.tables[masa]
+            .okey
+            .as_ref()
+            .is_some_and(|s| !s.oyun.bitti_mi())
+        {
+            return self
+                .make_okey_error(admin_id, masa, "Aktif oyun varken masaya bot eklenemez.")
+                .into_iter()
+                .collect();
+        }
+
+        let empty_seats: Vec<usize> = (0..SEATS_PER_TABLE)
+            .filter(|&s| self.tables[masa].occupants[s].is_none())
+            .collect();
+        if empty_seats.is_empty() {
+            return Vec::new();
+        }
+
+        let to_add = adet.min(empty_seats.len());
+        let mut deliveries = Vec::new();
+        let mut added = 0usize;
+
+        for seat_idx in empty_seats.into_iter().take(to_add) {
+            while self.players.len() >= MAX_PLAYERS {
+                let Some(oldest_id) = self.oldest_away_id() else {
+                    break;
+                };
+                deliveries.extend(self.remove_player(&oldest_id));
+            }
+            if self.players.len() >= MAX_PLAYERS {
+                break;
+            }
+
+            let (_, bot_id) = self.next_client_id();
+            if self.players.contains_key(&bot_id) {
+                break;
+            }
+            let name = self.next_unique_bot_name();
+            let color = COLOR_PALETTE[self.next_color_idx % COLOR_PALETTE.len()];
+            self.next_color_idx = self.next_color_idx.wrapping_add(1);
+            let seat_def = self.tables[masa].seats[seat_idx];
+
+            let bot_player = Player {
+                id: bot_id.clone(),
+                discord_id: None,
+                avatar: None,
+                tx: None,
+                conn_id: None,
+                kick_tx: None,
+                resume_token: String::new(),
+                disconnected_at: None,
+                discord_missing_since: None,
+                name,
+                color,
+                x: seat_def.x,
+                z: seat_def.z,
+                ry: seat_def.ry,
+                anim: "sit",
+                tea_given: 0,
+                seat: Some((masa, seat_idx)),
+                salon: None,
+                yanci: None,
+                last_move_at: now,
+                last_punch_at: None,
+                last_tea_at: None,
+                knockback_lock_until: None,
+                bot: true,
+                bot_state: Some(BotState::new()),
+            };
+
+            self.players.insert(bot_id.clone(), bot_player);
+            self.tables[masa].occupants[seat_idx] = Some(bot_id);
+            added += 1;
+        }
+
+        if added == 0 {
+            if let Some(err) = self.make_okey_error(admin_id, masa, "Oda dolu; bot eklenemedi.") {
+                deliveries.push(err);
+            }
+            return deliveries;
+        }
+
+        self.refresh_table_bot_auto_start(masa, now);
+        deliveries.extend(self.build_state_deliveries());
+        deliveries
+    }
+
+    /// Admin yetkisi #6: aktif oyun yokken belirtilen masadaki tüm botları kaldırır.
+    /// Admin olmayandan gelirse sessizce yok sayılır.
+    pub fn handle_admin_bot_kaldir(
+        &mut self,
+        admin_id: &str,
+        masa: usize,
+        _now: Instant,
+    ) -> Vec<Delivery> {
+        if !self.is_admin(admin_id) || masa >= self.tables.len() {
+            return Vec::new();
+        }
+        if self.tables[masa]
+            .okey
+            .as_ref()
+            .is_some_and(|s| !s.oyun.bitti_mi())
+        {
+            return self
+                .make_okey_error(admin_id, masa, "Aktif oyun varken botlar kaldırılamaz.")
+                .into_iter()
+                .collect();
+        }
+
+        let bot_ids: Vec<String> = self.tables[masa]
+            .occupants
+            .iter()
+            .filter_map(|slot| slot.as_ref())
+            .filter(|pid| self.players.get(*pid).is_some_and(|p| p.bot))
+            .cloned()
+            .collect();
+        if bot_ids.is_empty() {
+            return Vec::new();
+        }
+
+        self.tables[masa].bot_auto_start_at = None;
+        let mut deliveries = Vec::new();
+        for bot_id in bot_ids {
+            deliveries.extend(self.remove_player(&bot_id));
+        }
+        deliveries.extend(self.build_state_deliveries());
+        deliveries
     }
 
     fn abort_okey_table(
@@ -2805,15 +3465,22 @@ impl World {
             deliveries.push(d);
         }
 
-        // 2) Masadaki herkes otomatik kalkar (mevcut kalkma akışı)
+        // 2) Masadaki herkes otomatik kalkar (mevcut kalkma akışı); botlar odadan kaldırılır
         let mut stood_up_txs = Vec::with_capacity(SEATS_PER_TABLE);
+        let mut bot_ids_to_remove: Vec<String> = Vec::new();
         let seats_copy = self.tables[masa].seats;
+        self.tables[masa].bot_auto_start_at = None;
         for seat_idx in 0..SEATS_PER_TABLE {
             let occupant_id = self.tables[masa].occupants[seat_idx].take();
             let Some(pid) = occupant_id else {
                 continue;
             };
             if let Some(player) = self.players.get_mut(&pid) {
+                if player.bot {
+                    player.seat = None;
+                    bot_ids_to_remove.push(pid);
+                    continue;
+                }
                 player.discord_missing_since = None;
                 if player.seat == Some((masa, seat_idx)) {
                     let seat_def = seats_copy[seat_idx];
@@ -2827,6 +3494,22 @@ impl World {
                     if let Some(tx) = player.tx.as_ref() {
                         stood_up_txs.push(tx.clone());
                     }
+                }
+            }
+        }
+        for pid in &participant_ids {
+            if self.players.get(pid).is_some_and(|p| p.bot) && !bot_ids_to_remove.contains(pid) {
+                bot_ids_to_remove.push(pid.clone());
+            }
+        }
+        for bot_pid in bot_ids_to_remove {
+            if self.players.remove(&bot_pid).is_some() {
+                let left_msg = LeftMsg {
+                    t: "left",
+                    id: &bot_pid,
+                };
+                if let Some(d) = self.make_broadcast(&left_msg) {
+                    deliveries.push(d);
                 }
             }
         }
@@ -3393,6 +4076,7 @@ impl World {
                 salon: p.salon,
                 yanci: p.yanci.map(|(masa, koltuk)| SeatRef { masa, koltuk }),
                 away: p.disconnected_at.is_some(),
+                bot: p.bot,
                 avatar: p.avatar.clone(),
                 discord_id,
                 engelli,
@@ -3407,13 +4091,12 @@ impl World {
     }
 
     fn release_seat(&mut self, player_id: &str, masa: usize, seat_idx: usize) {
-        if let Some(slot) = self
-            .tables
-            .get_mut(masa)
-            .and_then(|t| t.occupants.get_mut(seat_idx))
-        {
-            if slot.as_deref() == Some(player_id) {
-                *slot = None;
+        if let Some(table) = self.tables.get_mut(masa) {
+            if let Some(slot) = table.occupants.get_mut(seat_idx) {
+                if slot.as_deref() == Some(player_id) {
+                    *slot = None;
+                    table.bot_auto_start_at = None;
+                }
             }
         }
     }
@@ -6596,6 +7279,51 @@ mod tests {
         (pid, rx, kick_rx)
     }
 
+    #[test]
+    fn dev_admin_yalniz_acikken_web_oyuncusunu_admin_yapar_botu_asla() {
+        let t0 = Instant::now();
+        let join_web = |world: &mut World, name: &str| {
+            let (tx, rx) = mpsc::channel(64);
+            let (kick_tx, kick_rx) = oneshot::channel();
+            let cid = world.next_conn_id();
+            let (pid, dels) = world
+                .handle_join(cid, Some(name), None, None, None, tx, kick_tx, t0)
+                .expect("web katılımı");
+            dispatch_deliveries(dels);
+            (pid, rx, kick_rx)
+        };
+
+        // Kapalıyken (varsayılan) web oyuncusu admin değildir
+        let mut world = World::with_timing(OkeyTiming::default());
+        let (kapali_pid, _rx0, _k0) = join_web(&mut world, "Web0");
+        assert!(!world.is_admin(&kapali_pid));
+        assert!(!world.is_admin("olmayan-id"));
+
+        // Açıkken bot olmayan oyuncu admin sayılır ve state'te ben_admin gelir
+        world.set_dev_admin(true);
+        let (pid, mut rx, _k) = join_web(&mut world, "Web1");
+        assert!(world.is_admin(&pid));
+        assert!(!world.is_admin("olmayan-id"));
+        drain_json(&mut rx);
+        dispatch_deliveries(world.build_state_deliveries());
+        let msgs = drain_json(&mut rx);
+        let st = msgs.iter().rev().find(|m| m["t"] == "state").expect("state");
+        assert_eq!(st["ben_admin"], true);
+
+        // Admin komutu çalışır; eklenen botlar admin sayılmaz
+        dispatch_deliveries(world.handle_admin_bot_ekle(&pid, 0, 2, t0));
+        let bot_ids: Vec<String> = world
+            .players
+            .values()
+            .filter(|p| p.bot)
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(bot_ids.len(), 2);
+        for b in &bot_ids {
+            assert!(!world.is_admin(b));
+        }
+    }
+
     fn setup_discord_okey_game(
         admin_ids: &[&str],
         now: Instant,
@@ -7722,5 +8450,269 @@ mod tests {
         let expected_front_z = north_wall_box.z + north_wall_box.half_d + PLAYER_RADIUS;
         assert!((nx - 0.0).abs() < 1e-9);
         assert!((nz - expected_front_z).abs() < 1e-9);
+    }
+
+    #[test]
+    fn admin_olmayan_bot_ekleyemez_ve_kaldiramaz() {
+        let now = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, _arx, _ka) = join_discord(&mut world, "Yonetici", admin_did, now);
+        let (normal_pid, mut nrx, _kn) =
+            join_discord(&mut world, "Normal", "900000000000000002", now);
+        let (web_pid, mut wrx) = join_plain(&mut world, "WebKullanici", now);
+        drain_json(&mut nrx);
+        drain_json(&mut wrx);
+
+        for unauthorized in [&normal_pid, &web_pid] {
+            assert!(world
+                .handle_admin_bot_ekle(unauthorized, 0, 2, now)
+                .is_empty());
+            assert!(world
+                .handle_admin_bot_kaldir(unauthorized, 0, now)
+                .is_empty());
+        }
+        assert!(world.tables[0].occupants.iter().all(Option::is_none));
+        assert!(drain_json(&mut nrx).is_empty());
+        assert!(drain_json(&mut wrx).is_empty());
+
+        // Admin 1 bot ekledikten sonra admin olmayan kaldıramaz
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 0, 1, now));
+        assert_eq!(
+            world.tables[0].occupants.iter().filter(|o| o.is_some()).count(),
+            1
+        );
+        assert!(world
+            .handle_admin_bot_kaldir(&normal_pid, 0, now)
+            .is_empty());
+        assert!(world.handle_admin_bot_kaldir(&web_pid, 0, now).is_empty());
+        assert_eq!(
+            world.tables[0].occupants.iter().filter(|o| o.is_some()).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn dolu_masaya_fazla_bot_eklenmez_ve_aktif_oyunda_eklenmez() {
+        let now = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, mut admin_rx, _ka) = join_discord(&mut world, "Yonetici", admin_did, now);
+        let (p1_pid, _p1_rx, _k1) = join_discord(&mut world, "Oyuncu1", "900000000000000002", now);
+
+        // Koltuk 0'a admin, koltuk 1'e gerçek oyuncu otursun (2 boş koltuk kalır: 2 ve 3)
+        let s0 = world.tables[0].seats[0];
+        let s1 = world.tables[0].seats[1];
+        place(&mut world, &admin_pid, s0.stand_x, s0.stand_z);
+        place(&mut world, &p1_pid, s1.stand_x, s1.stand_z);
+        dispatch_deliveries(world.handle_sit_deliveries_at(&admin_pid, 0, 0, now));
+        dispatch_deliveries(world.handle_sit_deliveries_at(&p1_pid, 0, 1, now));
+        drain_json(&mut admin_rx);
+
+        // 3 bot istense bile yalnız 2 boş koltuğa eklenir
+        let add_dels = world.handle_admin_bot_ekle(&admin_pid, 0, 3, now);
+        assert!(!add_dels.is_empty());
+        dispatch_deliveries(add_dels);
+
+        assert!(world.tables[0].occupants.iter().all(Option::is_some));
+        let bot_ids: Vec<String> = world
+            .players
+            .values()
+            .filter(|p| p.bot)
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(bot_ids.len(), 2);
+        for bid in &bot_ids {
+            let b = &world.players[bid];
+            assert!(b.bot);
+            assert!(b.tx.is_none());
+            assert!(b.conn_id.is_none());
+            assert!(b.disconnected_at.is_none());
+            assert!(b.discord_id.is_none());
+            assert_eq!(b.anim, "sit");
+        }
+        let mut bot_names: Vec<String> = bot_ids
+            .iter()
+            .map(|id| world.players[id].name.clone())
+            .collect();
+        bot_names.sort();
+        assert_eq!(bot_names, vec!["Bot 1".to_owned(), "Bot 2".to_owned()]);
+
+        // State snapshot'ında bot bayrağı yalnız botlarda true
+        let msgs = drain_json(&mut admin_rx);
+        let state_msg = msgs
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "state")
+            .expect("state bekleniyordu");
+        let snap_players = state_msg["players"].as_array().expect("players");
+        for sp in snap_players {
+            let pid = sp["id"].as_str().unwrap();
+            if world.players[pid].bot {
+                assert_eq!(sp["bot"], true);
+            } else {
+                assert!(sp.get("bot").is_none());
+            }
+        }
+
+        // Dolu masaya ek bot eklenmez
+        assert!(world.handle_admin_bot_ekle(&admin_pid, 0, 1, now).is_empty());
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 2);
+
+        // Koltuk 0 gerçek oyuncu olduğu için bot_tick otomatik başlatmaz
+        assert!(world.bot_tick(now + Duration::from_secs(10)).is_empty());
+        assert!(world.tables[0].okey.is_none());
+
+        // Gerçek oyuncu (koltuk 0) oyunu başlatır
+        dispatch_deliveries(world.handle_okey_start(&admin_pid, 0, false, now));
+        assert!(world.tables[0].okey.is_some());
+        drain_json(&mut admin_rx);
+
+        // Aktif oyun varken bot eklenmez ve botlar kaldırılmaz
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 0, 1, now));
+        assert!(drain_json(&mut admin_rx).iter().any(|m| m["t"] == "okey_hata"));
+        dispatch_deliveries(world.handle_admin_bot_kaldir(&admin_pid, 0, now));
+        assert!(drain_json(&mut admin_rx).iter().any(|m| m["t"] == "okey_hata"));
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 2);
+
+        // Oyun bozulunca botlar kalkar; lobide eklenen botlar admin_bot_kaldir ile kaldırılır
+        dispatch_deliveries(world.handle_admin_boz(&admin_pid, 0, now));
+        assert!(world.tables[0].okey.is_none());
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 0);
+
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 1, 2, now));
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 2);
+        dispatch_deliveries(world.handle_admin_bot_kaldir(&admin_pid, 1, now));
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 0);
+        assert!(world.tables[1].occupants.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn dort_bot_masasi_otomatik_baslar_ve_zaman_asimi_panik_olmadan_oynar() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, mut admin_rx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+
+        // 4 bot (3 + 1) masa 0'a oturur; koltuk 0 bottur
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 0, 3, t0));
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 0, 1, t0));
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 4);
+        assert!(world.tables[0].occupants.iter().all(Option::is_some));
+
+        // 3 sn dolmadan oyun başlamaz
+        dispatch_deliveries(world.bot_tick(t0 + Duration::from_secs(2)));
+        assert!(world.tables[0].okey.is_none());
+
+        // Simüle edilmiş zamanı ilerlet: ~3 sn'de oyun başlar, en az bir el biter ve 2. el başlar
+        let mut t = t0 + Duration::from_secs(3);
+        let step = Duration::from_millis(200);
+        let mut game_started = false;
+        let mut hand_completed = false;
+        let mut second_hand_started = false;
+
+        for _ in 0..4000 {
+            let mut dels = world.bot_tick(t);
+            dels.extend(world.tick_okey(t));
+            dispatch_deliveries(dels);
+            drain_json(&mut admin_rx);
+
+            if let Some(session) = world.tables[0].okey.as_ref() {
+                game_started = true;
+                assert!(
+                    session.ardisik_zaman_asimi.iter().all(|&c| c == 0),
+                    "botlar zaman aşımı yememeli"
+                );
+                assert!(
+                    !session
+                        .el
+                        .cezalar()
+                        .iter()
+                        .any(|c| c.tur == okey_kural::CezaTuru::SureAsimi),
+                    "aktif elde SureAsimi cezası olmamalı"
+                );
+                for kayit in session.oyun.el_gecmisi() {
+                    assert!(
+                        !kayit
+                            .cezalar
+                            .iter()
+                            .any(|c| c.tur == okey_kural::CezaTuru::SureAsimi),
+                        "biten elde SureAsimi cezası olmamalı"
+                    );
+                }
+                // Kayıt altına alınmış el (oyuncu bitirmesi veya deste bitişi) tamamlanmış sayılır;
+                // `tamamlanan_el_sayisi` yalnız oyuncunun bitirdiği elleri sayar, deste bitişini saymaz.
+                if !session.oyun.el_gecmisi().is_empty() {
+                    hand_completed = true;
+                }
+
+                if session.el_no >= 2 || session.oyun.bitti_mi() {
+                    second_hand_started = true;
+                    break;
+                }
+            }
+            t += step;
+        }
+
+        assert!(game_started, "4 bot masası ~3 sn sonra otomatik başlamalı");
+        assert!(hand_completed, "en az bir el tamamlanmalı");
+        assert!(
+            second_hand_started,
+            "botlar el sonunda otomatik hazır olup sonraki eli başlatmalı"
+        );
+    }
+
+    #[test]
+    fn gercek_oyuncu_odadan_cikinca_botlar_temizlenir_ve_tx_none_panik_yok() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, mut admin_rx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 0, 3, t0));
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin_pid, 0, 1, t0));
+
+        let bot_id = world.tables[0].occupants[0].clone().expect("bot 0");
+        assert!(world.players[&bot_id].tx.is_none());
+
+        // tx None olan bota hata/yayın teslimatları paniklemez
+        assert!(world.make_okey_error(&bot_id, 0, "deneme").is_none());
+        dispatch_deliveries(world.bot_tick(t0 + Duration::from_secs(4)));
+        assert!(world.tables[0].okey.is_some());
+        dispatch_deliveries(world.build_state_deliveries());
+        drain_json(&mut admin_rx);
+
+        // Gerçek oyuncu kopup süresi dolunca (expire_disconnected -> remove_player) botlar temizlenir
+        let cid = world.players[&admin_pid].conn_id.expect("admin conn");
+        dispatch_deliveries(world.mark_disconnected(&admin_pid, cid, t0 + Duration::from_secs(5)));
+        // Henüz away penceresinde: gerçek oyuncu kaydı duruyor
+        assert!(!world.is_empty());
+
+        let t_expire = t0 + Duration::from_secs(5) + RESUME_GRACE;
+        dispatch_deliveries(world.expire_disconnected(t_expire));
+        assert!(world.is_empty());
+        assert!(world.players.is_empty());
+        assert!(world.tables[0].occupants.iter().all(Option::is_none));
+        assert!(world.tables[0].okey.is_none());
+
+        // Yalnız bot kaldığı bir senaryoda doğrudan remove_player da temizler
+        let (admin2, _rx2, _k2) = join_discord(&mut world, "Yonetici2", admin_did, t_expire);
+        dispatch_deliveries(world.handle_admin_bot_ekle(&admin2, 1, 2, t_expire));
+        assert_eq!(world.players.values().filter(|p| p.bot).count(), 2);
+        dispatch_deliveries(world.remove_player(&admin2));
+        assert!(world.is_empty());
+        assert!(world.players.is_empty());
+        assert!(world.tables[1].occupants.iter().all(Option::is_none));
     }
 }
