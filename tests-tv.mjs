@@ -457,16 +457,70 @@ ok(
   );
 }
 
-// --- 5e) Test C1 / C2 (Discord URL Mapping proxy) saf fonksiyonlar ---
+// --- 5e) Test C1 / C1s / C2 (Discord URL Mapping proxy) saf fonksiyonlar ---
+function throwsError(fn) {
+  try {
+    fn();
+    return false;
+  } catch (err) {
+    return err instanceof Error;
+  }
+}
+
 ok(
-  'proxy embed URL ve sabitleri doğru',
-  tvTest.buildProxyEmbedUrl() === '/.proxy/yt/embed/M7lc1UVf-VE?playsinline=1&autoplay=0&enablejsapi=0' &&
+  'videoId doğrulaması ve doğrudan/proxy embed URL üretimi sıkı çalışır (G-DÜŞÜK)',
+  tvTest.isValidSmokeVideoId('M7lc1UVf-VE') === true &&
+    tvTest.isValidSmokeVideoId('aB3_dE5-gH9') === true &&
+    tvTest.isValidSmokeVideoId('') === false &&
+    tvTest.isValidSmokeVideoId('   ') === false &&
+    tvTest.isValidSmokeVideoId('abc1234567') === false &&
+    tvTest.isValidSmokeVideoId('abc123456789') === false &&
+    tvTest.isValidSmokeVideoId('M7lc1UVf!VE') === false &&
+    tvTest.isValidSmokeVideoId('../evil/1234') === false &&
+    tvTest.isValidSmokeVideoId('M7lc1UVf-VE?x=1') === false &&
+    tvTest.isValidSmokeVideoId(null) === false &&
+    tvTest.buildDirectEmbedUrl() === 'https://www.youtube-nocookie.com/embed/M7lc1UVf-VE?playsinline=1&enablejsapi=1' &&
+    tvTest.buildProxyEmbedUrl() === '/.proxy/yt/embed/M7lc1UVf-VE?playsinline=1&autoplay=0&enablejsapi=0' &&
     tvTest.buildProxyEmbedUrl('aB3_dE5-gH9') === '/.proxy/yt/embed/aB3_dE5-gH9?playsinline=1&autoplay=0&enablejsapi=0' &&
-    tvTest.buildProxyEmbedUrl('   ') === '/.proxy/yt/embed/M7lc1UVf-VE?playsinline=1&autoplay=0&enablejsapi=0' &&
+    throwsError(() => tvTest.buildProxyEmbedUrl('   ')) &&
+    throwsError(() => tvTest.buildProxyEmbedUrl('../evil')) &&
+    throwsError(() => tvTest.buildDirectEmbedUrl('short')) &&
+    throwsError(() => tvTest.buildDirectEmbedUrl('M7lc1UVf-VE&x=1')) &&
+    tvTest.resolveProxyIframeApiUrl('https://123.discordsays.com') === 'https://123.discordsays.com/.proxy/ytw/iframe_api' &&
+    tvTest.resolveProxyIframeApiUrl('') === '/.proxy/ytw/iframe_api' &&
     tvTest.PROXY_IFRAME_API_URL === '/.proxy/ytw/iframe_api' &&
     tvTest.PROXY_IFRAME_WINDOW_MS === 12000 &&
     tvTest.PROXY_CSP_VIOLATION_LIMIT === 15 &&
-    tvTest.SMOKE_STATUS.PARTIAL === 'KISMEN'
+    tvTest.PROXY_SANDBOX_ATTR === 'allow-scripts allow-presentation' &&
+    !tvTest.PROXY_SANDBOX_ATTR.includes('allow-same-origin') &&
+    tvTest.SMOKE_STATUS.PARTIAL === 'KISMEN' &&
+    tvTest.SMOKE_STATUS.NOT_RUN === 'DENENMEDİ (YT önceden vardı)'
+);
+
+{
+  let invalidRejected = false;
+  try {
+    await tvTest.runTvSmokeTest({ videoId: '../bad-id' });
+  } catch (err) {
+    invalidRejected = err instanceof Error && err.message.includes('videoId');
+  }
+  ok('runTvSmokeTest geçersiz videoId ile testi çalıştırmaz, hata fırlatır', invalidRejected);
+}
+
+ok(
+  'isRelevantProxyCspViolation YouTube alan adlarını ve /.proxy/yt|ytw|ytimg|gstatic|gv yollarını ayırır (D-DÜŞÜK-5)',
+  tvTest.isRelevantProxyCspViolation({ directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/a/www-widgetapi.js' }) &&
+    tvTest.isRelevantProxyCspViolation({ directive: 'frame-src', blockedURI: 'https://123.discordsays.com/.proxy/yt/embed/M7lc1UVf-VE' }) &&
+    tvTest.isRelevantProxyCspViolation({ directive: 'script-src-elem', blockedURI: 'https://123.discordsays.com/.proxy/ytw/iframe_api' }) &&
+    tvTest.isRelevantProxyCspViolation({ directive: 'img-src', blockedURI: 'https://123.discordsays.com/.proxy/ytimg/vi/x/hq.jpg' }) &&
+    tvTest.isRelevantProxyCspViolation({ directive: 'script-src', blockedURI: 'https://123.discordsays.com/.proxy/gstatic/a.js' }) &&
+    tvTest.isRelevantProxyCspViolation({ directive: 'media-src', blockedURI: 'https://123.discordsays.com/.proxy/gv/videoplayback' }) &&
+    tvTest.isRelevantProxyCspViolation({ directive: 'script-src', blockedURI: '/.proxy/ytw/iframe_api' }) &&
+    !tvTest.isRelevantProxyCspViolation({ directive: 'connect-src', blockedURI: 'https://cdn.discordapp.com/avatars/1.png' }) &&
+    !tvTest.isRelevantProxyCspViolation({ directive: 'connect-src', blockedURI: 'https://123.discordsays.com/.proxy/other/api' }) &&
+    !tvTest.isRelevantProxyCspViolation({ directive: 'connect-src', blockedURI: 'https://123.discordsays.com/.proxy/ytx/foo' }) &&
+    !tvTest.isRelevantProxyCspViolation({ directive: 'style-src', blockedURI: 'inline' }) &&
+    !tvTest.isRelevantProxyCspViolation({ directive: 'img-src', blockedURI: '' })
 );
 
 ok(
@@ -549,11 +603,12 @@ ok(
       ytpSnap.hasVideo === true &&
       ytpSnap.docTitle === 'YouTube Embed' &&
       ytpSnap.hasYtpError === true &&
+      ytpSnap.isProxy404 === false &&
       ytpSnap.errorText.length === 120 &&
       ytpSnap.errorText.startsWith('Video oynatılamıyor: AAA')
   );
 
-  // extractInnerDocSnapshot: gizli .ytp-error atlanır, body içindeki script/style atlanarak görünür metin okunur
+  // extractInnerDocSnapshot: gizli .ytp-error atlanır, body içindeki script/style atlanarak görünür metin okunur ve 404 işaretlenir
   const docWithHiddenErrAndScript = {
     title: '404 Not Found',
     defaultView: {
@@ -576,10 +631,11 @@ ok(
   };
   const bodySnap = tvTest.extractInnerDocSnapshot(docWithHiddenErrAndScript);
   ok(
-    'extractInnerDocSnapshot gizli .ytp-error ve script/style düğümlerini atlayıp body metnini okur',
+    'extractInnerDocSnapshot gizli .ytp-error ve script/style düğümlerini atlayıp body metnini ve 404 bayrağını okur',
     bodySnap.accessible === true &&
       bodySnap.hasVideo === false &&
       bodySnap.hasYtpError === false &&
+      bodySnap.isProxy404 === true &&
       bodySnap.docTitle === '404 Not Found' &&
       bodySnap.errorText === '404 Mapping eksik',
     bodySnap.errorText
@@ -595,6 +651,20 @@ ok(
     hasVideo: true,
     hasYtpError: false,
     parentViolations: [],
+    innerViolations: [],
+  }) === 'GEÇTİ'
+);
+ok(
+  'Test C1: ilgisiz parent ihlali sonucu etkilemez -> GEÇTİ (D-DÜŞÜK-5)',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: true,
+    innerDocAccessible: true,
+    hasVideo: true,
+    hasYtpError: false,
+    parentViolations: [
+      { directive: 'connect-src', blockedURI: 'https://cdn.discordapp.com/avatars/1.png' },
+      { directive: 'style-src', blockedURI: 'inline' },
+    ],
     innerViolations: [],
   }) === 'GEÇTİ'
 );
@@ -617,12 +687,36 @@ ok(
   }) === 'KISMEN'
 );
 ok(
-  'Test C1: load + parent frame-src ihlali (sahte load) -> ENGELLENDİ',
+  'Test C1: load + parent frame-src ihlali (sahte load, proxy yolu) -> ENGELLENDİ',
   tvTest.classifyProxyIframeOutcome({
     loadFired: true,
     innerDocAccessible: false,
     parentViolations: [{ directive: 'frame-src', blockedURI: 'https://123.discordsays.com/.proxy/yt/embed/x' }],
   }) === 'ENGELLENDİ'
+);
+ok(
+  'Test C1: iç belgede 404/Not Found tespit edilirse -> ENGELLENDİ (D-DÜŞÜK-6)',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: true,
+    innerDocAccessible: true,
+    hasVideo: false,
+    docTitle: '404 Not Found',
+    errorText: '',
+  }) === 'ENGELLENDİ' &&
+    tvTest.classifyProxyIframeOutcome({
+      loadFired: true,
+      innerDocAccessible: true,
+      hasVideo: false,
+      docTitle: '',
+      errorText: 'Not Found',
+    }) === 'ENGELLENDİ' &&
+    tvTest.classifyProxyIframeOutcome({
+      loadFired: true,
+      innerDocAccessible: true,
+      hasVideo: true,
+      docTitle: '404 Error Explained - YouTube',
+      errorText: '',
+    }) === 'GEÇTİ'
 );
 ok(
   'Test C1: load gelmedi + ihlal yok + zaman aşımı -> ZAMAN AŞIMI',
@@ -638,28 +732,85 @@ ok(
   tvTest.classifyProxyIframeOutcome({ error: 'proxy iframe yükleme hatası' }) === 'ENGELLENDİ'
 );
 
-// Test C2 sınıflandırması
+// Test C1s (sandbox, üretim adayı) sınıflandırması (G-ORTA-1)
 ok(
-  'Test C2: load + window.YT + ihlalsiz -> GEÇTİ',
+  'Test C1s: load + ilgili parent ihlali yok -> GEÇTİ (ilgisiz ihlal sonucu etkilemez)',
+  tvTest.classifyProxySandboxOutcome({
+    loadFired: true,
+    parentViolations: [{ directive: 'connect-src', blockedURI: 'https://cdn.discordapp.com/a.png' }],
+  }) === 'GEÇTİ'
+);
+ok(
+  'Test C1s: load + ilgili proxy frame-src ihlali -> ENGELLENDİ',
+  tvTest.classifyProxySandboxOutcome({
+    loadFired: true,
+    parentViolations: [{ directive: 'frame-src', blockedURI: 'https://123.discordsays.com/.proxy/yt/embed/M7lc1UVf-VE' }],
+  }) === 'ENGELLENDİ'
+);
+ok(
+  'Test C1s: zaman aşımı + ilgili ihlal yok -> ZAMAN AŞIMI',
+  tvTest.classifyProxySandboxOutcome({
+    loadFired: false,
+    timedOut: true,
+    parentViolations: [],
+  }) === 'ZAMAN AŞIMI'
+);
+
+// Test C2 sınıflandırması (D-ORTA-1, D-ORTA-2, D-DÜŞÜK-5)
+ok(
+  'Test C2: load + YT.Player (widgetapi) + ihlalsiz -> GEÇTİ',
   tvTest.classifyProxyScriptOutcome({
     scriptLoaded: true,
     hasYT: true,
+    hasYTPlayer: true,
+    hadYtBefore: false,
     violations: [],
   }) === 'GEÇTİ'
 );
 ok(
-  'Test C2: load + window.YT + iç player CSP ihlali -> KISMEN',
+  'Test C2: load + yalnız stub YT (YT.Player yok) -> KISMEN (D-ORTA-2)',
   tvTest.classifyProxyScriptOutcome({
     scriptLoaded: true,
     hasYT: true,
+    hasYTPlayer: false,
+    hadYtBefore: false,
+    violations: [],
+  }) === 'KISMEN'
+);
+ok(
+  'Test C2: hadYtBefore true iken GEÇTİ vermez -> DENENMEDİ (YT önceden vardı) (D-ORTA-1)',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: true,
+    hasYT: true,
+    hasYTPlayer: true,
+    hadYtBefore: true,
+    violations: [],
+  }) === 'DENENMEDİ (YT önceden vardı)'
+);
+ok(
+  'Test C2: load + YT.Player + iç player CSP ihlali -> KISMEN',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: true,
+    hasYT: true,
+    hasYTPlayer: true,
     violations: [{ directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/abc/www-widgetapi.js' }],
   }) === 'KISMEN'
 );
 ok(
-  'Test C2: load + window.YT yok -> KISMEN',
+  'Test C2: load + YT.Player + ilgisiz CSP ihlali -> GEÇTİ (D-DÜŞÜK-5)',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: true,
+    hasYT: true,
+    hasYTPlayer: true,
+    violations: [{ directive: 'connect-src', blockedURI: 'https://cdn.discordapp.com/avatars/1.png' }],
+  }) === 'GEÇTİ'
+);
+ok(
+  'Test C2: load + YT yok -> KISMEN',
   tvTest.classifyProxyScriptOutcome({
     scriptLoaded: true,
     hasYT: false,
+    hasYTPlayer: false,
     violations: [],
   }) === 'KISMEN'
 );
@@ -669,6 +820,7 @@ ok(
     scriptLoaded: false,
     scriptError: true,
     hasYT: false,
+    hasYTPlayer: false,
     violations: [],
   }) === 'ENGELLENDİ'
 );
@@ -681,7 +833,7 @@ ok(
   }) === 'ZAMAN AŞIMI'
 );
 
-// Rapor biçimleme (Test A/B + C1/C2 + 404 notu)
+// Rapor biçimleme (Test A/B + C1/C1s/C2 + 404 notu + diğer ihlaller + iç ihlal notu)
 {
   const fullReport = tvTest.formatSmokeReport({
     videoId: VALID_ID,
@@ -707,38 +859,71 @@ ok(
       docTitle: 'YouTube',
       errorText: 'An error occurred',
       hasYtpError: true,
-      parentViolations: [],
+      parentViolations: [
+        { directive: 'connect-src', blockedURI: 'https://cdn.discordapp.com/avatars/1.png' },
+      ],
       innerViolations: [
         { directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/abc/base.js' },
         { directive: 'img-src', blockedURI: 'https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg' },
       ],
     },
+    testC1s: {
+      durationMs: 850,
+      loadFired: true,
+      loadDurationMs: 320,
+      sandboxed: true,
+      parentViolations: [],
+    },
     testC2: {
-      status: 'KISMEN',
       durationMs: 1650,
       scriptLoaded: true,
       scriptError: false,
       hasYT: true,
+      hasYTPlayer: false,
       hadYtBefore: false,
       violations: [
         { directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/abc/www-widgetapi.js' },
+        { directive: 'style-src', blockedURI: 'inline' },
       ],
     },
   });
   ok(
-    'tam smoke raporu Test C1, Test C2 ayrıntılarını ve 404 mapping notunu içerir',
-    fullReport.includes('Test C1 (proxy iframe): KISMEN') &&
+    'tam smoke raporu C1 (izolasyonsuz teşhis), C1s (sandbox, üretim adayı), C2, diğer ihlaller ve notları içerir',
+    fullReport.includes('Test C1 (izolasyonsuz teşhis): KISMEN') &&
       fullReport.includes('load: evet (410 ms)') &&
       fullReport.includes('parent CSP: yok') &&
       fullReport.includes('iç CSP: script-src-elem (www.youtube.com); img-src (i.ytimg.com)') &&
+      fullReport.includes('iç ihlaller yalnız load sonrası') &&
       fullReport.includes('video: yok') &&
       fullReport.includes('başlık: YouTube') &&
       fullReport.includes('hata(.ytp-error): An error occurred') &&
+      fullReport.includes('diğer ihlaller (C1): connect-src (cdn.discordapp.com)') &&
+      fullReport.includes('Test C1s (sandbox, üretim adayı): GEÇTİ') &&
+      fullReport.includes('iç belge erişilemez (beklenen)') &&
       fullReport.includes('Test C2 (proxy betik): KISMEN') &&
-      fullReport.includes('window.YT: var') &&
+      fullReport.includes('YT: var (yalnız stub)') &&
+      fullReport.includes('widgetapi gelmedi') &&
       fullReport.includes('CSP: script-src-elem (www.youtube.com)') &&
+      fullReport.includes('diğer ihlaller (C2): style-src (inline)') &&
       fullReport.includes('Mapping eksikse 404 görülebilir'),
     fullReport.replace(/\n/g, ' | ')
+  );
+
+  const c1404Line = tvTest.formatProxyIframeLine({
+    loadFired: true,
+    durationMs: 500,
+    innerDocAccessible: true,
+    hasVideo: false,
+    docTitle: '404 Not Found',
+    errorText: 'Not Found',
+    parentViolations: [],
+    innerViolations: [],
+  });
+  ok(
+    'C1 404/Not Found raporda ENGELLENDİ ve mapping/proxy 404 yazar (D-DÜŞÜK-6)',
+    c1404Line.includes('Test C1 (izolasyonsuz teşhis): ENGELLENDİ') &&
+      c1404Line.includes('mapping/proxy 404'),
+    c1404Line
   );
 
   const inaccessibleLine = tvTest.formatProxyIframeLine({
@@ -750,19 +935,70 @@ ok(
   });
   ok(
     'C1 iç belge erişilemezse "iç belge erişilemedi" yazar',
-    inaccessibleLine.includes('Test C1 (proxy iframe): KISMEN') &&
+    inaccessibleLine.includes('Test C1 (izolasyonsuz teşhis): KISMEN') &&
       inaccessibleLine.includes('iç belge erişilemedi'),
     inaccessibleLine
   );
 
+  const stubC2Line = tvTest.formatProxyScriptLine({
+    durationMs: 1550,
+    scriptLoaded: true,
+    hasYT: true,
+    hasYTPlayer: false,
+    hadYtBefore: false,
+    violations: [],
+  });
+  ok(
+    'C2 yalnız stub YT raporda KISMEN ve widgetapi gelmedi yazar (D-ORTA-2)',
+    stubC2Line.includes('Test C2 (proxy betik): KISMEN') &&
+      stubC2Line.includes('widgetapi gelmedi'),
+    stubC2Line
+  );
+
+  const preYtC2Line = tvTest.formatProxyScriptLine({
+    durationMs: 10,
+    scriptLoaded: false,
+    hasYT: true,
+    hasYTPlayer: true,
+    hadYtBefore: true,
+    violations: [],
+  });
+  ok(
+    'C2 hadYtBefore raporda DENENMEDİ (YT önceden vardı) yazar (D-ORTA-1)',
+    preYtC2Line.includes('Test C2 (proxy betik): DENENMEDİ (YT önceden vardı)'),
+    preYtC2Line
+  );
+
   const noDomRes = await tvTest.runTvSmokeTest();
   ok(
-    'DOM olmadan runTvSmokeTest C1/C2 dahil güvenli yedek rapor döner',
+    'DOM olmadan runTvSmokeTest C1/C1s/C2 dahil güvenli yedek rapor döner',
     noDomRes.testC1.status === 'ENGELLENDİ' &&
+      noDomRes.testC1s.status === 'ENGELLENDİ' &&
       noDomRes.testC2.status === 'ENGELLENDİ' &&
-      noDomRes.reportText.includes('Test C1 (proxy iframe): ENGELLENDİ') &&
+      noDomRes.reportText.includes('Test C1 (izolasyonsuz teşhis): ENGELLENDİ') &&
+      noDomRes.reportText.includes('Test C1s (sandbox, üretim adayı): ENGELLENDİ') &&
       noDomRes.reportText.includes('Test C2 (proxy betik): ENGELLENDİ') &&
       noDomRes.reportText.includes('Mapping eksikse 404 görülebilir')
+  );
+
+  // Statik güvenlik kontrolü: tv-test.js içinde innerHTML yok ve runTestC2 ana pencere global'lerine dokunmuyor
+  const tvTestSrc = fs.readFileSync(path.join(ROOT, 'client/src/tv-test.js'), 'utf8');
+  const tvTestCodeOnly = tvTestSrc.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+  const c2Start = tvTestSrc.indexOf('function runTestC2(');
+  const c2End = tvTestSrc.indexOf('export async function runTvSmokeTest(');
+  const c2Src = c2Start >= 0 && c2End > c2Start ? tvTestSrc.slice(c2Start, c2End) : '';
+  ok(
+    'tv-test.js innerHTML kullanmaz ve runTestC2 izole iframe içinde çalışıp ana pencere global lerine dokunmaz',
+    !tvTestCodeOnly.includes('innerHTML') &&
+      !tvTestCodeOnly.includes('/ 2') &&
+      c2Src.includes("document.createElement('iframe')") &&
+      c2Src.includes('iframeDoc.createElement(\'script\')') &&
+      c2Src.includes('iframeDoc.addEventListener(\'securitypolicyviolation\'') &&
+      c2Src.indexOf('iframeDoc.addEventListener(\'securitypolicyviolation\'') <
+        c2Src.indexOf('targetParent.appendChild(scriptEl)') &&
+      !c2Src.includes('window.YT') &&
+      !c2Src.includes('window.onYTReady') &&
+      !c2Src.includes('window.onYouTubeIframeAPIReady')
   );
 }
 
