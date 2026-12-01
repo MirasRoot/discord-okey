@@ -28,6 +28,23 @@ pub fn from_env(web_mode: bool, discord_etkin: bool) -> bool {
     etkin_mi(val.as_deref(), web_mode, discord_etkin)
 }
 
+/// Yalnız yerel geliştirme için: web modundaki her (bot olmayan) oyuncuyu admin sayar.
+pub const DEV_ADMIN_ENV: &str = "KAHVEHANE_DEV_ADMIN";
+
+/// Yalnız `web_mode == true`, `discord_etkin == false` ve env tam `"1"` iken `true` döner.
+pub fn dev_admin_etkin_mi(env_degeri: Option<&str>, web_mode: bool, discord_etkin: bool) -> bool {
+    if !web_mode || discord_etkin {
+        return false;
+    }
+    env_degeri == Some("1")
+}
+
+/// Ortam değişkeni ve sunucu moduna göre yerel dev admin kapısını okur.
+pub fn dev_admin_from_env(web_mode: bool, discord_etkin: bool) -> bool {
+    let val = std::env::var(DEV_ADMIN_ENV).ok();
+    dev_admin_etkin_mi(val.as_deref(), web_mode, discord_etkin)
+}
+
 struct Havuz {
     taslar: Vec<FizikselTas>,
 }
@@ -441,6 +458,31 @@ mod tests {
         assert_eq!(yeni_el.eller()[3].len(), 22);
         assert_eq!(yeni_el.eller()[0].len(), 21);
         assert_eq!(yeni_el.deste().len(), 20);
+    }
+
+    #[tokio::test]
+    async fn dev_admin_kapisi_yalniz_web_modu_discord_kapali_ve_env_tam_1() {
+        assert!(dev_admin_etkin_mi(Some("1"), true, false));
+        assert!(!dev_admin_etkin_mi(Some("1"), false, false));
+        assert!(!dev_admin_etkin_mi(Some("1"), true, true));
+        assert!(!dev_admin_etkin_mi(Some("1"), false, true));
+        assert!(!dev_admin_etkin_mi(None, true, false));
+        assert!(!dev_admin_etkin_mi(Some("0"), true, false));
+        assert!(!dev_admin_etkin_mi(Some("true"), true, false));
+        assert!(!dev_admin_etkin_mi(Some(" 1 "), true, false));
+        assert!(!dev_admin_etkin_mi(Some(""), true, false));
+
+        let _lock = env_lock().lock().await;
+        {
+            let _g = EnvGuard::set(&[(DEV_ADMIN_ENV, None)]);
+            assert!(!dev_admin_from_env(true, false));
+        }
+        {
+            let _g = EnvGuard::set(&[(DEV_ADMIN_ENV, Some("1"))]);
+            assert!(dev_admin_from_env(true, false));
+            assert!(!dev_admin_from_env(false, false));
+            assert!(!dev_admin_from_env(true, true));
+        }
     }
 
     #[tokio::test]
