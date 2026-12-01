@@ -1,6 +1,8 @@
 // Yönetici paneli (yalnız sunucu state yayınında `ben_admin === true` gelirse görünür).
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent ile yazılır.
 
+import { createAdminTvTestSection } from './tv-test.js';
+
 const ADMIN_STYLE_ID = 'kahvehane-admin-styles';
 
 function ensureAdminStyles() {
@@ -192,6 +194,60 @@ function ensureAdminStyles() {
       font-style: italic;
       padding: 2px 4px;
     }
+    .admin-dynamic-body,
+    .admin-tv-section {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .admin-tv-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .admin-tv-output {
+      margin: 2px 0 0;
+      padding: 8px 9px;
+      border-radius: 6px;
+      background: rgba(14, 8, 5, 0.85);
+      border: 1px solid rgba(201, 162, 74, 0.28);
+      color: var(--kh-cream, #fbf1dc);
+      font-family: Consolas, 'Cascadia Mono', monospace;
+      font-size: 0.72rem;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+    .admin-tv-output.hidden,
+    .admin-tv-fallback-wrap.hidden {
+      display: none;
+    }
+    .admin-tv-fallback-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .admin-tv-fallback {
+      width: 100%;
+      padding: 7px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--kh-brass, #c9a24a);
+      background: rgba(12, 7, 4, 0.94);
+      color: var(--kh-brass-hi, #f0d78c);
+      font-family: Consolas, 'Cascadia Mono', monospace;
+      font-size: 0.72rem;
+      line-height: 1.4;
+      resize: vertical;
+      user-select: text;
+    }
+    .admin-tv-fallback:focus-visible {
+      outline: 2px solid var(--kh-cini-hi, #5fb3e6);
+      outline-offset: 1px;
+    }
     @media (max-width: 899px) {
       .admin-section {
         flex: 0 0 auto;
@@ -256,16 +312,40 @@ export function createAdminPanel({
   let lastSig = '';
   let headerEl = null;
   let bodyEl = null;
+  let dynamicBodyEl = null;
+  let tvTestWidget = null;
   const selectedCandidates = new Map();
   const selectedBotCounts = new Map();
 
+  function disposeTvTestWidget() {
+    if (tvTestWidget) {
+      tvTestWidget.dispose();
+      tvTestWidget = null;
+    }
+  }
+
   function ensureShell() {
-    if (headerEl && bodyEl && root.contains(headerEl) && root.contains(bodyEl)) return;
+    if (
+      headerEl &&
+      bodyEl &&
+      dynamicBodyEl &&
+      tvTestWidget &&
+      root.contains(headerEl) &&
+      root.contains(bodyEl)
+    ) {
+      return;
+    }
+    disposeTvTestWidget();
     headerEl = document.createElement('div');
     headerEl.className = 'okey-modal-title admin-title';
     headerEl.textContent = 'Yönetici Paneli (F9)';
     bodyEl = document.createElement('div');
     bodyEl.className = 'admin-body';
+    dynamicBodyEl = document.createElement('div');
+    dynamicBodyEl.className = 'admin-dynamic-body';
+    tvTestWidget = createAdminTvTestSection();
+    bodyEl.appendChild(dynamicBodyEl);
+    bodyEl.appendChild(tvTestWidget.element);
     root.replaceChildren(headerEl, bodyEl);
   }
 
@@ -279,8 +359,10 @@ export function createAdminPanel({
     adminEnabled = enabled;
     if (!adminEnabled) {
       lastSig = '';
+      disposeTvTestWidget();
       headerEl = null;
       bodyEl = null;
+      dynamicBodyEl = null;
       selectedCandidates.clear();
       selectedBotCounts.clear();
       clearFocus();
@@ -294,9 +376,11 @@ export function createAdminPanel({
   function sync() {
     if (!adminEnabled) {
       clearFocus();
+      disposeTvTestWidget();
       if (root.childNodes.length > 0) root.replaceChildren();
       headerEl = null;
       bodyEl = null;
+      dynamicBodyEl = null;
       root.classList.add('hidden');
       lastSig = '';
       selectedCandidates.clear();
@@ -669,9 +753,10 @@ export function createAdminPanel({
     const hadFocus =
       typeof document !== 'undefined' &&
       document.activeElement &&
-      root.contains(document.activeElement);
+      dynamicBodyEl &&
+      dynamicBodyEl.contains(document.activeElement);
 
-    bodyEl.replaceChildren(frag);
+    dynamicBodyEl.replaceChildren(frag);
     bodyEl.scrollTop = prevScrollTop;
 
     if (hadFocus && typeof document !== 'undefined' && !root.contains(document.activeElement)) {
