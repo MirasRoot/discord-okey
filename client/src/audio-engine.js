@@ -6,7 +6,7 @@ const SHOW_FADE_SEC = 0.3;
 
 const volumes = {
   master: 0.8,
-  music: 0.35,
+  music: 0.25,
   sfx: 0.8,
 };
 
