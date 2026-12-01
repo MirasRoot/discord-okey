@@ -1827,7 +1827,7 @@ function updateInteractions(me) {
   if (me.salon !== null) {
     if (isAdmin && tvController && isPlayerOnTvSofa(me)) {
       ui.setHint(
-        tvController.isOn() ? 'E / Tıkla: TV İzle  ·  Q: Kalk' : 'E / Tıkla: TV Aç  ·  Q: Kalk',
+        tvController.isOn() ? 'E: TV İzle  ·  Q: Kalk' : 'E: TV Aç  ·  Q: Kalk',
         false
       );
     } else {
