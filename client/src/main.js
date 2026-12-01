@@ -167,6 +167,7 @@ function initSceneWithRetry() {
 
 const sceneBoot = initSceneWithRetry();
 const { scene, camera, renderer, world, perf, teaFlights, targetHighlight } = sceneBoot;
+let efektlerHataLog = false;
 const efektler = createEfektler(); // ayak/yumruk/çay/sandalye sesleri (efektler.js)
 let lastViewportW = sceneBoot.lastViewportW;
 let lastViewportH = sceneBoot.lastViewportH;
@@ -1374,6 +1375,9 @@ function handleServerMessage(msg) {
     if (attacker && (attacker.id !== myId || recvNow - lastPunchSentAt > 1500)) {
       attacker.avatar.triggerPunch();
       efektler.punch(attacker, victim);
+    } else if (attacker && victim) {
+      // yerel yumruk: whoosh zaten çalındı, yalnız onaylı darbeyi çal
+      efektler.punch(attacker, victim, { whoosh: false });
     }
     if (victim) {
       victim.avatar.triggerStagger();
@@ -1540,7 +1544,7 @@ window.addEventListener('keydown', (e) => {
       if (now - lastPunchSentAt >= INTERACT.PUNCH_COOLDOWN_MS) {
         lastPunchSentAt = now;
         me.avatar.triggerPunch();
-        efektler.punch(me, null);
+        efektler.punch(me, null, { impact: false }); // yalnız whoosh; darbe sunucu onayından gelir
         net.send({ t: 'punch', target: aimedTarget.player.id });
       }
     }
@@ -2051,7 +2055,15 @@ function animate(now) {
   }
 
   teaFlights.update(dt, getAvatarById);
-  efektler.update(players, myId, dt);
+  try {
+    efektler.update(players, myId, dt);
+  } catch (e) {
+    // ses hatası render döngüsünü durdurmasın; en fazla bir kez logla
+    if (!efektlerHataLog) {
+      efektlerHataLog = true;
+      console.warn('efektler.update hata:', e);
+    }
+  }
   ikram.update(now);
 
   if (!webglContextLost) {

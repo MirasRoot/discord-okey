@@ -62,14 +62,17 @@ export function stepAdvance(accum, speed, dt, anim = 'walk') {
 }
 
 // Anahtar başına bekleme + tür başına pencere içi ses sınırı (kalabalıkta gürültü/CPU patlamasını önler)
-export function createVoiceLimiter({ cooldownMs = 200, maxPerWindow = 4, windowMs = 250 } = {}) {
+// Tür bazlı bekleme: adım koşuda ~184 ms aralıklı (200 ms bekleme her ikinci adımı düşürürdü), çay için bekleme yok
+const KIND_COOLDOWN_MS = { step: 100, clink: 0 };
+export function createVoiceLimiter({ cooldownMs = 200, maxPerWindow = 4, windowMs = 250, cooldownByKind = KIND_COOLDOWN_MS } = {}) {
   const lastByKey = new Map();
   const recent = new Map(); // tür -> zaman damgaları
   return {
     tryAcquire(kind, key, nowMs) {
       const id = `${kind}:${key}`;
       const last = lastByKey.get(id);
-      if (last !== undefined && nowMs - last < cooldownMs) return false;
+      const cd = cooldownByKind && cooldownByKind[kind] !== undefined ? cooldownByKind[kind] : cooldownMs;
+      if (last !== undefined && nowMs - last < cd) return false;
       const list = (recent.get(kind) || []).filter((t) => nowMs - t < windowMs);
       if (list.length >= maxPerWindow) {
         recent.set(kind, list);
@@ -101,7 +104,7 @@ let noiseBuf = null;
 let noiseCtx = null;
 function noise(ctx) {
   if (noiseBuf && noiseCtx === ctx) return noiseBuf;
-  const len = Math.floor(ctx.sampleRate * 0.4);
+  const len = Math.floor(ctx.sampleRate * 0.8);
   noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
   const d = noiseBuf.getChannelData(0);
   for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
@@ -124,7 +127,8 @@ function noiseBurst(ctx, out, t, { type = 'bandpass', f0, f1 = f0, q = 1, dur = 
   src.connect(filt);
   filt.connect(g);
   g.connect(out);
-  src.start(t, Math.random() * 0.2, dur + 0.02);
+  // ofset + süre tampon uzunluğuna (0.8 sn) sığar; kesilen patlama tık sesi yapmasın
+  src.start(t, Math.random() * 0.2, Math.min(dur + 0.02, 0.5));
 }
 
 function tone(ctx, out, t, { type = 'sine', f0, f1 = f0, dur = 0.1, vol = 0.2 }) {
@@ -157,12 +161,12 @@ function synthStep(ctx, out, t, surface, v) {
   }
 }
 
-function synthPunch(ctx, out, t, whoosh, hit) {
+function synthPunch(ctx, out, t, whoosh, hit, hitDelay = 0.11) {
   if (whoosh > 0.01) {
     noiseBurst(ctx, out, t, { f0: 500, f1: 2200, q: 0.9, dur: 0.14, vol: 0.28 * whoosh });
   }
   if (hit > 0.01) {
-    const th = t + 0.11;
+    const th = t + hitDelay;
     tone(ctx, out, th, { f0: 190, f1: 48, dur: 0.16, vol: 0.5 * hit });
     noiseBurst(ctx, out, th, { type: 'lowpass', f0: 900, q: 0.7, dur: 0.09, vol: 0.4 * hit });
   }
@@ -193,6 +197,9 @@ function synthChair(ctx, out, t, sitting, v) {
 
 // --- Yönetici ---
 
+// Zamanlama payı: saldırı/atak başı kırpılmasın
+const SES_ONDE_SN = 0.02;
+
 export function createEfektler() {
   const limiter = createVoiceLimiter();
   const stepAccum = new Map(); // oyuncu id -> biriken mesafe
@@ -217,11 +224,11 @@ export function createEfektler() {
   function play(kind, key, x, z, fn) {
     const v = gainAt(x, z);
     if (v <= 0.01) return;
-    const r = ready();
-    if (!r) return;
-    if (!limiter.tryAcquire(kind, key, performance.now())) return;
     try {
-      fn(r.ctx, r.out, r.ctx.currentTime + 0.005, v);
+      const r = ready(); // ready() hatası da oyunu etkilemesin
+      if (!r) return;
+      if (!limiter.tryAcquire(kind, key, performance.now())) return;
+      fn(r.ctx, r.out, r.ctx.currentTime + SES_ONDE_SN, v);
     } catch {
       // ses sentezi başarısız olursa oyun etkilenmez
     }
@@ -268,16 +275,18 @@ export function createEfektler() {
   }
 
   // Yumruk: saldıran konumunda whoosh, kurban konumunda darbe
-  function punch(attacker, victim) {
+  // opts.whoosh=false: yalnız darbe (sunucu onaylı); opts.impact=false: yalnız whoosh (yerel tahmin, ıska olabilir)
+  function punch(attacker, victim, { whoosh = true, impact = true } = {}) {
     if (!attacker) return;
     const target = victim || attacker;
-    const vw = gainAt(attacker.x, attacker.z);
-    const vh = gainAt(target.x, target.z);
+    const vw = whoosh ? gainAt(attacker.x, attacker.z) : 0;
+    const vh = impact ? gainAt(target.x, target.z) : 0;
     if (Math.max(vw, vh) <= 0.01) return;
     const r = ready();
-    if (!r || !limiter.tryAcquire('punch', attacker.id, performance.now())) return;
+    const kind = whoosh ? 'punch' : 'punchHit';
+    if (!r || !limiter.tryAcquire(kind, attacker.id, performance.now())) return;
     try {
-      synthPunch(r.ctx, r.out, r.ctx.currentTime + 0.005, vw, vh);
+      synthPunch(r.ctx, r.out, r.ctx.currentTime + SES_ONDE_SN, vw, vh, whoosh ? 0.11 : 0);
     } catch {
       // yoksay
     }

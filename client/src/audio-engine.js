@@ -117,7 +117,15 @@ function ensureContext() {
 
   masterGain = ctx.createGain();
   masterGain.gain.value = hidden ? 0 : volumeToGain(volumes.master);
-  masterGain.connect(ctx.destination);
+  // Yumuşak master limiter: toplamda kırpılmayı (clipping) önler
+  const limiter = ctx.createDynamicsCompressor();
+  limiter.threshold.value = -6;
+  limiter.knee.value = 6;
+  limiter.ratio.value = 12;
+  limiter.attack.value = 0.003;
+  limiter.release.value = 0.25;
+  masterGain.connect(limiter);
+  limiter.connect(ctx.destination);
 
   musicGain = ctx.createGain();
   musicGain.gain.value = enabled.music ? channelToGain(volumes.music) : 0;

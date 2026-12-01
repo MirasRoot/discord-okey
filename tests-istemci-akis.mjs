@@ -2239,6 +2239,25 @@ test('efektler: ses sınırlayıcı anahtar beklemesi ve tür penceresi', () => 
   assert.equal(lim.tryAcquire('step', 'c', 300), true); // pencere ve bekleme geçti
 });
 
+test('efektler: koşu (6.8 m/s) her adımı korur, yürüyüş düzenli kalır', () => {
+  for (const [speed, anim] of [[6.8, 'walk'], [4, 'walk']]) {
+    const lim = createVoiceLimiter();
+    let accum = 0;
+    let steps = 0;
+    let played = 0;
+    let t = 0;
+    for (let i = 0; i < 600; i++) {
+      t += 1000 / 60 + (i % 3 === 0 ? 3 : -2); // kare titreşimi
+      const r = stepAdvance(accum, speed, 1 / 60, anim);
+      accum = r.accum;
+      steps += r.steps;
+      for (let k = 0; k < r.steps; k++) if (lim.tryAcquire('step', 'p1', t)) played++;
+    }
+    assert.ok(steps > 10);
+    assert.equal(played, steps, `${anim}: ${steps} adımın ${played} tanesi çalındı`);
+  }
+});
+
 const discordTests = await import('./tests-discord-baglanti.mjs');
 if (discordTests.failed > 0) {
   process.exitCode = 1;
