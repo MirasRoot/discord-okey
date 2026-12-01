@@ -47,11 +47,12 @@ export function strideForSpeed(speed) {
   return speed > 5.2 ? 1.25 : 0.85;
 }
 
-// Yürüme animasyonunda ayağın yere bastığı an sayısı: bacak sin(faz) ile salınır, ayak en öne
-// uzandığında (faz = π/2 + kπ) temas eder. prev -> next arasında geçilen temas sayısı (en çok 2).
+// Yürüme animasyonunda ayağın yere bastığı an sayısı: bacak sin(faz) ile salınır; salınım sıfırdan
+// geçerken (faz = kπ) bacak dik, gövde en aşağıda, ayak yerde. Tepe noktasında (π/2 + kπ) iki ayak
+// havadadır. prev -> next arasında geçilen temas sayısı (en çok 2).
 export function ayakTemasSayisi(prevPhase, nextPhase) {
   if (!Number.isFinite(prevPhase) || !Number.isFinite(nextPhase) || nextPhase <= prevPhase) return 0;
-  const sira = (ph) => Math.floor((ph - Math.PI / 2) / Math.PI);
+  const sira = (ph) => Math.floor(ph / Math.PI);
   return Math.min(sira(nextPhase) - sira(prevPhase), 2);
 }
 
@@ -219,7 +220,8 @@ const SES_ONDE_SN = 0.02;
 
 export function createEfektler() {
   const limiter = createVoiceLimiter({ maxByKind: KIND_MAX_PER_WINDOW });
-  const stepAccum = new Map(); // oyuncu id -> biriken mesafe
+  const stepAccum = new Map(); // oyuncu id -> biriken mesafe (avatar sayacı yoksa yedek)
+  const footCount = new Map(); // oyuncu id -> son görülen ayak temas sayacı
   const prevSeated = new Map(); // oyuncu id -> son oturma durumu
   let listener = { x: 0, z: 0 };
 
@@ -263,6 +265,7 @@ export function createEfektler() {
       prevSeated.set(p.id, seated);
       if (hidden) {
         stepAccum.delete(p.id);
+        footCount.delete(p.id);
         continue;
       }
       if (was !== undefined && was !== seated) {
@@ -270,14 +273,15 @@ export function createEfektler() {
       }
       if (seated) {
         stepAccum.delete(p.id);
+        footCount.delete(p.id);
         continue;
       }
       let steps = 0;
       const temas = p.avatar && typeof p.avatar.getFootfalls === 'function' ? p.avatar.getFootfalls() : NaN;
       if (Number.isFinite(temas)) {
         // Ses animasyondaki ayak temasına bağlı: ilk karede yalnız sayaç kaydedilir
-        if (stepAccum.has(p.id)) steps = temasFarki(stepAccum.get(p.id), temas);
-        stepAccum.set(p.id, temas);
+        if (footCount.has(p.id)) steps = temasFarki(footCount.get(p.id), temas);
+        footCount.set(p.id, temas);
       } else {
         const speed = Number.isFinite(p.speed) ? p.speed : 0;
         const res = stepAdvance(stepAccum.get(p.id) || 0, speed, Math.min(dt, 0.1), p.anim);
@@ -295,6 +299,7 @@ export function createEfektler() {
         if (!players.has(id)) {
           prevSeated.delete(id);
           stepAccum.delete(id);
+          footCount.delete(id);
         }
       }
     }

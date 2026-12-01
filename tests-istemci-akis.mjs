@@ -2262,10 +2262,11 @@ test('efektler: koşu (6.8 m/s) her adımı korur, yürüyüş düzenli kalır',
 
 test('efektler: adım sesi animasyondaki ayak temasına bağlı', () => {
   const P = Math.PI;
-  // Ayak teması faz π/2 + kπ'de: 0 -> π/2 bir temas, π/2'den hemen sonra -> π yok, π -> 3π/2 bir temas
-  assert.equal(ayakTemasSayisi(0, P / 2 + 1e-9), 1);
-  assert.equal(ayakTemasSayisi(P / 2 + 1e-9, P), 0);
-  assert.equal(ayakTemasSayisi(P, 1.5 * P + 1e-9), 1);
+  // Ayak teması faz kπ'de (salınım sıfır, bacak dik): tepe noktası (π/2) temas değil
+  assert.equal(ayakTemasSayisi(0, P / 2), 0);
+  assert.equal(ayakTemasSayisi(P / 2, P + 1e-9), 1);
+  assert.equal(ayakTemasSayisi(P + 1e-9, 1.5 * P), 0);
+  assert.equal(ayakTemasSayisi(1.5 * P, 2 * P + 1e-9), 1);
   assert.equal(ayakTemasSayisi(0, 10 * P), 2); // uzun kare: en çok 2
   assert.equal(ayakTemasSayisi(1, 1), 0);
   assert.equal(ayakTemasSayisi(NaN, 1), 0);
@@ -2277,7 +2278,7 @@ test('efektler: adım sesi animasyondaki ayak temasına bağlı', () => {
     faz += (1 / 60) * 8.5;
     toplam += ayakTemasSayisi(once, faz);
   }
-  assert.equal(toplam, Math.floor((faz - P / 2) / P) + 1);
+  assert.equal(toplam, Math.floor(faz / P));
   assert.equal(temasFarki(3, 4), 1);
   assert.equal(temasFarki(4, 4), 0);
   assert.equal(temasFarki(5, 2), 0);
