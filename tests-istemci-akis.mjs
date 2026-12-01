@@ -71,6 +71,8 @@ import {
   surfaceAt,
   ayakTemasSayisi,
   temasFarki,
+  PARKE_ADIM,
+  parkeAdimPlani,
 } from './client/src/efektler.js';
 import { makeTileable } from './client/src/world-textures.js';
 import { buildTableRules } from './client/src/okey-kurallar.js';
@@ -2283,6 +2285,55 @@ test('efektler: adım sesi animasyondaki ayak temasına bağlı', () => {
   assert.equal(temasFarki(4, 4), 0);
   assert.equal(temasFarki(5, 2), 0);
   assert.equal(temasFarki(0, 9), 2);
+});
+
+test('efektler: parke adım planı sabit rnd ile sınırların içinde', () => {
+  const alt = parkeAdimPlani(() => 0);
+  const ust = parkeAdimPlani(() => 0.999999);
+  const orta = parkeAdimPlani(() => 0.5);
+  // perde ±%5, kazanç ±1.5 dB
+  assert.ok(Math.abs(alt.perde - 0.95) < 1e-9);
+  assert.ok(Math.abs(ust.perde - 1.05) < 1e-5);
+  assert.ok(Math.abs(orta.perde - 1) < 1e-9 && Math.abs(orta.kazanc - 1) < 1e-9);
+  assert.ok(Math.abs(20 * Math.log10(alt.kazanc) + 1.5) < 1e-9);
+  assert.ok(Math.abs(20 * Math.log10(ust.kazanc) - 1.5) < 1e-4);
+  // rnd 0 -> gıcırtı var (0 < 0.08), rnd ~1 -> yok
+  assert.ok(alt.gicirti !== null);
+  assert.equal(ust.gicirti, null);
+  for (const pl of [alt, ust, orta]) {
+    assert.equal(pl.modlar.length, PARKE_ADIM.modlar.length);
+    assert.ok(pl.parmak.gecikme >= 0.06 && pl.parmak.gecikme <= 0.11);
+    // parmak ucu topuğa göre -8..-10 dB
+    const db = 20 * Math.log10(pl.parmak.modlar[0].kazanc / pl.modlar[0].kazanc);
+    assert.ok(db <= -8 + 1e-6 && db >= -10 - 1e-6, `parmak dB ${db}`);
+    assert.equal(pl.parmak.modlar.length, PARKE_ADIM.parmak.modSayisi);
+  }
+});
+
+test('efektler: parke modları 200-700 Hz gövde + 1-2 kHz, 40-90 ms sönüm, uzun kuyruk yok', () => {
+  let tohum = 12345;
+  const rnd = () => ((tohum = (tohum * 1103515245 + 12345) % 2147483648) / 2147483648);
+  let gicirtiSay = 0;
+  const N = 4000;
+  for (let i = 0; i < N; i++) {
+    const pl = parkeAdimPlani(rnd);
+    const govde = pl.modlar.filter((m) => m.frekans >= 180 && m.frekans <= 760);
+    const parlak = pl.modlar.filter((m) => m.frekans >= 1000 && m.frekans <= 2100);
+    assert.ok(govde.length >= 3 && parlak.length >= 1);
+    for (const m of pl.modlar) assert.ok(m.sure >= 0.04 && m.sure <= 0.09);
+    assert.ok(pl.klik.sure >= 0.003 && pl.klik.sure <= 0.008);
+    // en uzun katman (parmak ucu + sönüm dahil) 0.25 sn altında biter
+    const son = Math.max(...pl.modlar.map((m) => m.sure), pl.parmak.gecikme + Math.max(...pl.parmak.modlar.map((m) => m.sure)));
+    assert.ok(son < 0.25);
+    if (pl.gicirti) {
+      gicirtiSay += 1;
+      const g = pl.gicirti;
+      assert.ok(g.f0 >= 600 && g.f0 <= 1200 && g.f1 >= 600 && g.f1 <= 1200);
+      assert.ok(g.kazanc < pl.modlar[pl.modlar.length - 1].kazanc);
+    }
+  }
+  const oran = gicirtiSay / N;
+  assert.ok(oran > 0.05 && oran < 0.11, `gıcırtı oranı ${oran}`);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
