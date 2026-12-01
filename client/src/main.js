@@ -889,6 +889,7 @@ settingsPanel = createSettingsPanel({
     if (open) {
       keys.clear();
       if (ikram) ikram.close();
+      if (tvController && tvController.isOpen()) tvController.close();
       if (okeyUI) okeyUI.closeRulesPanel();
       if (document.pointerLockElement === renderer.domElement && document.exitPointerLock) {
         ignoreNextPointerUnlock = true;
@@ -1465,6 +1466,9 @@ window.addEventListener('keydown', (e) => {
   if (e.code === 'F9' && isAdmin && settingsPanel) {
     e.preventDefault();
     if (!e.repeat) {
+      if (tvController && tvController.isOpen()) {
+        tvController.close();
+      }
       settingsPanel.toggleAdmin();
     }
     return;
@@ -1515,6 +1519,9 @@ window.addEventListener('keydown', (e) => {
       return;
     }
     if (settingsPanel) {
+      if (tvController && tvController.isOpen()) {
+        tvController.close();
+      }
       settingsPanel.open();
     }
     return;

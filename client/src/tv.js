@@ -3,7 +3,7 @@
 // Güvenlik kuralı: Hiçbir yerde innerHTML kullanılmaz; bütün metinler textContent / value ile yazılır.
 
 import * as THREE from 'three';
-import { INTERACT, TV_SPOT, WALL_INNER } from './constants.js';
+import { TV_SPOT, WALL_INNER } from './constants.js';
 
 export const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 
@@ -15,10 +15,11 @@ export const TV_SCREEN_TARGET = Object.freeze({
   height: TV_SPOT.height,
 });
 
+export const TV_REOPEN_COOLDOWN_MS = 400;
+
 const TV_STYLE_ID = 'kahvehane-tv-styles';
 const YOUTUBE_API_SRC = 'https://www.youtube.com/iframe_api';
 const YOUTUBE_API_TIMEOUT_MS = 10000;
-const DRAG_THRESHOLD_PX = 6;
 
 const ALLOWED_YT_HOSTS = new Set([
   'youtube.com',
@@ -127,8 +128,9 @@ export function masterVolumeToYouTube(sesSeviyesi) {
 /**
  * 3D TV ekranındaki durum yazısını döndürür. Yönetici değilse null (eski doku korunur).
  */
-export function getTvScreenText({ isAdmin = false, isOn = false } = {}) {
+export function getTvScreenText({ isAdmin = false, isOn = false, hasError = false } = {}) {
   if (!isAdmin) return null;
+  if (hasError) return 'TV: video oynatılamadı';
   return isOn ? 'TV AÇIK — izlemek için tıkla/E' : 'TV';
 }
 
@@ -139,73 +141,215 @@ export function isPlayerOnTvSofa(me) {
   return Boolean(me && Number.isInteger(me.salon) && me.salon >= 3 && me.salon <= 6);
 }
 
-let ytApiPromise = null;
+/**
+ * TV kapatıldıktan sonraki kısa soğuma süresinin sürdüğünü belirler.
+ */
+export function isTvReopenCoolingDown(nowMs, lastClosedAt, cooldownMs = TV_REOPEN_COOLDOWN_MS) {
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return false;
+  if (typeof lastClosedAt !== 'number' || !Number.isFinite(lastClosedAt)) return false;
+  const elapsed = nowMs - lastClosedAt;
+  return elapsed >= 0 && elapsed < cooldownMs;
+}
 
-function ensureYouTubeIframeApi() {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return Promise.reject(new Error('Tarayıcı ortamı yok'));
-  }
-  if (window.YT && typeof window.YT.Player === 'function') {
-    return Promise.resolve(window.YT);
-  }
-  if (ytApiPromise) return ytApiPromise;
+/**
+ * 3D sahneye yapılan sol tıkın TV panelini açıp açmaması gerektiğini belirler.
+ * Yalnız kamera kilitliyken nişangâh TV üzerindeyse ve kapanış soğuması dolduysa true döner.
+ */
+export function shouldOpenTvOnCanvasClick({
+  wasAimLocked = false,
+  aimedTarget = null,
+  nowMs = 0,
+  lastClosedAt = -Infinity,
+  cooldownMs = TV_REOPEN_COOLDOWN_MS,
+} = {}) {
+  if (!wasAimLocked) return false;
+  if (!aimedTarget || aimedTarget.kind !== 'tv' || !aimedTarget.canTv) return false;
+  if (isTvReopenCoolingDown(nowMs, lastClosedAt, cooldownMs)) return false;
+  return true;
+}
 
-  ytApiPromise = new Promise((resolve, reject) => {
-    let settled = false;
-    let timer = null;
-    const prevReady = window.onYouTubeIframeAPIReady;
+/**
+ * YouTube IFrame API betiğini tek seferlik onYouTubeIframeAPIReady sarmalayıcısıyla yükler.
+ * Hata veya zaman aşımında başarısız <script> etiketini DOM'dan kaldırır; mevcut etiket varsa
+ * ona da load/error dinleyicisi bağlar.
+ */
+export function createYouTubeApiLoader({
+  getWindow = () => (typeof window !== 'undefined' ? window : null),
+  getDocument = () => (typeof document !== 'undefined' ? document : null),
+  scriptSrc = YOUTUBE_API_SRC,
+  timeoutMs = YOUTUBE_API_TIMEOUT_MS,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+} = {}) {
+  let ytApiPromise = null;
+  let readyHookInstalled = false;
+  let baseReadyCallback = null;
+  let activeWaiter = null;
+  let dispatchingReady = false;
 
-    function finishOk() {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) clearTimeout(timer);
-      resolve(window.YT);
-    }
-
-    function finishErr(err) {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) clearTimeout(timer);
-      ytApiPromise = null;
-      reject(err);
-    }
-
-    window.onYouTubeIframeAPIReady = () => {
-      if (typeof prevReady === 'function') {
+  function ytReadyDispatcher() {
+    if (dispatchingReady) return;
+    dispatchingReady = true;
+    try {
+      if (typeof baseReadyCallback === 'function') {
         try {
-          prevReady();
+          baseReadyCallback();
         } catch {
           // Önceki geri çağırım hatasını yok say
         }
       }
-      if (window.YT && typeof window.YT.Player === 'function') {
-        finishOk();
-      } else {
-        finishErr(new Error('YouTube API yüklenemedi'));
+      const waiter = activeWaiter;
+      if (typeof waiter === 'function') {
+        waiter();
       }
-    };
-
-    const existing = document.querySelector(`script[src="${YOUTUBE_API_SRC}"]`);
-    if (!existing) {
-      const script = document.createElement('script');
-      script.src = YOUTUBE_API_SRC;
-      script.async = true;
-      script.addEventListener('error', () => {
-        finishErr(new Error('YouTube IFrame API betiği engellendi veya yüklenemedi'));
-      });
-      (document.head || document.body).appendChild(script);
+    } finally {
+      dispatchingReady = false;
     }
+  }
 
-    timer = setTimeout(() => {
-      if (window.YT && typeof window.YT.Player === 'function') {
-        finishOk();
-      } else {
-        finishErr(new Error('YouTube oynatıcı yüklenirken zaman aşımı oluştu'));
+  function installReadyHook(win) {
+    if (win.onYouTubeIframeAPIReady === ytReadyDispatcher) {
+      return;
+    }
+    if (!readyHookInstalled) {
+      baseReadyCallback =
+        typeof win.onYouTubeIframeAPIReady === 'function' ? win.onYouTubeIframeAPIReady : null;
+      readyHookInstalled = true;
+    } else if (
+      typeof win.onYouTubeIframeAPIReady === 'function' &&
+      win.onYouTubeIframeAPIReady !== baseReadyCallback
+    ) {
+      const external = win.onYouTubeIframeAPIReady;
+      const prevBase = baseReadyCallback;
+      baseReadyCallback = () => {
+        if (typeof prevBase === 'function') {
+          try {
+            prevBase();
+          } catch {
+            // Önceki geri çağırım hatasını yok say
+          }
+        }
+        external();
+      };
+    }
+    win.onYouTubeIframeAPIReady = ytReadyDispatcher;
+  }
+
+  function ensure() {
+    const win = getWindow();
+    const doc = getDocument();
+    if (!win || !doc) {
+      return Promise.reject(new Error('Tarayıcı ortamı yok'));
+    }
+    if (win.YT && typeof win.YT.Player === 'function') {
+      return Promise.resolve(win.YT);
+    }
+    if (ytApiPromise) return ytApiPromise;
+
+    ytApiPromise = new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let scriptEl = null;
+
+      function cleanup() {
+        if (timer !== null) {
+          clearTimeoutFn(timer);
+          timer = null;
+        }
+        if (activeWaiter === onApiReady) {
+          activeWaiter = null;
+        }
+        if (scriptEl && typeof scriptEl.removeEventListener === 'function') {
+          scriptEl.removeEventListener('load', onScriptLoad);
+          scriptEl.removeEventListener('error', onScriptError);
+        }
       }
-    }, YOUTUBE_API_TIMEOUT_MS);
-  });
 
-  return ytApiPromise;
+      function finishOk() {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(win.YT);
+      }
+
+      function finishErr(err) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (scriptEl && scriptEl.parentNode) {
+          scriptEl.parentNode.removeChild(scriptEl);
+        }
+        ytApiPromise = null;
+        reject(err);
+      }
+
+      function onApiReady() {
+        if (win.YT && typeof win.YT.Player === 'function') {
+          finishOk();
+        } else {
+          finishErr(new Error('YouTube API yüklenemedi'));
+        }
+      }
+
+      function onScriptLoad() {
+        if (win.YT && typeof win.YT.Player === 'function') {
+          finishOk();
+        }
+      }
+
+      function onScriptError() {
+        finishErr(new Error('YouTube IFrame API betiği engellendi veya yüklenemedi'));
+      }
+
+      activeWaiter = onApiReady;
+      installReadyHook(win);
+
+      const existing =
+        typeof doc.querySelector === 'function'
+          ? doc.querySelector(`script[src="${scriptSrc}"]`)
+          : null;
+
+      if (existing) {
+        scriptEl = existing;
+        if (typeof scriptEl.addEventListener === 'function') {
+          scriptEl.addEventListener('load', onScriptLoad);
+          scriptEl.addEventListener('error', onScriptError);
+        }
+      } else {
+        const host = doc.head || doc.body;
+        if (!host || typeof host.appendChild !== 'function') {
+          finishErr(new Error('YouTube IFrame API betiği eklenemedi'));
+          return;
+        }
+        scriptEl = doc.createElement('script');
+        scriptEl.src = scriptSrc;
+        scriptEl.async = true;
+        if (typeof scriptEl.addEventListener === 'function') {
+          scriptEl.addEventListener('load', onScriptLoad);
+          scriptEl.addEventListener('error', onScriptError);
+        }
+        host.appendChild(scriptEl);
+      }
+
+      timer = setTimeoutFn(() => {
+        if (win.YT && typeof win.YT.Player === 'function') {
+          finishOk();
+        } else {
+          finishErr(new Error('YouTube oynatıcı yüklenirken zaman aşımı oluştu'));
+        }
+      }, timeoutMs);
+    });
+
+    return ytApiPromise;
+  }
+
+  return { ensure };
+}
+
+const defaultYouTubeApiLoader = createYouTubeApiLoader();
+
+function ensureYouTubeIframeApi() {
+  return defaultYouTubeApiLoader.ensure();
 }
 
 function ensureTvStyles() {
@@ -266,6 +410,10 @@ function ensureTvStyles() {
     .tv-panel-dot.on {
       background: #6be68d;
       box-shadow: 0 0 8px rgba(107, 230, 141, 0.75);
+    }
+    .tv-panel-dot.error {
+      background: #ff7b6b;
+      box-shadow: 0 0 8px rgba(255, 123, 107, 0.75);
     }
     .tv-panel-title {
       font-family: var(--kh-serif, Georgia, serif);
@@ -371,7 +519,7 @@ function ensureTvStyles() {
   document.head.appendChild(style);
 }
 
-function drawTvCanvas(canvas, isOn) {
+function drawTvCanvas(canvas, mode) {
   const g = canvas.getContext('2d');
   if (!g) return;
   const w = canvas.width;
@@ -379,7 +527,36 @@ function drawTvCanvas(canvas, isOn) {
 
   g.clearRect(0, 0, w, h);
 
-  if (!isOn) {
+  if (mode === 'error') {
+    const grad = g.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, '#2a1514');
+    grad.addColorStop(0.5, '#1a0d0c');
+    grad.addColorStop(1, '#110808');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, w, h);
+
+    g.strokeStyle = 'rgba(224, 112, 96, 0.72)';
+    g.lineWidth = 4;
+    g.strokeRect(10, 10, w - 20, h - 20);
+
+    g.save();
+    g.beginPath();
+    g.arc(w / 2, h * 0.33, 9, 0, Math.PI * 2);
+    g.fillStyle = '#ff7b6b';
+    g.shadowColor = 'rgba(255, 123, 107, 0.85)';
+    g.shadowBlur = 14;
+    g.fill();
+    g.restore();
+
+    g.fillStyle = '#ffb4a8';
+    g.font = '700 25px "Segoe UI", system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(getTvScreenText({ isAdmin: true, isOn: false, hasError: true }), w / 2, h * 0.57);
+    return;
+  }
+
+  if (mode !== 'on') {
     // Kapalıyken sade koyu ekran + küçük "TV" yazısı
     const grad = g.createLinearGradient(0, 0, 0, h);
     grad.addColorStop(0, '#13171e');
@@ -395,7 +572,7 @@ function drawTvCanvas(canvas, isOn) {
     g.font = '600 22px "Segoe UI", system-ui, sans-serif';
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    g.fillText('TV', w / 2, h / 2);
+    g.fillText(getTvScreenText({ isAdmin: true, isOn: false }), w / 2, h / 2);
     return;
   }
 
@@ -425,16 +602,15 @@ function drawTvCanvas(canvas, isOn) {
   g.font = '700 25px "Segoe UI", system-ui, sans-serif';
   g.textAlign = 'center';
   g.textBaseline = 'middle';
-  g.fillText('TV AÇIK — izlemek için tıkla/E', w / 2, h * 0.57);
+  g.fillText(getTvScreenText({ isAdmin: true, isOn: true }), w / 2, h * 0.57);
 }
 
 /**
- * Yönetici kapılı TV denetleyicisi (3D CanvasTexture + tıklama raycast + 2D YT.Player paneli).
+ * Yönetici kapılı TV denetleyicisi (3D CanvasTexture + nişangâh tıklama + 2D YT.Player paneli).
  * Admin olmayan istemcide 3D TV mesh'ine ve sahne davranışına hiç dokunmaz.
  */
 export function createTvController({
   world = null,
-  camera = null,
   domElement = null,
   getMe = null,
   isJoined = null,
@@ -450,12 +626,14 @@ export function createTvController({
       isAdmin: () => false,
       isOpen: () => false,
       isOn: () => false,
+      hasError: () => false,
       open() {
         return false;
       },
       close() {
         return false;
       },
+      turnOffTv() {},
       setMasterVolume() {},
       dispose() {},
     };
@@ -464,7 +642,9 @@ export function createTvController({
   let adminEnabled = false;
   let panelOpen = false;
   let tvOn = false;
+  let tvError = false;
   let activeVideoId = null;
+  let lastClosedAt = -Infinity;
   let masterVolume = typeof initialVolume === 'number' ? initialVolume : 0.8;
 
   // 3D ekran dokusu durumu (yalnız admin etkinleştirildiğinde kurulur)
@@ -484,10 +664,14 @@ export function createTvController({
   let playerReady = false;
   let loadSeq = 0;
 
-  // 3D tıklama raycast yardımcıları
-  const raycaster = new THREE.Raycaster();
-  const ndc = new THREE.Vector2();
+  // Kilitli nişangâh tıklama durumu
   let pointerDownInfo = null;
+
+  function getNowMs() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
 
   function pauseVideoSafe() {
     if (!player || !playerReady) return;
@@ -548,25 +732,24 @@ export function createTvController({
 
   function syncScreenTexture() {
     if (!adminEnabled || !screenCanvas || !screenTexture) return;
-    const nextState = tvOn ? 'on' : 'off';
+    const nextState = tvError ? 'error' : tvOn ? 'on' : 'off';
     if (nextState === lastDrawnState) return;
     lastDrawnState = nextState;
-    drawTvCanvas(screenCanvas, tvOn);
+    drawTvCanvas(screenCanvas, nextState);
     screenTexture.needsUpdate = true;
   }
 
   function syncPanelHeader() {
-    if (dotEl) dotEl.classList.toggle('on', tvOn);
-    if (turnOffBtn) turnOffBtn.disabled = !tvOn && !activeVideoId;
+    if (dotEl) {
+      dotEl.classList.toggle('on', tvOn && !tvError);
+      dotEl.classList.toggle('error', tvError);
+    }
+    if (turnOffBtn) turnOffBtn.disabled = !tvOn && !activeVideoId && !tvError;
   }
 
-  function setTvOn(next) {
-    const val = Boolean(next);
-    if (val === tvOn) {
-      syncPanelHeader();
-      return;
-    }
-    tvOn = val;
+  function setTvState({ on = tvOn, error = tvError } = {}) {
+    tvOn = Boolean(on);
+    tvError = Boolean(error);
     syncPanelHeader();
     syncScreenTexture();
   }
@@ -722,7 +905,7 @@ export function createTvController({
     }
 
     activeVideoId = videoId;
-    setTvOn(true);
+    setTvState({ on: true, error: false });
     setStatus('YouTube oynatıcı hazırlanıyor…', false);
 
     // Mevcut YT.Player hazırsa kullanıcı tıklamasıyla başlamak üzere sıraya al (cue)
@@ -771,6 +954,7 @@ export function createTvController({
           onReady() {
             if (!adminEnabled || seq !== loadSeq) return;
             playerReady = true;
+            setTvState({ on: true, error: false });
             applyVolumeSafe();
             if (!panelOpen || document.visibilityState === 'hidden') {
               pauseVideoSafe();
@@ -780,6 +964,7 @@ export function createTvController({
           onError(ev) {
             if (!adminEnabled || seq !== loadSeq) return;
             const code = ev ? ev.data : undefined;
+            setTvState({ on: false, error: true });
             setStatus(getYouTubeErrorMessage(code), true);
           },
         },
@@ -787,14 +972,18 @@ export function createTvController({
     } catch (err) {
       if (!adminEnabled || seq !== loadSeq) return;
       const msg = err instanceof Error ? err.message : 'YouTube oynatıcı başlatılamadı';
+      setTvState({ on: false, error: true });
       setStatus(msg, true);
     }
   }
 
   function open() {
     if (!adminEnabled) return false;
+    if (!panelOpen && isTvReopenCoolingDown(getNowMs(), lastClosedAt)) return false;
     ensureOverlay();
-    setTvOn(true);
+    if (!tvError) {
+      setTvState({ on: true, error: false });
+    }
     if (!panelOpen) {
       panelOpen = true;
       overlayEl.classList.remove('hidden');
@@ -816,11 +1005,12 @@ export function createTvController({
     pauseVideoSafe();
     if (!panelOpen) return false;
     panelOpen = false;
+    lastClosedAt = getNowMs();
     if (overlayEl) {
       overlayEl.classList.add('hidden');
     }
-    if (!activeVideoId) {
-      setTvOn(false);
+    if (!activeVideoId && !tvError) {
+      setTvState({ on: false, error: false });
     }
     syncPanelHeader();
     onOpenChange?.(false);
@@ -832,9 +1022,10 @@ export function createTvController({
     activeVideoId = null;
     if (urlInput) urlInput.value = '';
     setStatus('', false);
-    setTvOn(false);
+    setTvState({ on: false, error: false });
     if (panelOpen) {
       panelOpen = false;
+      lastClosedAt = getNowMs();
       if (overlayEl) overlayEl.classList.add('hidden');
       onOpenChange?.(false);
     }
@@ -849,6 +1040,7 @@ export function createTvController({
       attachAdminScreenTexture();
     } else {
       turnOffTv();
+      lastClosedAt = -Infinity;
       if (overlayEl && overlayEl.parentNode) {
         overlayEl.parentNode.removeChild(overlayEl);
       }
@@ -875,31 +1067,10 @@ export function createTvController({
     }
   }
 
-  function canInteractWithTv(me) {
-    if (!me) return false;
-    if (isPlayerOnTvSofa(me)) return true;
-    const dist = Math.hypot(TV_SCREEN_TARGET.x - me.x, TV_SCREEN_TARGET.z - me.z);
-    return dist <= INTERACT.TV_RANGE;
-  }
-
-  function pickTvAtClient(clientX, clientY) {
-    const tvScreen = world && world.tvScreen;
-    if (!tvScreen || !camera || !domElement) return false;
-    const rect = domElement.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-    ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-    ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-    raycaster.setFromCamera(ndc, camera);
-    const hits = raycaster.intersectObject(tvScreen, false);
-    return hits.length > 0;
-  }
-
   function onCanvasPointerDown(e) {
     if (!adminEnabled || e.button !== 0) return;
     if (!isJoined?.() || isBlockedByUi?.()) return;
     pointerDownInfo = {
-      x: e.clientX,
-      y: e.clientY,
       wasAimLocked: Boolean(isAimLocked?.()),
     };
   }
@@ -913,18 +1084,15 @@ export function createTvController({
     const me = getMe?.();
     if (!me) return;
 
-    if (down.wasAimLocked) {
-      const aimed = getAimedTarget?.();
-      if (aimed && aimed.kind === 'tv' && aimed.canTv) {
-        open();
-      }
-      return;
-    }
-
-    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
-    if (moved > DRAG_THRESHOLD_PX) return;
-    if (!canInteractWithTv(me)) return;
-    if (pickTvAtClient(down.x, down.y)) {
+    const aimed = getAimedTarget?.();
+    if (
+      shouldOpenTvOnCanvasClick({
+        wasAimLocked: down.wasAimLocked,
+        aimedTarget: aimed,
+        nowMs: getNowMs(),
+        lastClosedAt,
+      })
+    ) {
       open();
     }
   }
@@ -949,6 +1117,7 @@ export function createTvController({
     isAdmin: () => adminEnabled,
     isOpen: () => panelOpen,
     isOn: () => tvOn,
+    hasError: () => tvError,
     open,
     close,
     turnOffTv,

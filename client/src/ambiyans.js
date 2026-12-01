@@ -304,8 +304,8 @@ export function createAmbiyans(deps = {}) {
     demLp.connect(demG);
     demG.connect(bus);
     for (const [hz, detune] of [
-      [TONIK_HZ / 2, -4],
-      [(TONIK_HZ / 2) * 1.5, 3],
+      [TONIK_HZ * 0.5, -4],
+      [TONIK_HZ * 0.5 * 1.5, 3],
     ]) {
       const o = c.createOscillator();
       o.type = 'sine';

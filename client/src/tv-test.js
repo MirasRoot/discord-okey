@@ -6,6 +6,8 @@ export const DEFAULT_SMOKE_VIDEO_ID = 'M7lc1UVf-VE';
 export const SMOKE_TIMEOUT_MS = 8000;
 export const SMOKE_CSP_NOTE =
   'A/B engelliyse sonraki adım Developer Portal URL Mapping denemesi';
+export const SMOKE_API_PRELOADED_NOTE =
+  'Test B: API önceden yüklüydü (betik yükleme denenmedi)';
 
 export const SMOKE_STATUS = Object.freeze({
   PASS: 'GEÇTİ',
@@ -14,6 +16,105 @@ export const SMOKE_STATUS = Object.freeze({
 });
 
 const YOUTUBE_IFRAME_API_URL = 'https://www.youtube.com/iframe_api';
+const YOUTUBE_CSP_HOST_RE =
+  /(?:^|\.)(?:youtube(?:-nocookie)?\.com|youtu\.be|ytimg\.com|googlevideo\.com|gstatic\.com)$/i;
+const NON_URI_CSP_TOKENS = new Set([
+  'inline',
+  'eval',
+  'wasm-eval',
+  'wasm-unsafe-eval',
+  'data',
+  'blob',
+  'filesystem',
+  'self',
+  'about',
+  'trusted-types-sink',
+  'trusted-types-policy',
+]);
+
+/**
+ * Yakalanan CSP ihlalinin YouTube gömme/API kaynaklarına ait olup olmadığını belirler.
+ * Boş, inline/eval veya ilgisiz kaynaklardan gelen ihlalleri eler.
+ */
+export function isYouTubeCspViolation(eventOrViolation) {
+  if (!eventOrViolation || typeof eventOrViolation !== 'object') return false;
+  const rawUri = String(eventOrViolation.blockedURI || '').trim();
+  if (!rawUri) return false;
+  if (NON_URI_CSP_TOKENS.has(rawUri.toLowerCase())) return false;
+
+  let candidate = rawUri;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
+    if (/\s/.test(candidate)) return false;
+    candidate = `https://${candidate}`;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+
+  return YOUTUBE_CSP_HOST_RE.test(parsed.hostname.toLowerCase());
+}
+
+/**
+ * Mevcut iframe_api betik etiketi varsa yenisini eklemeden mevcut olana dinleyici bağlar;
+ * yoksa geçici test etiketi oluşturur. Dönen cleanup() eklenen dinleyicileri ve yalnız
+ * testin oluşturduğu etiketi temizler.
+ */
+export function attachOrCreateIframeApiScript(
+  doc,
+  { url = YOUTUBE_IFRAME_API_URL, onLoad = null, onError = null } = {}
+) {
+  const existing =
+    typeof doc?.querySelector === 'function' ? doc.querySelector(`script[src="${url}"]`) : null;
+
+  let scriptEl = existing;
+  let created = false;
+
+  if (!scriptEl) {
+    scriptEl = doc.createElement('script');
+    scriptEl.src = url;
+    scriptEl.async = true;
+    if (scriptEl.dataset) {
+      scriptEl.dataset.tvSmokeTest = 'iframe-api';
+    }
+    created = true;
+  }
+
+  if (typeof onLoad === 'function' && typeof scriptEl.addEventListener === 'function') {
+    scriptEl.addEventListener('load', onLoad);
+  }
+  if (typeof onError === 'function' && typeof scriptEl.addEventListener === 'function') {
+    scriptEl.addEventListener('error', onError);
+  }
+
+  if (created) {
+    const parent = doc.head || doc.body;
+    if (parent && typeof parent.appendChild === 'function') {
+      parent.appendChild(scriptEl);
+    }
+  }
+
+  function cleanup() {
+    if (typeof onLoad === 'function' && typeof scriptEl.removeEventListener === 'function') {
+      scriptEl.removeEventListener('load', onLoad);
+    }
+    if (typeof onError === 'function' && typeof scriptEl.removeEventListener === 'function') {
+      scriptEl.removeEventListener('error', onError);
+    }
+    if (created && scriptEl.parentNode) {
+      scriptEl.parentNode.removeChild(scriptEl);
+    }
+  }
+
+  return { scriptEl, reused: !created, cleanup };
+}
 
 /**
  * Kullanıcı aracısını (userAgent) tanılama raporu için kısa, okunur biçime indirger.
@@ -130,10 +231,11 @@ export function formatSmokeReport({
     `TV Smoke Testi (video: ${safeId})`,
     formatSingleTestLine('Test A (youtube-nocookie iframe)', testA),
     formatSingleTestLine('Test B (iframe_api + YT.Player)', testB),
-    `Origin: ${safeOrigin}`,
-    `UA: ${shortUa}`,
-    `Not: ${SMOKE_CSP_NOTE}`,
   ];
+  if (testB && testB.apiPreloaded) {
+    lines.push(SMOKE_API_PRELOADED_NOTE);
+  }
+  lines.push(`Origin: ${safeOrigin}`, `UA: ${shortUa}`, `Not: ${SMOKE_CSP_NOTE}`);
   return lines.join('\n');
 }
 
@@ -187,7 +289,9 @@ function runTestA({ videoId, timeoutMs }) {
     }
 
     function onViolation(e) {
-      violations.push(collectCspViolation(e));
+      const violation = collectCspViolation(e);
+      if (!isYouTubeCspViolation(violation)) return;
+      violations.push(violation);
       if (settleTimer === null) {
         settleTimer = setTimeout(() => {
           finish({ passed: false, detail: 'CSP ihlali yakalandı' });
@@ -233,11 +337,12 @@ function runTestB({ videoId, timeoutMs }) {
   return new Promise((resolve) => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const violations = [];
+    const apiPreloaded = Boolean(window.YT && typeof window.YT.Player === 'function');
     let settled = false;
     let mainTimer = null;
     let settleTimer = null;
     let host = null;
-    let addedScript = null;
+    let scriptHandle = null;
     let player = null;
     let installedReadyHook = false;
     let prevReadyCallback = null;
@@ -274,8 +379,9 @@ function runTestB({ videoId, timeoutMs }) {
       if (host && host.parentNode) {
         host.parentNode.removeChild(host);
       }
-      if (addedScript && addedScript.parentNode) {
-        addedScript.parentNode.removeChild(addedScript);
+      if (scriptHandle) {
+        scriptHandle.cleanup();
+        scriptHandle = null;
       }
 
       const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -289,11 +395,14 @@ function runTestB({ videoId, timeoutMs }) {
         detail: detail || (error ? String(error) : ''),
         violations,
         durationMs,
+        apiPreloaded,
       });
     }
 
     function onViolation(e) {
-      violations.push(collectCspViolation(e));
+      const violation = collectCspViolation(e);
+      if (!isYouTubeCspViolation(violation)) return;
+      violations.push(violation);
       if (settleTimer === null) {
         settleTimer = setTimeout(() => {
           finish({ passed: false, detail: 'CSP ihlali yakalandı' });
@@ -349,7 +458,7 @@ function runTestB({ videoId, timeoutMs }) {
         finish({ timedOut: true });
       }, timeoutMs);
 
-      if (window.YT && typeof window.YT.Player === 'function') {
+      if (apiPreloaded) {
         mountPlayer();
         return;
       }
@@ -368,15 +477,18 @@ function runTestB({ videoId, timeoutMs }) {
       };
       window.onYouTubeIframeAPIReady = readyWrapper;
 
-      const script = document.createElement('script');
-      script.src = YOUTUBE_IFRAME_API_URL;
-      script.async = true;
-      script.dataset.tvSmokeTest = 'iframe-api';
-      script.addEventListener('error', () => {
-        finish({ error: 'iframe_api betiği yüklenemedi' });
+      scriptHandle = attachOrCreateIframeApiScript(document, {
+        url: YOUTUBE_IFRAME_API_URL,
+        onLoad: () => {
+          if (settled) return;
+          if (window.YT && typeof window.YT.Player === 'function') {
+            mountPlayer();
+          }
+        },
+        onError: () => {
+          finish({ error: 'iframe_api betiği yüklenemedi' });
+        },
       });
-      addedScript = script;
-      (document.head || document.body).appendChild(script);
     } catch (err) {
       finish({ error: err instanceof Error ? err.message : 'Test B başlatılamadı' });
     }
