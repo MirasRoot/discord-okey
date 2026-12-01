@@ -22,6 +22,7 @@ import {
 import { createOkeyUI } from './okey-ui.js';
 import { adjustTableNameplates } from './okey-hud.js';
 import { installAudioUnlock } from './audio-engine.js';
+import { playIntro } from './intro.js';
 import { isSoundMuted, setSoundMuted } from './okey-sound.js';
 import { createSettingsPanel, settings } from './settings.js';
 import { createTeaFlightManager } from './tea.js';
@@ -2061,6 +2062,12 @@ function startDiscordAuth() {
 
 // 3D sahne ve render döngüsü Discord girişinden bağımsız ve önce başlar
 requestAnimationFrame(animate);
+// S5 giriş videosu dünya yüklenirken üstte oynar; hata verse de oyun açılışı sürer
+try {
+  playIntro();
+} catch {
+  // intro isteğe bağlıdır
+}
 if (inDiscord) {
   startDiscordAuth();
 }

@@ -168,3 +168,10 @@ export const INTERACT = {
   PUNCH_COOLDOWN_MS: 1000,
   TEA_COOLDOWN_MS: 3000,
 };
+
+// S5 giriş (intro) videosu: aynı kaynaklı (public/) sabit yol; dosya yoksa intro sessizce atlanır
+export const INTRO_VIDEO_URL = '/intro/intro.webm';
+export const INTRO_STORAGE_KEY = 'kahvehane.introSonGosterim';
+export const INTRO_START_TIMEOUT_MS = 1500;
+// Oynatma başladıktan sonra intro'nun en fazla kalacağı süre (takılan akışa karşı emniyet)
+export const INTRO_MAX_PLAY_MS = 15000;

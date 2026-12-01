@@ -196,3 +196,24 @@ export function resume() {
   }
   return Promise.resolve(c);
 }
+
+// Bir medya öğesinin (ör. intro videosu) sesini müzik kanalına bağlar; master/müzik seviyesi ve açık/kapalı durumu geçerli olur.
+// Bağlanamazsa (bağlam yok/askıda, öğe zaten bağlı) null döner; başarıda bağlantıyı kesen bir fonksiyon döner.
+export function connectMediaToMusic(mediaEl) {
+  if (!mediaEl || typeof mediaEl !== 'object') return null;
+  const c = ensureContext();
+  if (!c || c.state !== 'running' || !musicGain || typeof c.createMediaElementSource !== 'function') return null;
+  try {
+    const src = c.createMediaElementSource(mediaEl);
+    src.connect(musicGain);
+    return () => {
+      try {
+        src.disconnect();
+      } catch {
+        // zaten bağlı değil
+      }
+    };
+  } catch {
+    return null;
+  }
+}
