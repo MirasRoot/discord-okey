@@ -173,3 +173,5 @@ export const INTERACT = {
 export const INTRO_VIDEO_URL = '/intro/intro.webm';
 export const INTRO_STORAGE_KEY = 'kahvehane.introSonGosterim';
 export const INTRO_START_TIMEOUT_MS = 1500;
+// Oynatma başladıktan sonra intro'nun en fazla kalacağı süre (takılan akışa karşı emniyet)
+export const INTRO_MAX_PLAY_MS = 15000;

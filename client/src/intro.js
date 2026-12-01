@@ -1,7 +1,7 @@
 // S5 giriş (intro) yuvası: oyun açılırken kısa, atlanabilir, günde en fazla bir kez gösterilen video.
 // Video dosyası yoksa ya da oynatılamazsa sessizce atlanır; oyun açılışını asla engellemez.
 import { connectMediaToMusic, resume } from './audio-engine.js';
-import { INTRO_START_TIMEOUT_MS, INTRO_STORAGE_KEY, INTRO_VIDEO_URL } from './constants.js';
+import { INTRO_MAX_PLAY_MS, INTRO_START_TIMEOUT_MS, INTRO_STORAGE_KEY, INTRO_VIDEO_URL } from './constants.js';
 
 const ISO_GUN = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -40,6 +40,7 @@ export function shouldShowIntroNow({ storage, now = new Date() } = {}) {
 
 const CSS = `
 .intro-overlay{position:fixed;inset:0;z-index:90;background:#000;display:flex;align-items:center;justify-content:center;cursor:pointer;opacity:1}
+.intro-overlay[hidden]{display:none}
 .intro-overlay video{width:100%;height:100%;object-fit:contain}
 .intro-gec{position:absolute;right:20px;bottom:20px;padding:8px 18px;font:600 14px 'Segoe UI',system-ui,sans-serif;color:#fbf1dc;background:rgba(36,21,12,.75);border:1px solid #c9a24a;border-radius:6px;cursor:pointer}
 .intro-gec:hover,.intro-gec:focus-visible{background:rgba(58,36,22,.95);color:#f0d78c;outline:none}
@@ -73,11 +74,13 @@ export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } =
     let bitti = false;
     let zamanAsimi = null;
     let sesKes = null;
+    let bekcim = null; // oynatma başladıktan sonra takılma emniyeti
 
     const kapat = () => {
       if (bitti) return;
       bitti = true;
       clearTimeout(zamanAsimi);
+      clearTimeout(bekcim);
       window.removeEventListener('keydown', onKey, true);
       overlay.removeEventListener('click', kapat);
       video.removeEventListener('ended', kapat);
@@ -96,7 +99,10 @@ export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } =
     };
     function onKey(e) {
       if (e.key === 'Escape' || e.key === ' ' || e.key === 'Enter') {
+        // Oyunun kendi keydown dinleyicisine (Esc = ayarlar vb.) ulaşmasın
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         kapat();
       }
     }
@@ -105,6 +111,10 @@ export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } =
       clearTimeout(zamanAsimi);
       overlay.hidden = false;
       writeLastShown(today, storage);
+      // Klavye yalnızca intro gerçekten görünürken yakalanır
+      window.addEventListener('keydown', onKey, true);
+      // Akış sonsuza dek takılırsa (ended/error gelmezse) kendiliğinden kapat
+      if (!bekcim) bekcim = setTimeout(kapat, INTRO_MAX_PLAY_MS); // yalnız ilk başlayışta kurulur
     }
 
     document.head.appendChild(style);
@@ -113,7 +123,6 @@ export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } =
     video.addEventListener('ended', kapat);
     video.addEventListener('error', kapat);
     video.addEventListener('playing', basladi);
-    window.addEventListener('keydown', onKey, true);
     zamanAsimi = setTimeout(kapat, INTRO_START_TIMEOUT_MS);
 
     (async () => {
