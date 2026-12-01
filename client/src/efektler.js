@@ -47,7 +47,21 @@ export function strideForSpeed(speed) {
   return speed > 5.2 ? 1.25 : 0.85;
 }
 
-// Yürüyen oyuncunun biriken mesafesinden kaç adım sesi çıkacağını hesaplar
+// Yürüme animasyonunda ayağın yere bastığı an sayısı: bacak sin(faz) ile salınır, ayak en öne
+// uzandığında (faz = π/2 + kπ) temas eder. prev -> next arasında geçilen temas sayısı (en çok 2).
+export function ayakTemasSayisi(prevPhase, nextPhase) {
+  if (!Number.isFinite(prevPhase) || !Number.isFinite(nextPhase) || nextPhase <= prevPhase) return 0;
+  const sira = (ph) => Math.floor((ph - Math.PI / 2) / Math.PI);
+  return Math.min(sira(nextPhase) - sira(prevPhase), 2);
+}
+
+// Animasyonun ayak temas sayacından bu karede çalınacak adım sesi sayısı (sayaç geri giderse 0)
+export function temasFarki(onceki, simdiki) {
+  if (!Number.isFinite(onceki) || !Number.isFinite(simdiki) || simdiki <= onceki) return 0;
+  return Math.min(simdiki - onceki, 2);
+}
+
+// Yürüyen oyuncunun biriken mesafesinden kaç adım sesi çıkacağını hesaplar (avatar sayacı yoksa yedek)
 export function stepAdvance(accum, speed, dt, anim = 'walk') {
   if (anim !== 'walk' || !(speed > MOVING_MIN_SPEED) || !(dt > 0)) return { accum: 0, steps: 0 };
   const stride = strideForSpeed(speed);
@@ -258,11 +272,20 @@ export function createEfektler() {
         stepAccum.delete(p.id);
         continue;
       }
-      const speed = Number.isFinite(p.speed) ? p.speed : 0;
-      const res = stepAdvance(stepAccum.get(p.id) || 0, speed, Math.min(dt, 0.1), p.anim);
-      if (res.accum > 0) stepAccum.set(p.id, res.accum);
-      else stepAccum.delete(p.id);
-      if (res.steps > 0) {
+      let steps = 0;
+      const temas = p.avatar && typeof p.avatar.getFootfalls === 'function' ? p.avatar.getFootfalls() : NaN;
+      if (Number.isFinite(temas)) {
+        // Ses animasyondaki ayak temasına bağlı: ilk karede yalnız sayaç kaydedilir
+        if (stepAccum.has(p.id)) steps = temasFarki(stepAccum.get(p.id), temas);
+        stepAccum.set(p.id, temas);
+      } else {
+        const speed = Number.isFinite(p.speed) ? p.speed : 0;
+        const res = stepAdvance(stepAccum.get(p.id) || 0, speed, Math.min(dt, 0.1), p.anim);
+        if (res.accum > 0) stepAccum.set(p.id, res.accum);
+        else stepAccum.delete(p.id);
+        steps = res.steps;
+      }
+      if (steps > 0) {
         const surface = surfaceAt(p.x, p.z);
         play('step', p.id, p.x, p.z, (ctx, out, t, v) => synthStep(ctx, out, t, surface, v));
       }

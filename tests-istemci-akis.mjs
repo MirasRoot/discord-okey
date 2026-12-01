@@ -69,6 +69,8 @@ import {
   stepAdvance,
   strideForSpeed,
   surfaceAt,
+  ayakTemasSayisi,
+  temasFarki,
 } from './client/src/efektler.js';
 import { makeTileable } from './client/src/world-textures.js';
 import { buildTableRules } from './client/src/okey-kurallar.js';
@@ -2256,6 +2258,30 @@ test('efektler: koşu (6.8 m/s) her adımı korur, yürüyüş düzenli kalır',
     assert.ok(steps > 10);
     assert.equal(played, steps, `${anim}: ${steps} adımın ${played} tanesi çalındı`);
   }
+});
+
+test('efektler: adım sesi animasyondaki ayak temasına bağlı', () => {
+  const P = Math.PI;
+  // Ayak teması faz π/2 + kπ'de: 0 -> π/2 bir temas, π/2'den hemen sonra -> π yok, π -> 3π/2 bir temas
+  assert.equal(ayakTemasSayisi(0, P / 2 + 1e-9), 1);
+  assert.equal(ayakTemasSayisi(P / 2 + 1e-9, P), 0);
+  assert.equal(ayakTemasSayisi(P, 1.5 * P + 1e-9), 1);
+  assert.equal(ayakTemasSayisi(0, 10 * P), 2); // uzun kare: en çok 2
+  assert.equal(ayakTemasSayisi(1, 1), 0);
+  assert.equal(ayakTemasSayisi(NaN, 1), 0);
+  // 8.5 rad/sn kadansla 2 sn yürüyüş: her yarım döngüde bir temas (~5.4/sn), 60 fps kare kare
+  let faz = 0;
+  let toplam = 0;
+  for (let i = 0; i < 120; i++) {
+    const once = faz;
+    faz += (1 / 60) * 8.5;
+    toplam += ayakTemasSayisi(once, faz);
+  }
+  assert.equal(toplam, Math.floor((faz - P / 2) / P) + 1);
+  assert.equal(temasFarki(3, 4), 1);
+  assert.equal(temasFarki(4, 4), 0);
+  assert.equal(temasFarki(5, 2), 0);
+  assert.equal(temasFarki(0, 9), 2);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
