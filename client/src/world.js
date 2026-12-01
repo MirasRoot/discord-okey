@@ -9,6 +9,9 @@ import {
   OKEY_TABLES,
   PLAYER_RADIUS,
   RAIL_SEGMENTS_Z,
+  BLUE_RUG_SPOTS,
+  RED_RUG_SPOTS,
+  RUG_SIZE,
   SEMAVER_COUNTER,
   SIDE_TABLES,
   TV_SOFAS,
@@ -426,16 +429,9 @@ export function buildWorld(scene) {
 
   // Kilimler: okey yuvaları sırayla kırmızı/lacivert + lounge + TV köşesi + giriş paspası (2 InstancedMesh)
   // 16:9 kilim dokusuna yakın 6.4x4.1 oran; uçlardaki açık saçak kenarı UV ile kırpılır, kenarlıklar tam oturur
-  const rugGeo = new THREE.PlaneGeometry(6.4, 4.1);
-  const redRugSpots = [
-    ...OKEY_TABLE_SLOTS.filter((_, i) => i % 2 === 0).map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
-    { x: -13.4, z: 8.8, sx: 0.92, sz: 1.0, ry: Math.PI / 2 },
-    { x: 0, z: 15.6, sx: 0.48, sz: 0.48, ry: 0 },
-  ];
-  const blueRugSpots = [
-    ...OKEY_TABLE_SLOTS.filter((_, i) => i % 2 === 1).map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
-    { x: 6.6, z: -14.7, sx: 0.72, sz: 0.76, ry: 0 },
-  ];
+  const rugGeo = new THREE.PlaneGeometry(RUG_SIZE.w, RUG_SIZE.d);
+  const redRugSpots = RED_RUG_SPOTS;
+  const blueRugSpots = BLUE_RUG_SPOTS;
   function addRugInstances(spots, assetName, fallbackColor) {
     if (spots.length === 0) return;
     const mesh = new THREE.InstancedMesh(

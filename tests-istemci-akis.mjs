@@ -62,6 +62,14 @@ import {
 import { LOUNGE_SEATS, OKEY_TABLES } from './client/src/constants.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
+import {
+  createVoiceLimiter,
+  distanceGain,
+  isSeatedPlayer,
+  stepAdvance,
+  strideForSpeed,
+  surfaceAt,
+} from './client/src/efektler.js';
 import { makeTileable } from './client/src/world-textures.js';
 import { buildTableRules } from './client/src/okey-kurallar.js';
 
@@ -2165,6 +2173,70 @@ test('intro: onKapandi gösterilmeyen intro için hemen ve tek kez çağrılır'
       },
     })
   );
+});
+
+// --- Ses efektleri: zemin, mesafe, adım ritmi, ses sınırı ---
+test('efektler: zemin türü parke / halı / kilim', () => {
+  assert.equal(surfaceAt(0, 5), 'parke');
+  assert.equal(surfaceAt(-14, -12), 'parke');
+  assert.equal(surfaceAt(13, 0), 'hali');
+  assert.equal(surfaceAt(-3.6, -2.5), 'kilim'); // masa 0 kilimi
+  assert.equal(surfaceAt(3.6, -2.5 + 2.0), 'kilim');
+  assert.equal(surfaceAt(0, 15.6), 'kilim'); // giriş paspası
+  assert.equal(surfaceAt(0, 12), 'parke');
+});
+
+test('efektler: dönmüş kilim (ry=90) sınırı yer değiştirir', () => {
+  // x:-13.4 z:8.8 sx .92 sz 1.0 ry PI/2 -> dünyada x yarı boyu ~2.05, z yarı boyu ~2.94
+  assert.equal(surfaceAt(-13.4 + 1.9, 8.8), 'kilim');
+  assert.equal(surfaceAt(-13.4 + 2.4, 8.8), 'parke');
+  assert.equal(surfaceAt(-13.4, 8.8 + 2.8), 'kilim');
+  assert.equal(surfaceAt(-13.4, 8.8 + 3.2), 'parke');
+});
+
+test('efektler: mesafe kazancı tam, azalan, 10 m ötesi sessiz', () => {
+  assert.equal(distanceGain(0), 1);
+  assert.equal(distanceGain(1.5), 1);
+  assert.ok(distanceGain(5) > 0 && distanceGain(5) < 1);
+  assert.ok(distanceGain(8) < distanceGain(5));
+  assert.equal(distanceGain(10), 0);
+  assert.equal(distanceGain(25), 0);
+  assert.equal(distanceGain(NaN), 0);
+  assert.equal(distanceGain(-1), 0);
+});
+
+test('efektler: adım ritmi hıza göre; duran/oturan adım üretmez', () => {
+  assert.ok(strideForSpeed(6.8) > strideForSpeed(4));
+  let accum = 0;
+  let steps = 0;
+  for (let i = 0; i < 60; i++) {
+    const r = stepAdvance(accum, 4, 1 / 60, 'walk'); // 1 sn yürüyüş
+    accum = r.accum;
+    steps += r.steps;
+  }
+  assert.ok(steps >= 4 && steps <= 5, `yürüyüş adım sayısı ${steps}`);
+  assert.deepEqual(stepAdvance(0.5, 0, 0.016, 'walk'), { accum: 0, steps: 0 });
+  assert.deepEqual(stepAdvance(0.5, 4, 0.016, 'idle'), { accum: 0, steps: 0 });
+  assert.deepEqual(stepAdvance(0.5, 4, 0.016, 'sit'), { accum: 0, steps: 0 });
+  assert.ok(stepAdvance(0, 4, 5, 'walk').steps <= 2); // uzun kare patlama yapmaz
+});
+
+test('efektler: oturma durumu seat/salon/yanci ile', () => {
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null }), false);
+  assert.equal(isSeatedPlayer({ seat: 0, salon: null, yanci: null }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: 2, yanci: null }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: 1 }), true);
+  assert.equal(isSeatedPlayer(null), false);
+});
+
+test('efektler: ses sınırlayıcı anahtar beklemesi ve tür penceresi', () => {
+  const lim = createVoiceLimiter({ cooldownMs: 200, maxPerWindow: 2, windowMs: 100 });
+  assert.equal(lim.tryAcquire('step', 'a', 0), true);
+  assert.equal(lim.tryAcquire('step', 'a', 50), false); // aynı oyuncu bekleme
+  assert.equal(lim.tryAcquire('step', 'b', 50), true);
+  assert.equal(lim.tryAcquire('step', 'c', 60), false); // pencere dolu (2)
+  assert.equal(lim.tryAcquire('punch', 'c', 60), true); // başka tür etkilenmez
+  assert.equal(lim.tryAcquire('step', 'c', 300), true); // pencere ve bekleme geçti
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

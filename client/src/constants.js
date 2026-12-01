@@ -44,6 +44,18 @@ export const OKEY_TABLE_SLOTS = [
   { x: 3.6, z: -9.5 },
 ];
 
+// Kilim yerleşimi (world.js çizer, efektler.js ayak sesi yüzeyi için okur): 6.4x4.1 m düzlem * sx/sz, ry ile döner
+export const RUG_SIZE = { w: 6.4, d: 4.1 };
+export const RED_RUG_SPOTS = [
+  ...OKEY_TABLE_SLOTS.filter((_, i) => i % 2 === 0).map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
+  { x: -13.4, z: 8.8, sx: 0.92, sz: 1.0, ry: Math.PI / 2 },
+  { x: 0, z: 15.6, sx: 0.48, sz: 0.48, ry: 0 },
+];
+export const BLUE_RUG_SPOTS = [
+  ...OKEY_TABLE_SLOTS.filter((_, i) => i % 2 === 1).map((s) => ({ x: s.x, z: s.z, sx: 1, sz: 1, ry: 0 })),
+  { x: 6.6, z: -14.7, sx: 0.72, sz: 0.76, ry: 0 },
+];
+
 // Aktif okey masaları — server-rs/src/world.rs TABLE_DEFS ile eşleşir.
 // 3. masa: buraya { id: 2, x: -3.6, z: -9.5 } satırı (+ sunucuda TABLE_DEFS satırı).
 const OKEY_TABLE_COORDS = [

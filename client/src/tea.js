@@ -67,7 +67,8 @@ const ARC_HEIGHT = 2.6;
 const HOLD_DURATION = 3.0; // saniye
 
 // Semaverden hedef oyuncunun eline uçan çay bardaklarını yönetir
-export function createTeaFlightManager(scene) {
+// onArrive(x, z): bardak alıcının eline vardığında (şıngırtı sesi için)
+export function createTeaFlightManager(scene, onArrive) {
   const activeFlights = [];
   const pool = [];
   const tmpTargetPos = new THREE.Vector3();
@@ -133,6 +134,7 @@ export function createTeaFlightManager(scene) {
       if (t >= 1) {
         releaseMesh(f.mesh);
         activeFlights.splice(i, 1);
+        if (typeof onArrive === 'function') onArrive(f.lastX, f.lastZ);
         if (avatar) {
           avatar.holdTea(HOLD_DURATION);
         }

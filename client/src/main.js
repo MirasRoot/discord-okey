@@ -5,6 +5,7 @@ import { createCameraControls } from './camera-controls.js';
 import { INTERACT, LOUNGE_SEATS, MAP_LIMIT, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createTargetHighlight, pickCrosshairTarget, pickProximitySeat } from './hedef.js';
+import { createEfektler } from './efektler.js';
 import { createIkram } from './ikram.js';
 import { createRemoteInterp, lerpAngle } from './interp.js';
 import { createNetClient } from './net.js';
@@ -107,7 +108,7 @@ function initSceneWithRetry() {
       }
       // perf kurulumu 0x0 iframe boyutunda setSize(0,0) yaptıysa güvenli boyuta sabitle
       renderer.setSize(width, height);
-      const teaFlights = createTeaFlightManager(scene);
+      const teaFlights = createTeaFlightManager(scene, (x, z) => efektler.teaArrived(x, z));
       const targetHighlight = createTargetHighlight(scene);
       createdTargetHighlight = targetHighlight;
 
@@ -166,6 +167,7 @@ function initSceneWithRetry() {
 
 const sceneBoot = initSceneWithRetry();
 const { scene, camera, renderer, world, perf, teaFlights, targetHighlight } = sceneBoot;
+const efektler = createEfektler(); // ayak/yumruk/çay/sandalye sesleri (efektler.js)
 let lastViewportW = sceneBoot.lastViewportW;
 let lastViewportH = sceneBoot.lastViewportH;
 let webglContextLost = false;
@@ -1371,6 +1373,7 @@ function handleServerMessage(msg) {
 
     if (attacker && (attacker.id !== myId || recvNow - lastPunchSentAt > 1500)) {
       attacker.avatar.triggerPunch();
+      efektler.punch(attacker, victim);
     }
     if (victim) {
       victim.avatar.triggerStagger();
@@ -1537,6 +1540,7 @@ window.addEventListener('keydown', (e) => {
       if (now - lastPunchSentAt >= INTERACT.PUNCH_COOLDOWN_MS) {
         lastPunchSentAt = now;
         me.avatar.triggerPunch();
+        efektler.punch(me, null);
         net.send({ t: 'punch', target: aimedTarget.player.id });
       }
     }
@@ -2047,6 +2051,7 @@ function animate(now) {
   }
 
   teaFlights.update(dt, getAvatarById);
+  efektler.update(players, myId, dt);
   ikram.update(now);
 
   if (!webglContextLost) {
