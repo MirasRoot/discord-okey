@@ -22,6 +22,7 @@ import {
 import { createOkeyUI } from './okey-ui.js';
 import { adjustTableNameplates } from './okey-hud.js';
 import { installAudioUnlock } from './audio-engine.js';
+import { createAmbiyans } from './ambiyans.js';
 import { playIntro } from './intro.js';
 import { isSoundMuted, setSoundMuted } from './okey-sound.js';
 import { createSettingsPanel, settings } from './settings.js';
@@ -829,7 +830,22 @@ const okeyUI = createOkeyUI({
   showScoreIndicator: settings.getKey('puanGostergesi'),
 });
 
+// S2 ambiyans: ses bağlamı açılıp intro kapanınca müzik kanalında başlar; hata oyunu durdurmaz
+let ambiyans = null;
+try {
+  ambiyans = createAmbiyans();
+  ambiyans.kur();
+} catch {
+  ambiyans = null;
+}
+
 settings.onChange((next, changed) => {
+  if (
+    ambiyans &&
+    (changed.includes('muzikAcik') || changed.includes('muzikSeviyesi') || changed.includes('sesSeviyesi'))
+  ) {
+    ambiyans.guncelle();
+  }
   if (changed.includes('kalite')) perf.setQuality(next.kalite);
   if (changed.includes('perfKatmani')) perf.setPerfVisible(next.perfKatmani);
   if (changed.includes('puanGostergesi')) okeyUI.setScoreIndicator(next.puanGostergesi);
@@ -2063,10 +2079,15 @@ function startDiscordAuth() {
 // 3D sahne ve render döngüsü Discord girişinden bağımsız ve önce başlar
 requestAnimationFrame(animate);
 // S5 giriş videosu dünya yüklenirken üstte oynar; hata verse de oyun açılışı sürer
+// Ambiyans intro ile çakışmasın: intro kapandıktan (ya da hiç gösterilmedikten) sonra başlar
+const introKapandi = () => {
+  if (ambiyans) ambiyans.introBitti();
+};
 try {
-  playIntro();
+  playIntro({ onKapandi: introKapandi });
 } catch {
   // intro isteğe bağlıdır
+  introKapandi();
 }
 if (inDiscord) {
   startDiscordAuth();

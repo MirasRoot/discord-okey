@@ -3,7 +3,20 @@
 
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { shouldShowIntro, shouldShowIntroNow, todayISO } from './client/src/intro.js';
+import { playIntro, shouldShowIntro, shouldShowIntroNow, todayISO } from './client/src/intro.js';
+import {
+  AMBIYANS_IC_SEVIYE,
+  MAKAMLAR,
+  TONIK_HZ,
+  ambiyansCalmali,
+  bolumSec,
+  createAmbiyans,
+  cumleUret,
+  dereceFrekansi,
+  donguluGurultu,
+  sonrakiDerece,
+  tohumluRastgele,
+} from './client/src/ambiyans.js';
 import {
   diffPenalties,
   formatPenaltyNotice,
@@ -472,7 +485,7 @@ test('ayarlar okunamazsa veya bozuksa varsayılan değerler döner', () => {
   assert.deepEqual(loadSettings(null), {
     puanGostergesi: false,
     sesSeviyesi: 0.8,
-    muzikSeviyesi: 0.35,
+    muzikSeviyesi: 0.25,
     muzikAcik: true,
     efektSeviyesi: 0.8,
     fareHassasiyeti: 1.0,
@@ -508,7 +521,7 @@ test('ayarlar okunamazsa veya bozuksa varsayılan değerler döner', () => {
     {
       puanGostergesi: true,
       sesSeviyesi: 1,
-      muzikSeviyesi: 0.35,
+      muzikSeviyesi: 0.25,
       muzikAcik: true,
       efektSeviyesi: 0.8,
       fareHassasiyeti: 0.2,
@@ -545,7 +558,7 @@ test('ayar deposu localStorage yazar ve onChange olayını doğru tetikler', () 
   assert.deepEqual(reloaded, {
     puanGostergesi: true,
     sesSeviyesi: 0.45,
-    muzikSeviyesi: 0.35,
+    muzikSeviyesi: 0.25,
     muzikAcik: true,
     efektSeviyesi: 0.8,
     fareHassasiyeti: 1.0,
@@ -1831,7 +1844,7 @@ test('ses ayarları normalizasyonu: eski kayıtta yeni alanlar varsayılanla gel
   assert.deepEqual(loadSettings(legacyStorage), {
     puanGostergesi: true,
     sesSeviyesi: 0.6,
-    muzikSeviyesi: 0.35,
+    muzikSeviyesi: 0.25,
     muzikAcik: true,
     efektSeviyesi: 0.8,
     fareHassasiyeti: 1.25,
@@ -1869,7 +1882,7 @@ test('ses ayarları normalizasyonu: eski kayıtta yeni alanlar varsayılanla gel
     {
       puanGostergesi: false,
       sesSeviyesi: 0.8,
-      muzikSeviyesi: 0.35,
+      muzikSeviyesi: 0.25,
       muzikAcik: false,
       efektSeviyesi: 0,
       fareHassasiyeti: 1.0,
@@ -1908,6 +1921,250 @@ test('intro: depolama hata fırlatırsa gösterilir, çökmez', () => {
   const bugunKayitli = { getItem: () => '2026-12-01' };
   assert.equal(shouldShowIntroNow({ storage: bugunKayitli, now: new Date(2026, 11, 1) }), false);
   assert.equal(todayISO(new Date(2026, 0, 5)), '2026-01-05');
+});
+
+// --- 18) S2 ambiyans: saf yardımcılar, varsayılan seviye ve başlat/durdur durum makinesi ---
+test('ambiyans: dereceFrekansi makam sentlerini ve oktavları doğru çevirir', () => {
+  const yakin = (a, b) => Math.abs(a - b) < 1e-6;
+  assert.ok(yakin(dereceFrekansi('hicaz', 0), TONIK_HZ));
+  assert.ok(yakin(dereceFrekansi('hicaz', 7), TONIK_HZ * 2));
+  assert.ok(yakin(dereceFrekansi('ussak', -7), TONIK_HZ / 2));
+  // Güçlü (5'li, 702 sent) iki makamda aynı
+  assert.ok(yakin(dereceFrekansi('hicaz', 4), dereceFrekansi('ussak', 4)));
+  // Hicaz 2. derecesi Uşşak'tan pes, 3. derecesi tiz (artık ikili)
+  assert.ok(dereceFrekansi('hicaz', 1) < dereceFrekansi('ussak', 1));
+  assert.ok(dereceFrekansi('hicaz', 2) > dereceFrekansi('ussak', 2));
+  // Bilinmeyen makam Hicaz'a düşer, sayı dışı derece 0 sayılır
+  assert.ok(yakin(dereceFrekansi('yok', 3), dereceFrekansi('hicaz', 3)));
+  assert.ok(yakin(dereceFrekansi('hicaz', 'x'), TONIK_HZ));
+});
+
+test('ambiyans: cümleler 2-5 nota, artan ofsetli, aralık içinde ve durakta biter', () => {
+  const rnd = tohumluRastgele(42);
+  for (let i = 0; i < 300; i += 1) {
+    const c = cumleUret(rnd, { baslangic: Math.floor(rnd() * 15) - 3 });
+    assert.ok(c.length >= 2 && c.length <= 5);
+    assert.equal(c[0].ofset, 0);
+    for (let k = 1; k < c.length; k += 1) {
+      assert.ok(c[k].ofset > c[k - 1].ofset);
+      assert.ok(Math.abs(c[k].derece - c[k - 1].derece) <= 7);
+    }
+    for (const n of c) {
+      assert.ok(n.derece >= -3 && n.derece <= 11);
+      assert.ok(n.hiz >= 0.55 && n.hiz <= 1);
+    }
+    assert.ok([0, 4, 7].includes(c[c.length - 1].derece));
+    assert.ok(c[c.length - 1].ofset < 6); // cümle kısa kalır
+  }
+  // Rastgele yürüyüş sınırları aşmaz
+  const r2 = tohumluRastgele(7);
+  let d = 11;
+  for (let i = 0; i < 1000; i += 1) {
+    d = sonrakiDerece(d, r2);
+    assert.ok(d >= -3 && d <= 11);
+  }
+});
+
+test('ambiyans: bölüm seçimi ve tohumlu üreteç belirlenimci', () => {
+  const a = tohumluRastgele(5);
+  const b = tohumluRastgele(5);
+  for (let i = 0; i < 20; i += 1) assert.equal(a(), b());
+  const rnd = tohumluRastgele(9);
+  for (let i = 0; i < 100; i += 1) {
+    const bl = bolumSec(rnd, i % 2 ? 'ussak' : null);
+    assert.ok(bl.makam in MAKAMLAR);
+    assert.ok(bl.sureSn >= 90 && bl.sureSn <= 180);
+    assert.ok(bl.cumleAraligi[0] < bl.cumleAraligi[1]);
+    assert.ok(bl.mirildanma >= 0.55 && bl.mirildanma <= 1);
+  }
+});
+
+test('ambiyans: ambiyansCalmali tüm koşulları ister', () => {
+  const tam = { kilitAcik: true, introBitti: true, muzikAcik: true, seviye: 0.16, gorunur: true };
+  assert.equal(ambiyansCalmali(tam), true);
+  for (const k of ['kilitAcik', 'introBitti', 'muzikAcik', 'gorunur']) {
+    assert.equal(ambiyansCalmali({ ...tam, [k]: false }), false, k);
+  }
+  assert.equal(ambiyansCalmali({ ...tam, seviye: 0 }), false);
+  assert.equal(ambiyansCalmali({ ...tam, seviye: NaN }), false);
+  assert.equal(ambiyansCalmali(), false);
+});
+
+test('ambiyans: döngülü gürültü sınırlı ve döngü ekleminde sıçrama yapmaz', () => {
+  const veri = donguluGurultu(48000, 4800, tohumluRastgele(3));
+  assert.equal(veri.length, 48000);
+  let tepe = 0;
+  let maksAdim = 0;
+  for (let i = 0; i < veri.length; i += 1) {
+    assert.ok(Number.isFinite(veri[i]));
+    tepe = Math.max(tepe, Math.abs(veri[i]));
+    if (i > 0) maksAdim = Math.max(maksAdim, Math.abs(veri[i] - veri[i - 1]));
+  }
+  assert.ok(tepe <= 1);
+  const eklem = Math.abs(veri[0] - veri[veri.length - 1]);
+  assert.ok(eklem <= maksAdim + 1e-6, `eklem ${eklem} > en büyük iç adım ${maksAdim}`);
+});
+
+test('ambiyans: varsayılan müzik seviyesi efektlerin belirgin altında', () => {
+  const muzik = effectiveGain({ master: DEFAULT_SETTINGS.sesSeviyesi, kanal: DEFAULT_SETTINGS.muzikSeviyesi });
+  const efekt = effectiveGain({ master: DEFAULT_SETTINGS.sesSeviyesi, kanal: DEFAULT_SETTINGS.efektSeviyesi });
+  const db = 20 * Math.log10(muzik / efekt);
+  assert.ok(db <= -9 && db >= -14, `müzik/efekt farkı ${db.toFixed(1)} dB`);
+  // Ambiyans veriyolu tepe seviyesi 1'i aşmaz; varsayılanda toplam tepe ~-16 dBFS altında
+  assert.ok(AMBIYANS_IC_SEVIYE <= 1);
+  assert.ok(20 * Math.log10(muzik * AMBIYANS_IC_SEVIYE) < -16);
+});
+
+function sahteSesBaglami() {
+  const param = (v = 0) => ({
+    value: v,
+    olaylar: [],
+    setValueAtTime(x, t) { this.olaylar.push(['set', x, t]); },
+    linearRampToValueAtTime(x, t) { this.olaylar.push(['lin', x, t]); },
+    exponentialRampToValueAtTime(x, t) { this.olaylar.push(['exp', x, t]); },
+    setTargetAtTime(x, t, k) { this.olaylar.push(['hedef', x, t, k]); },
+    cancelScheduledValues() {},
+    cancelAndHoldAtTime() {},
+  });
+  const ctx = {
+    state: 'suspended',
+    currentTime: 0,
+    sampleRate: 8000,
+    baslayan: 0,
+    duran: 0,
+    kopan: 0,
+    dinleyiciler: {},
+    addEventListener(ad, fn) { this.dinleyiciler[ad] = fn; },
+  };
+  const dugum = (ek = {}) => ({
+    connect() {},
+    disconnect() { ctx.kopan += 1; },
+    ...ek,
+  });
+  const kaynak = (ek) =>
+    dugum({
+      start() { ctx.baslayan += 1; },
+      stop() { ctx.duran += 1; },
+      ...ek,
+    });
+  ctx.createGain = () => dugum({ gain: param(1) });
+  ctx.createBiquadFilter = () => dugum({ type: '', frequency: param(350), Q: param(1) });
+  ctx.createDelay = () => dugum({ delayTime: param(0) });
+  ctx.createOscillator = () => kaynak({ type: '', frequency: param(440), detune: param(0) });
+  ctx.createBufferSource = () => kaynak({ buffer: null, loop: false, playbackRate: param(1) });
+  ctx.createBuffer = (_k, n, sr) => {
+    const d = new Float32Array(n);
+    return { sampleRate: sr, getChannelData: () => d };
+  };
+  return ctx;
+}
+
+test('ambiyans: kilit, intro, müzik ve görünürlük ile başlar/durur; kapalıyken zamanlayıcı yok', () => {
+  const ctx = sahteSesBaglami();
+  const cikis = { connect() {} };
+  const zamanlayicilar = new Map();
+  let sayac = 0;
+  let muzikAcik = true;
+  let seviye = 0.16;
+  let gizli = false;
+  const amb = createAmbiyans({
+    getContext: () => ctx,
+    getOutput: () => cikis,
+    isMusicOn: () => muzikAcik,
+    getMusicLevel: () => seviye,
+    isHidden: () => gizli,
+    random: tohumluRastgele(11),
+    setTimer: (fn, ms) => {
+      sayac += 1;
+      zamanlayicilar.set(sayac, { fn, ms });
+      return sayac;
+    },
+    clearTimer: (id) => zamanlayicilar.delete(id),
+  });
+  const tikCalistir = (adet) => {
+    for (let i = 0; i < adet; i += 1) {
+      const sira = [...zamanlayicilar.entries()];
+      zamanlayicilar.clear();
+      for (const [, z] of sira) z.fn();
+      ctx.currentTime += 0.5;
+    }
+  };
+
+  // Bağlam kilitli: intro bitse de çalmaz
+  assert.equal(amb.introBitti(), false);
+  assert.equal(ctx.baslayan, 0);
+  // Bağlam açıldı (statechange dinleyicisi kuruldu) -> başlar, yumuşak açılış rampası
+  assert.equal(typeof ctx.dinleyiciler.statechange, 'function');
+  ctx.state = 'running';
+  ctx.dinleyiciler.statechange();
+  assert.equal(amb.calisiyorMu(), true);
+  assert.ok(ctx.baslayan >= 5); // uğultu + 2 mırıltı + 2 dem
+  assert.equal(amb.durum().planliTik, true);
+
+  // 60 sn boyunca tik: tınlamalar planlanır, hata yok
+  const once = ctx.baslayan;
+  tikCalistir(120);
+  assert.ok(ctx.baslayan > once, 'tınlama planlanmadı');
+  assert.ok(amb.durum().bolum && amb.durum().bolum.makam in MAKAMLAR);
+
+  // Müzik kapandı -> durur, zamanlayıcı temizlenir (yalnız düğüm koparma işi kalabilir)
+  muzikAcik = false;
+  assert.equal(amb.guncelle(), false);
+  assert.equal(amb.durum().planliTik, false);
+  tikCalistir(3);
+  assert.ok(ctx.kopan > 0);
+  assert.equal(zamanlayicilar.size, 0);
+
+  // Tekrar açıldı -> başlar; sekme gizlenince durur; seviye 0 iken başlamaz
+  muzikAcik = true;
+  assert.equal(amb.guncelle(), true);
+  gizli = true;
+  assert.equal(amb.guncelle(), false);
+  gizli = false;
+  seviye = 0;
+  assert.equal(amb.guncelle(), false);
+  seviye = 0.16;
+  assert.equal(amb.guncelle(), true);
+  // Tekrarlı güncelle ikinci grafik kurmaz
+  const b = ctx.baslayan;
+  amb.guncelle();
+  assert.equal(ctx.baslayan, b);
+});
+
+test('ambiyans: bağlam yoksa veya çıkış alınamazsa sessizce çalmaz, hata fırlatmaz', () => {
+  const amb = createAmbiyans({
+    getContext: () => null,
+    getOutput: () => null,
+    isMusicOn: () => true,
+    getMusicLevel: () => 0.2,
+    isHidden: () => false,
+    setTimer: () => 0,
+    clearTimer: () => {},
+  });
+  assert.equal(amb.introBitti(), false);
+  const patlayan = createAmbiyans({
+    getContext: () => {
+      throw new Error('boom');
+    },
+    setTimer: () => 0,
+    clearTimer: () => {},
+  });
+  assert.doesNotThrow(() => patlayan.introBitti());
+  assert.equal(patlayan.calisiyorMu(), false);
+});
+
+test('intro: onKapandi gösterilmeyen intro için hemen ve tek kez çağrılır', () => {
+  let sayi = 0;
+  // Node ortamında document yok: intro gösterilmez, geri çağrı bir kez çalışır
+  playIntro({ onKapandi: () => (sayi += 1) });
+  assert.equal(sayi, 1);
+  assert.doesNotThrow(() =>
+    playIntro({
+      onKapandi: () => {
+        throw new Error('x');
+      },
+    })
+  );
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

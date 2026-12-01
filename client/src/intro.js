@@ -47,11 +47,22 @@ const CSS = `
 `;
 
 // Intro'yu oynatır. Video gerçekten başlarsa gösterim günü kaydedilir. Hiçbir koşulda hata fırlatmaz.
-export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } = {}) {
+// onKapandi: intro kapandığında ya da hiç gösterilmediğinde tam bir kez çağrılır (ör. ambiyansı başlatmak için).
+export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL, onKapandi } = {}) {
+  let bildirildi = false;
+  const bildir = () => {
+    if (bildirildi || typeof onKapandi !== 'function') return;
+    bildirildi = true;
+    try {
+      onKapandi();
+    } catch {
+      // geri çağrı hatası intro'yu etkilemez
+    }
+  };
   try {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined') return bildir();
     const today = todayISO(now);
-    if (!shouldShowIntro(readLastShown(storage), today)) return;
+    if (!shouldShowIntro(readLastShown(storage), today)) return bildir();
 
     const overlay = document.createElement('div');
     overlay.className = 'intro-overlay';
@@ -96,6 +107,7 @@ export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } =
       }
       overlay.remove();
       style.remove();
+      bildir();
     };
     function onKey(e) {
       if (e.key === 'Escape' || e.key === ' ' || e.key === 'Enter') {
@@ -145,5 +157,6 @@ export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL } =
     });
   } catch (err) {
     console.debug('intro atlandı', err && err.name);
+    bildir();
   }
 }

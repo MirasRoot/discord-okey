@@ -9,7 +9,8 @@ export const QUALITY_OPTIONS = Object.freeze(['otomatik', 'dusuk', 'orta', 'yuks
 export const DEFAULT_SETTINGS = Object.freeze({
   puanGostergesi: false,
   sesSeviyesi: 0.8,
-  muzikSeviyesi: 0.35,
+  // Kanal kazancı doğrusal: 0.25 x master 0.64 = ~0.16; efektlerin (0.8 -> ~0.51) ~10 dB altında
+  muzikSeviyesi: 0.25,
   muzikAcik: true,
   efektSeviyesi: 0.8,
   fareHassasiyeti: 1.0,
