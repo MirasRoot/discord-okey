@@ -4,18 +4,28 @@
 
 export const DEFAULT_SMOKE_VIDEO_ID = 'M7lc1UVf-VE';
 export const SMOKE_TIMEOUT_MS = 8000;
+export const PROXY_IFRAME_WINDOW_MS = 12000;
+export const PROXY_SCRIPT_SETTLE_MS = 1500;
+export const PROXY_CSP_VIOLATION_LIMIT = 15;
 export const SMOKE_CSP_NOTE =
   'A/B engelliyse sonraki adım Developer Portal URL Mapping denemesi';
 export const SMOKE_API_PRELOADED_NOTE =
   'Test B: API önceden yüklüydü (betik yükleme denenmedi)';
+export const PROXY_MAPPING_404_NOTE = 'Mapping eksikse 404 görülebilir';
 
 export const SMOKE_STATUS = Object.freeze({
   PASS: 'GEÇTİ',
+  PARTIAL: 'KISMEN',
   BLOCKED: 'ENGELLENDİ',
   TIMEOUT: 'ZAMAN AŞIMI',
 });
 
 const YOUTUBE_IFRAME_API_URL = 'https://www.youtube.com/iframe_api';
+export const PROXY_IFRAME_API_URL = '/.proxy/ytw/iframe_api';
+const PROXY_EMBED_PATH_PREFIX = '/.proxy/yt/embed/';
+const PROXY_WIDGET_API_RE = /(?:youtube(?:-nocookie)?\.com|\/\.proxy\/ytw?)\/s\/player\/|www-widgetapi/i;
+const MAX_RAW_VIOLATIONS = 200;
+const IGNORED_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
 const YOUTUBE_CSP_HOST_RE =
   /(?:^|\.)(?:youtube(?:-nocookie)?\.com|youtu\.be|ytimg\.com|googlevideo\.com|gstatic\.com)$/i;
 const NON_URI_CSP_TOKENS = new Set([
@@ -214,11 +224,362 @@ function formatSingleTestLine(label, res) {
 }
 
 /**
- * Test A ve Test B sonuçlarından panelde gösterilecek ve kopyalanacak raporu üretir.
+ * Discord URL Mapping (/yt) üzerinden göreli embed adresini üretir.
+ */
+export function buildProxyEmbedUrl(videoId = DEFAULT_SMOKE_VIDEO_ID) {
+  const safeId =
+    typeof videoId === 'string' && videoId.trim() ? videoId.trim() : DEFAULT_SMOKE_VIDEO_ID;
+  return `${PROXY_EMBED_PATH_PREFIX}${encodeURIComponent(safeId)}?playsinline=1&autoplay=0&enablejsapi=0`;
+}
+
+/**
+ * CSP blockedURI değerini tekilleştirme için host (veya inline/data/blob gibi belirteç) biçimine indirger.
+ */
+export function extractViolationHost(blockedURI) {
+  const raw = String(blockedURI || '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (NON_URI_CSP_TOKENS.has(lower)) return lower;
+  if (/^(?:data|blob|javascript|about|filesystem):/i.test(raw)) {
+    return raw.slice(0, raw.indexOf(':')).toLowerCase();
+  }
+  let candidate = raw;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
+    if (/\s/.test(candidate)) return raw.slice(0, 64);
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.host) return parsed.host.toLowerCase();
+  } catch {
+    // Ayrıştırılamazsa ham değeri kırparak dön
+  }
+  return raw.slice(0, 64);
+}
+
+/**
+ * Filtresiz CSP ihlallerini (direktif + blockedURI host) anahtarıyla tekilleştirip en çok maxItems kadar döner.
+ */
+export function dedupeViolationsByHost(violations, maxItems = PROXY_CSP_VIOLATION_LIMIT) {
+  const limit =
+    typeof maxItems === 'number' && Number.isFinite(maxItems) && maxItems > 0
+      ? Math.floor(maxItems)
+      : PROXY_CSP_VIOLATION_LIMIT;
+  if (!Array.isArray(violations) || violations.length === 0) {
+    return { items: [], totalUnique: 0, truncated: 0 };
+  }
+  const seen = new Set();
+  const allEntries = [];
+  for (let i = 0; i < violations.length; i++) {
+    const v = violations[i];
+    if (!v || typeof v !== 'object') continue;
+    const directive = String(v.directive || v.effectiveDirective || v.violatedDirective || '').trim();
+    const host = extractViolationHost(v.blockedURI);
+    const entry =
+      directive && host
+        ? `${directive} (${host})`
+        : directive || host || 'bilinmeyen CSP ihlali';
+    const key = entry.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      allEntries.push(entry);
+    }
+  }
+  const items = allEntries.slice(0, limit);
+  const totalUnique = allEntries.length;
+  const truncated = Math.max(0, totalUnique - items.length);
+  return { items, totalUnique, truncated };
+}
+
+/**
+ * Tekilleştirilmiş host + direktif CSP listesini okunur tek satır özete çevirir.
+ */
+export function formatHostViolationSummary(violations, maxItems = PROXY_CSP_VIOLATION_LIMIT) {
+  const { items, truncated } = dedupeViolationsByHost(violations, maxItems);
+  if (items.length === 0) return '';
+  const joined = items.join('; ');
+  return truncated > 0 ? `${joined} (+${truncated} daha)` : joined;
+}
+
+function normalizeSnippet(text, maxLen = 120) {
+  if (typeof text !== 'string') return '';
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
+}
+
+function isElementHidden(el, defaultView) {
+  if (!el || typeof el !== 'object') return true;
+  if (el.hidden === true) return true;
+  if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) {
+    return true;
+  }
+  if (defaultView && typeof defaultView.getComputedStyle === 'function') {
+    try {
+      const cs = defaultView.getComputedStyle(el);
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+        return true;
+      }
+    } catch {
+      // Hesaplanan stil erişilemezse mevcut kontrollerle devam et
+    }
+  }
+  return false;
+}
+
+function readVisibleTextContent(node, defaultView, maxChars = 400) {
+  if (!node || typeof node !== 'object') return '';
+  const childNodes = node.childNodes;
+  if (childNodes && typeof childNodes.length === 'number' && childNodes.length > 0) {
+    const chunks = [];
+    let totalLen = 0;
+    const walk = (cur) => {
+      if (!cur || totalLen >= maxChars) return;
+      const nt = cur.nodeType;
+      if (nt === 3) {
+        const t =
+          typeof cur.textContent === 'string' ? cur.textContent.replace(/\s+/g, ' ').trim() : '';
+        if (t) {
+          chunks.push(t);
+          totalLen += t.length + 1;
+        }
+        return;
+      }
+      if (nt === 1) {
+        const tag = typeof cur.tagName === 'string' ? cur.tagName.toUpperCase() : '';
+        if (IGNORED_TEXT_TAGS.has(tag)) return;
+        if (isElementHidden(cur, defaultView)) return;
+        const children = cur.childNodes;
+        if (children && typeof children.length === 'number') {
+          for (let i = 0; i < children.length; i++) {
+            walk(children[i]);
+            if (totalLen >= maxChars) return;
+          }
+        }
+      }
+    };
+    for (let i = 0; i < childNodes.length; i++) {
+      walk(childNodes[i]);
+      if (totalLen >= maxChars) break;
+    }
+    return chunks.join(' ');
+  }
+  if (typeof node.textContent === 'string') return node.textContent;
+  if (typeof node.innerText === 'string') return node.innerText;
+  return '';
+}
+
+/**
+ * Same-origin iframe iç belgesinden (yalnız textContent ile, DOM yazmadan) tanılama özetini okur.
+ */
+export function extractInnerDocSnapshot(innerDoc) {
+  if (!innerDoc || typeof innerDoc !== 'object') {
+    return {
+      accessible: false,
+      hasVideo: false,
+      docTitle: '',
+      errorText: '',
+      hasYtpError: false,
+    };
+  }
+
+  try {
+    const defaultView = innerDoc.defaultView || null;
+    const docTitle = normalizeSnippet(String(innerDoc.title || ''), 120);
+    const hasVideo =
+      typeof innerDoc.querySelector === 'function' ? Boolean(innerDoc.querySelector('video')) : false;
+
+    let errorText = '';
+    let hasYtpError = false;
+    const ytpErrEl =
+      typeof innerDoc.querySelector === 'function' ? innerDoc.querySelector('.ytp-error') : null;
+
+    if (ytpErrEl && !isElementHidden(ytpErrEl, defaultView)) {
+      const ytpText = normalizeSnippet(readVisibleTextContent(ytpErrEl, defaultView), 120);
+      if (ytpText) {
+        errorText = ytpText;
+        hasYtpError = true;
+      }
+    }
+
+    if (!errorText && innerDoc.body) {
+      errorText = normalizeSnippet(readVisibleTextContent(innerDoc.body, defaultView), 120);
+    }
+
+    return {
+      accessible: true,
+      hasVideo,
+      docTitle,
+      errorText,
+      hasYtpError,
+    };
+  } catch {
+    return {
+      accessible: false,
+      hasVideo: false,
+      docTitle: '',
+      errorText: '',
+      hasYtpError: false,
+    };
+  }
+}
+
+function hasFrameSrcViolation(violations) {
+  if (!Array.isArray(violations)) return false;
+  for (let i = 0; i < violations.length; i++) {
+    const v = violations[i];
+    if (!v || typeof v !== 'object') continue;
+    const directive = String(v.directive || v.effectiveDirective || v.violatedDirective || '')
+      .trim()
+      .toLowerCase();
+    if (directive === 'frame-src' || directive.startsWith('frame-src ')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Test C1 (proxy iframe) sonucunu GEÇTİ / KISMEN / ENGELLENDİ / ZAMAN AŞIMI olarak sınıflandırır.
+ */
+export function classifyProxyIframeOutcome({
+  loadFired = false,
+  timedOut = false,
+  error = null,
+  innerDocAccessible = false,
+  hasVideo = false,
+  hasYtpError = false,
+  parentViolations = [],
+  innerViolations = [],
+} = {}) {
+  const hasParentViolations = Array.isArray(parentViolations) && parentViolations.length > 0;
+  const hasInnerViolations = Array.isArray(innerViolations) && innerViolations.length > 0;
+  const hasAnyViolations = hasParentViolations || hasInnerViolations;
+
+  if (error) return SMOKE_STATUS.BLOCKED;
+  if (hasFrameSrcViolation(parentViolations)) return SMOKE_STATUS.BLOCKED;
+  if (!loadFired) {
+    if (hasAnyViolations) return SMOKE_STATUS.BLOCKED;
+    if (timedOut) return SMOKE_STATUS.TIMEOUT;
+    return SMOKE_STATUS.BLOCKED;
+  }
+  if (!innerDocAccessible && hasParentViolations) {
+    return SMOKE_STATUS.BLOCKED;
+  }
+  if (innerDocAccessible && hasVideo && !hasYtpError && !hasAnyViolations) {
+    return SMOKE_STATUS.PASS;
+  }
+  return SMOKE_STATUS.PARTIAL;
+}
+
+/**
+ * Test C2 (proxy betik) sonucunu GEÇTİ / KISMEN / ENGELLENDİ / ZAMAN AŞIMI olarak sınıflandırır.
+ */
+export function classifyProxyScriptOutcome({
+  scriptLoaded = false,
+  scriptError = false,
+  timedOut = false,
+  error = null,
+  hasYT = false,
+  violations = [],
+} = {}) {
+  const hasViolations = Array.isArray(violations) && violations.length > 0;
+  if (error || scriptError) return SMOKE_STATUS.BLOCKED;
+  if (!scriptLoaded) {
+    if (hasViolations) return SMOKE_STATUS.BLOCKED;
+    if (timedOut) return SMOKE_STATUS.TIMEOUT;
+    return SMOKE_STATUS.BLOCKED;
+  }
+  if (hasYT && !hasViolations) {
+    return SMOKE_STATUS.PASS;
+  }
+  return SMOKE_STATUS.PARTIAL;
+}
+
+/**
+ * Test C1 (proxy iframe) sonuç satırını biçimlendirir.
+ */
+export function formatProxyIframeLine(res) {
+  const safe = res && typeof res === 'object' ? res : {};
+  const status = safe.status || classifyProxyIframeOutcome(safe);
+  const meta = [];
+  if (typeof safe.durationMs === 'number' && Number.isFinite(safe.durationMs) && safe.durationMs >= 0) {
+    meta.push(`${Math.round(safe.durationMs)} ms`);
+  }
+  if (typeof safe.loadFired === 'boolean') {
+    if (
+      safe.loadFired &&
+      typeof safe.loadDurationMs === 'number' &&
+      Number.isFinite(safe.loadDurationMs) &&
+      safe.loadDurationMs >= 0
+    ) {
+      meta.push(`load: evet (${Math.round(safe.loadDurationMs)} ms)`);
+    } else {
+      meta.push(`load: ${safe.loadFired ? 'evet' : 'hayır'}`);
+    }
+  }
+  const parentCsp = formatHostViolationSummary(safe.parentViolations, PROXY_CSP_VIOLATION_LIMIT);
+  meta.push(`parent CSP: ${parentCsp || 'yok'}`);
+
+  if (safe.innerDocAccessible === false) {
+    meta.push('iç belge erişilemedi');
+  } else if (safe.innerDocAccessible === true) {
+    const innerCsp = formatHostViolationSummary(safe.innerViolations, PROXY_CSP_VIOLATION_LIMIT);
+    meta.push(`iç CSP: ${innerCsp || 'yok'}`);
+    meta.push(`video: ${safe.hasVideo ? 'var' : 'yok'}`);
+    const title =
+      typeof safe.docTitle === 'string' && safe.docTitle.trim() ? safe.docTitle.trim() : '(boş)';
+    meta.push(`başlık: ${title}`);
+    if (typeof safe.errorText === 'string' && safe.errorText.trim()) {
+      const prefix = safe.hasYtpError ? 'hata(.ytp-error)' : 'metin';
+      meta.push(`${prefix}: ${safe.errorText.trim()}`);
+    }
+  }
+
+  if (safe.detail && typeof safe.detail === 'string') {
+    meta.push(safe.detail);
+  }
+  return meta.length > 0
+    ? `Test C1 (proxy iframe): ${status} [${meta.join(' | ')}]`
+    : `Test C1 (proxy iframe): ${status}`;
+}
+
+/**
+ * Test C2 (proxy betik) sonuç satırını biçimlendirir.
+ */
+export function formatProxyScriptLine(res) {
+  const safe = res && typeof res === 'object' ? res : {};
+  const status = safe.status || classifyProxyScriptOutcome(safe);
+  const meta = [];
+  if (typeof safe.durationMs === 'number' && Number.isFinite(safe.durationMs) && safe.durationMs >= 0) {
+    meta.push(`${Math.round(safe.durationMs)} ms`);
+  }
+  if (typeof safe.scriptLoaded === 'boolean') {
+    const loadLabel = safe.scriptLoaded ? 'evet' : safe.scriptError ? 'hayır (error)' : 'hayır';
+    meta.push(`load: ${loadLabel}`);
+  }
+  if (typeof safe.hasYT === 'boolean') {
+    const ytLabel = safe.hasYT ? (safe.hadYtBefore ? 'var (önceden mevcut)' : 'var') : 'yok';
+    meta.push(`window.YT: ${ytLabel}`);
+  }
+  const cspText = formatHostViolationSummary(safe.violations, PROXY_CSP_VIOLATION_LIMIT);
+  meta.push(`CSP: ${cspText || 'yok'}`);
+  if (safe.detail && typeof safe.detail === 'string') {
+    meta.push(safe.detail);
+  }
+  return meta.length > 0
+    ? `Test C2 (proxy betik): ${status} [${meta.join(' | ')}]`
+    : `Test C2 (proxy betik): ${status}`;
+}
+
+/**
+ * Test A, Test B, Test C1 ve Test C2 sonuçlarından panelde gösterilecek ve kopyalanacak raporu üretir.
  */
 export function formatSmokeReport({
   testA,
   testB,
+  testC1,
+  testC2,
   origin = '',
   userAgent = '',
   videoId = DEFAULT_SMOKE_VIDEO_ID,
@@ -235,7 +596,18 @@ export function formatSmokeReport({
   if (testB && testB.apiPreloaded) {
     lines.push(SMOKE_API_PRELOADED_NOTE);
   }
-  lines.push(`Origin: ${safeOrigin}`, `UA: ${shortUa}`, `Not: ${SMOKE_CSP_NOTE}`);
+  if (testC1) {
+    lines.push(formatProxyIframeLine(testC1));
+  }
+  if (testC2) {
+    lines.push(formatProxyScriptLine(testC2));
+  }
+  lines.push(
+    `Origin: ${safeOrigin}`,
+    `UA: ${shortUa}`,
+    `Not: ${SMOKE_CSP_NOTE}`,
+    `Proxy notu: ${PROXY_MAPPING_404_NOTE}`
+  );
   return lines.join('\n');
 }
 
@@ -246,6 +618,18 @@ function createHiddenTestHost(idPrefix) {
   host.style.cssText =
     'position:fixed;left:-9999px;top:-9999px;width:320px;height:180px;' +
     'opacity:0;pointer-events:none;overflow:hidden;';
+  document.body.appendChild(host);
+  return host;
+}
+
+function createVisibleTestHost(idPrefix, { width = 480, height = 270 } = {}) {
+  const host = document.createElement('div');
+  host.dataset.tvSmokeTest = idPrefix;
+  host.setAttribute('aria-hidden', 'true');
+  host.style.cssText =
+    `position:fixed;right:12px;bottom:12px;width:${width}px;height:${height}px;` +
+    'z-index:2147483000;opacity:1;pointer-events:none;overflow:hidden;' +
+    'background:#000;border:1px solid rgba(201,162,74,0.6);border-radius:6px;';
   document.body.appendChild(host);
   return host;
 }
@@ -495,13 +879,323 @@ function runTestB({ videoId, timeoutMs }) {
   });
 }
 
+function runTestC1({ videoId, windowMs = PROXY_IFRAME_WINDOW_MS }) {
+  return new Promise((resolve) => {
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const parentViolations = [];
+    const innerViolations = [];
+    let loadFired = false;
+    let loadDurationMs = null;
+    let settled = false;
+    let windowTimer = null;
+    let settleTimer = null;
+    let host = null;
+    let iframe = null;
+    let attachedInnerDoc = null;
+
+    function detachInnerListener() {
+      if (!attachedInnerDoc) return;
+      try {
+        attachedInnerDoc.removeEventListener('securitypolicyviolation', onInnerViolation, true);
+      } catch {
+        // İç belge dinleyicisi sökülemezse yok say
+      }
+      attachedInnerDoc = null;
+    }
+
+    function onParentViolation(e) {
+      if (parentViolations.length < MAX_RAW_VIOLATIONS) {
+        parentViolations.push(collectCspViolation(e));
+      }
+    }
+
+    function onInnerViolation(e) {
+      if (innerViolations.length < MAX_RAW_VIOLATIONS) {
+        innerViolations.push(collectCspViolation(e));
+      }
+    }
+
+    function onIframeLoad() {
+      if (settled) return;
+      loadFired = true;
+      if (loadDurationMs === null) {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        loadDurationMs = Math.max(0, Math.round(now - startedAt));
+      }
+      detachInnerListener();
+      try {
+        const doc = iframe ? iframe.contentDocument : null;
+        if (doc && typeof doc.addEventListener === 'function') {
+          attachedInnerDoc = doc;
+          doc.addEventListener('securitypolicyviolation', onInnerViolation, true);
+        }
+      } catch {
+        // Cross-origin iç belgeye erişilemedi; pencere sonunda da doğrulanacak
+      }
+    }
+
+    function onIframeError() {
+      if (settled) return;
+      if (settleTimer === null) {
+        settleTimer = setTimeout(() => {
+          finish({ error: 'proxy iframe yükleme hatası' });
+        }, 200);
+      }
+    }
+
+    function finish({ timedOut = false, error = null, detail = '' }) {
+      if (settled) return;
+      settled = true;
+      if (windowTimer !== null) clearTimeout(windowTimer);
+      if (settleTimer !== null) clearTimeout(settleTimer);
+
+      let snapshot = {
+        accessible: false,
+        hasVideo: false,
+        docTitle: '',
+        errorText: '',
+        hasYtpError: false,
+      };
+      if (iframe) {
+        try {
+          const doc = iframe.contentDocument;
+          if (doc) {
+            snapshot = extractInnerDocSnapshot(doc);
+          }
+        } catch {
+          snapshot = {
+            accessible: false,
+            hasVideo: false,
+            docTitle: '',
+            errorText: '',
+            hasYtpError: false,
+          };
+        }
+      }
+
+      detachInnerListener();
+      document.removeEventListener('securitypolicyviolation', onParentViolation, true);
+      if (iframe) {
+        iframe.removeEventListener('load', onIframeLoad);
+        iframe.removeEventListener('error', onIframeError);
+      }
+      if (host && host.parentNode) {
+        host.parentNode.removeChild(host);
+      }
+
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const durationMs = Math.max(0, Math.round(now - startedAt));
+      const status = classifyProxyIframeOutcome({
+        loadFired,
+        timedOut,
+        error,
+        innerDocAccessible: snapshot.accessible,
+        hasVideo: snapshot.hasVideo,
+        hasYtpError: snapshot.hasYtpError,
+        parentViolations,
+        innerViolations,
+      });
+
+      resolve({
+        status,
+        passed: status === SMOKE_STATUS.PASS,
+        loadFired,
+        loadDurationMs,
+        timedOut,
+        error,
+        detail: detail || (error ? String(error) : ''),
+        innerDocAccessible: snapshot.accessible,
+        hasVideo: snapshot.hasVideo,
+        docTitle: snapshot.docTitle,
+        errorText: snapshot.errorText,
+        hasYtpError: snapshot.hasYtpError,
+        parentViolations,
+        innerViolations,
+        durationMs,
+      });
+    }
+
+    document.addEventListener('securitypolicyviolation', onParentViolation, true);
+
+    try {
+      host = createVisibleTestHost('test-c1', { width: 480, height: 270 });
+      iframe = document.createElement('iframe');
+      iframe.width = '480';
+      iframe.height = '270';
+      iframe.style.cssText = 'display:block;width:480px;height:270px;border:0;';
+      iframe.allow = 'autoplay; encrypted-media; picture-in-picture';
+      iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+      iframe.addEventListener('load', onIframeLoad);
+      iframe.addEventListener('error', onIframeError);
+      iframe.src = buildProxyEmbedUrl(videoId);
+      host.appendChild(iframe);
+
+      windowTimer = setTimeout(() => {
+        finish({ timedOut: !loadFired });
+      }, windowMs);
+    } catch (err) {
+      finish({ error: err instanceof Error ? err.message : 'proxy iframe oluşturulamadı' });
+    }
+  });
+}
+
+function runTestC2({ timeoutMs = SMOKE_TIMEOUT_MS, settleMs = PROXY_SCRIPT_SETTLE_MS }) {
+  return new Promise((resolve) => {
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const violations = [];
+    const hadYtBefore = Boolean(typeof window !== 'undefined' && window.YT);
+    const preExistingScripts = new Set(
+      typeof document.querySelectorAll === 'function'
+        ? Array.from(document.querySelectorAll('script'))
+        : []
+    );
+    let scriptLoaded = false;
+    let scriptError = false;
+    let settled = false;
+    let mainTimer = null;
+    let settleTimer = null;
+    let scriptEl = null;
+
+    function onViolation(e) {
+      if (violations.length < MAX_RAW_VIOLATIONS) {
+        violations.push(collectCspViolation(e));
+      }
+    }
+
+    function onScriptLoad() {
+      if (settled) return;
+      scriptLoaded = true;
+      if (mainTimer !== null) {
+        clearTimeout(mainTimer);
+        mainTimer = null;
+      }
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      // iframe_api içten www.youtube.com/s/player/... yükler; CSP ihlalini yakalamak için bekle
+      settleTimer = setTimeout(() => {
+        finish({});
+      }, settleMs);
+    }
+
+    function onScriptError() {
+      if (settled) return;
+      scriptError = true;
+      if (mainTimer !== null) {
+        clearTimeout(mainTimer);
+        mainTimer = null;
+      }
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        finish({ error: 'proxy iframe_api betiği yüklenemedi' });
+      }, 250);
+    }
+
+    function finish({ timedOut = false, error = null, detail = '' }) {
+      if (settled) return;
+      settled = true;
+      if (mainTimer !== null) clearTimeout(mainTimer);
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      document.removeEventListener('securitypolicyviolation', onViolation, true);
+
+      if (scriptEl) {
+        scriptEl.removeEventListener('load', onScriptLoad);
+        scriptEl.removeEventListener('error', onScriptError);
+        if (scriptEl.parentNode) {
+          scriptEl.parentNode.removeChild(scriptEl);
+        }
+        scriptEl = null;
+      }
+
+      try {
+        if (typeof document.querySelectorAll === 'function') {
+          const currentScripts = document.querySelectorAll('script');
+          for (let i = 0; i < currentScripts.length; i++) {
+            const candidate = currentScripts[i];
+            if (preExistingScripts.has(candidate)) continue;
+            const src = String(candidate.getAttribute('src') || candidate.src || '');
+            if (PROXY_WIDGET_API_RE.test(src) && candidate.parentNode) {
+              candidate.parentNode.removeChild(candidate);
+            }
+          }
+        }
+      } catch {
+        // Geçici betik temizleme hatasını yok say
+      }
+
+      const hasYT = Boolean(typeof window !== 'undefined' && window.YT);
+      const hasYTPlayer = Boolean(
+        typeof window !== 'undefined' && window.YT && typeof window.YT.Player === 'function'
+      );
+      if (!hadYtBefore && hasYT && !hasYTPlayer && typeof window !== 'undefined') {
+        try {
+          delete window.YT;
+        } catch {
+          window.YT = undefined;
+        }
+      }
+
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const durationMs = Math.max(0, Math.round(now - startedAt));
+      const status = classifyProxyScriptOutcome({
+        scriptLoaded,
+        scriptError,
+        timedOut,
+        error,
+        hasYT,
+        violations,
+      });
+
+      resolve({
+        status,
+        passed: status === SMOKE_STATUS.PASS,
+        scriptLoaded,
+        scriptError,
+        hasYT,
+        hasYTPlayer,
+        hadYtBefore,
+        timedOut,
+        error,
+        detail: detail || (error ? String(error) : ''),
+        violations,
+        durationMs,
+      });
+    }
+
+    document.addEventListener('securitypolicyviolation', onViolation, true);
+
+    try {
+      scriptEl = document.createElement('script');
+      scriptEl.src = PROXY_IFRAME_API_URL;
+      scriptEl.async = true;
+      if (scriptEl.dataset) {
+        scriptEl.dataset.tvSmokeTest = 'proxy-iframe-api';
+      }
+      scriptEl.addEventListener('load', onScriptLoad);
+      scriptEl.addEventListener('error', onScriptError);
+      const parent = document.head || document.body;
+      if (!parent) {
+        finish({ error: 'betik eklenecek DOM yok' });
+        return;
+      }
+      parent.appendChild(scriptEl);
+      mainTimer = setTimeout(() => {
+        finish({ timedOut: true });
+      }, timeoutMs);
+    } catch (err) {
+      finish({ error: err instanceof Error ? err.message : 'Test C2 başlatılamadı' });
+    }
+  });
+}
+
 /**
- * Sırayla Test A (youtube-nocookie iframe) ve Test B (iframe_api + YT.Player) çalıştırır.
- * İş bitince tüm geçici DOM elemanlarını temizler.
+ * Sırayla Test A, Test B, Test C1 (proxy iframe) ve Test C2 (proxy betik) çalıştırır.
+ * Test C, A/B sonucundan bağımsız çalışır; iş bitince tüm geçici DOM elemanları ve dinleyiciler temizlenir.
  */
 export async function runTvSmokeTest({
   videoId = DEFAULT_SMOKE_VIDEO_ID,
   timeoutMs = SMOKE_TIMEOUT_MS,
+  proxyWindowMs = PROXY_IFRAME_WINDOW_MS,
+  proxyScriptSettleMs = PROXY_SCRIPT_SETTLE_MS,
+  onProgress = null,
 } = {}) {
   const origin =
     typeof window !== 'undefined' && window.location ? window.location.origin : '';
@@ -509,12 +1203,32 @@ export async function runTvSmokeTest({
 
   if (typeof document === 'undefined' || !document.body) {
     const empty = { status: SMOKE_STATUS.BLOCKED, detail: 'DOM yok', violations: [] };
+    const emptyC1 = {
+      status: SMOKE_STATUS.BLOCKED,
+      detail: 'DOM yok',
+      loadFired: false,
+      innerDocAccessible: false,
+      parentViolations: [],
+      innerViolations: [],
+    };
+    const emptyC2 = {
+      status: SMOKE_STATUS.BLOCKED,
+      detail: 'DOM yok',
+      scriptLoaded: false,
+      scriptError: false,
+      hasYT: false,
+      violations: [],
+    };
     return {
       testA: empty,
       testB: empty,
+      testC1: emptyC1,
+      testC2: emptyC2,
       reportText: formatSmokeReport({
         testA: empty,
         testB: empty,
+        testC1: emptyC1,
+        testC2: emptyC2,
         origin,
         userAgent,
         videoId,
@@ -522,17 +1236,35 @@ export async function runTvSmokeTest({
     };
   }
 
+  const reportStage = (msg) => {
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(msg);
+      } catch {
+        // İlerleme geri çağırımı hatasını yok say
+      }
+    }
+  };
+
+  reportStage('Test A (youtube-nocookie iframe) çalışıyor…');
   const testA = await runTestA({ videoId, timeoutMs });
+  reportStage('Test B (iframe_api + YT.Player) çalışıyor…');
   const testB = await runTestB({ videoId, timeoutMs });
+  reportStage('Test C1 (proxy iframe, 12 sn) çalışıyor…');
+  const testC1 = await runTestC1({ videoId, windowMs: proxyWindowMs });
+  reportStage('Test C2 (proxy betik) çalışıyor…');
+  const testC2 = await runTestC2({ timeoutMs, settleMs: proxyScriptSettleMs });
   const reportText = formatSmokeReport({
     testA,
     testB,
+    testC1,
+    testC2,
     origin,
     userAgent,
     videoId,
   });
 
-  return { testA, testB, reportText };
+  return { testA, testB, testC1, testC2, reportText };
 }
 
 /**
@@ -563,7 +1295,8 @@ export function createAdminTvTestSection() {
   titleEl.textContent = 'YouTube CSP / Gömme Testi';
   const metaEl = document.createElement('span');
   metaEl.className = 'admin-meta';
-  metaEl.textContent = 'Test A (iframe) ve Test B (YT.Player) sırayla 8 sn sınırla denenir.';
+  metaEl.textContent =
+    'Test A/B (doğrudan, 8 sn) ve Test C1/C2 (proxy, C1 12 sn) sırayla denenir.';
   info.appendChild(titleEl);
   info.appendChild(metaEl);
 
@@ -601,7 +1334,7 @@ export function createAdminTvTestSection() {
   const fallbackArea = document.createElement('textarea');
   fallbackArea.className = 'admin-tv-fallback';
   fallbackArea.readOnly = true;
-  fallbackArea.rows = 6;
+  fallbackArea.rows = 9;
   fallbackArea.setAttribute('aria-label', 'TV smoke test raporu');
 
   fallbackWrap.appendChild(fallbackNote);
@@ -636,10 +1369,16 @@ export function createAdminTvTestSection() {
     copyBtn.disabled = true;
     fallbackWrap.classList.add('hidden');
     outputEl.classList.remove('hidden');
-    outputEl.textContent = 'Test A (youtube-nocookie iframe) ve Test B (YT.Player) çalıştırılıyor…';
+    outputEl.textContent = 'Test A/B (doğrudan) ve Test C1/C2 (proxy) çalıştırılıyor…';
 
     try {
-      const result = await runTvSmokeTest();
+      const result = await runTvSmokeTest({
+        onProgress(stageText) {
+          if (!disposed) {
+            outputEl.textContent = stageText;
+          }
+        },
+      });
       if (disposed) return;
       lastReport = result.reportText;
       outputEl.textContent = lastReport;
@@ -647,7 +1386,7 @@ export function createAdminTvTestSection() {
     } catch (err) {
       if (disposed) return;
       const msg = err instanceof Error ? err.message : 'Bilinmeyen test hatası';
-      lastReport = `TV Smoke Testi hata verdi: ${msg}\nNot: ${SMOKE_CSP_NOTE}`;
+      lastReport = `TV Smoke Testi hata verdi: ${msg}\nNot: ${SMOKE_CSP_NOTE}\nProxy notu: ${PROXY_MAPPING_404_NOTE}`;
       outputEl.textContent = lastReport;
       copyBtn.disabled = false;
     } finally {

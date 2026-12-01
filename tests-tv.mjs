@@ -457,6 +457,315 @@ ok(
   );
 }
 
+// --- 5e) Test C1 / C2 (Discord URL Mapping proxy) saf fonksiyonlar ---
+ok(
+  'proxy embed URL ve sabitleri doğru',
+  tvTest.buildProxyEmbedUrl() === '/.proxy/yt/embed/M7lc1UVf-VE?playsinline=1&autoplay=0&enablejsapi=0' &&
+    tvTest.buildProxyEmbedUrl('aB3_dE5-gH9') === '/.proxy/yt/embed/aB3_dE5-gH9?playsinline=1&autoplay=0&enablejsapi=0' &&
+    tvTest.buildProxyEmbedUrl('   ') === '/.proxy/yt/embed/M7lc1UVf-VE?playsinline=1&autoplay=0&enablejsapi=0' &&
+    tvTest.PROXY_IFRAME_API_URL === '/.proxy/ytw/iframe_api' &&
+    tvTest.PROXY_IFRAME_WINDOW_MS === 12000 &&
+    tvTest.PROXY_CSP_VIOLATION_LIMIT === 15 &&
+    tvTest.SMOKE_STATUS.PARTIAL === 'KISMEN'
+);
+
+ok(
+  'extractViolationHost tüm URI biçimlerini doğru ayrıştırır',
+  tvTest.extractViolationHost('https://www.youtube.com/s/player/abc/www-widgetapi.js') === 'www.youtube.com' &&
+    tvTest.extractViolationHost('https://rr1---sn.googlevideo.com/videoplayback?id=1') === 'rr1---sn.googlevideo.com' &&
+    tvTest.extractViolationHost('https://cdn.example.net:8443/app.js') === 'cdn.example.net:8443' &&
+    tvTest.extractViolationHost('inline') === 'inline' &&
+    tvTest.extractViolationHost('eval') === 'eval' &&
+    tvTest.extractViolationHost('data:image/png;base64,AAA') === 'data' &&
+    tvTest.extractViolationHost('blob:https://123.discordsays.com/uuid') === 'blob' &&
+    tvTest.extractViolationHost('') === ''
+);
+
+{
+  const rawViolations = [
+    { directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/a/base.js' },
+    { directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/b/widget.js' },
+    { directive: 'img-src', blockedURI: 'https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg' },
+    { directive: 'style-src', blockedURI: 'inline' },
+    { directive: 'connect-src', blockedURI: 'https://analytics.other-domain.example/ping' },
+  ];
+  const hostSummary = tvTest.formatHostViolationSummary(rawViolations);
+  ok(
+    'filtresiz host+direktif CSP özeti tüm kaynakları alır ve aynı host+direktifi tekilleştirir',
+    hostSummary ===
+      'script-src-elem (www.youtube.com); img-src (i.ytimg.com); style-src (inline); connect-src (analytics.other-domain.example)',
+    hostSummary
+  );
+
+  const manyViolations = [];
+  for (let i = 1; i <= 18; i++) {
+    manyViolations.push({
+      directive: 'connect-src',
+      blockedURI: `https://h${i}.example.test/path`,
+    });
+  }
+  const capped = tvTest.dedupeViolationsByHost(manyViolations);
+  const cappedText = tvTest.formatHostViolationSummary(manyViolations);
+  ok(
+    'host+direktif CSP listesi en çok 15 tekil öğe ile sınırlandırılır',
+    capped.items.length === 15 &&
+      capped.totalUnique === 18 &&
+      capped.truncated === 3 &&
+      cappedText.endsWith('(+3 daha)') &&
+      !cappedText.includes('h16.example.test'),
+    `${capped.items.length}/${capped.totalUnique}`
+  );
+}
+
+{
+  // extractInnerDocSnapshot: null ve cross-origin hata durumu
+  const nullSnap = tvTest.extractInnerDocSnapshot(null);
+  const crossOriginDoc = {
+    get title() {
+      throw new Error('Blocked a frame with origin from accessing a cross-origin frame');
+    },
+  };
+  const errSnap = tvTest.extractInnerDocSnapshot(crossOriginDoc);
+  ok(
+    'extractInnerDocSnapshot null veya cross-origin hatasında accessible:false döner',
+    nullSnap.accessible === false && errSnap.accessible === false
+  );
+
+  // extractInnerDocSnapshot: görünür .ytp-error + video + 120 karakter kırpma
+  const longErr = `Video oynatılamıyor: ${'A'.repeat(150)}`;
+  const docWithYtpError = {
+    title: '  YouTube   Embed  ',
+    querySelector(sel) {
+      if (sel === 'video') return { tagName: 'VIDEO' };
+      if (sel === '.ytp-error') return { textContent: longErr, hidden: false, style: {} };
+      return null;
+    },
+    body: { textContent: 'Gövde metni' },
+  };
+  const ytpSnap = tvTest.extractInnerDocSnapshot(docWithYtpError);
+  ok(
+    'extractInnerDocSnapshot video, başlık ve görünür .ytp-error metnini 120 karakterle okur',
+    ytpSnap.accessible === true &&
+      ytpSnap.hasVideo === true &&
+      ytpSnap.docTitle === 'YouTube Embed' &&
+      ytpSnap.hasYtpError === true &&
+      ytpSnap.errorText.length === 120 &&
+      ytpSnap.errorText.startsWith('Video oynatılamıyor: AAA')
+  );
+
+  // extractInnerDocSnapshot: gizli .ytp-error atlanır, body içindeki script/style atlanarak görünür metin okunur
+  const docWithHiddenErrAndScript = {
+    title: '404 Not Found',
+    defaultView: {
+      getComputedStyle(el) {
+        return el.id === 'hidden-err' ? { display: 'none', visibility: 'visible' } : { display: 'block', visibility: 'visible' };
+      },
+    },
+    querySelector(sel) {
+      if (sel === 'video') return null;
+      if (sel === '.ytp-error') return { id: 'hidden-err', textContent: 'Gizli hata' };
+      return null;
+    },
+    body: {
+      childNodes: [
+        { nodeType: 1, tagName: 'SCRIPT', childNodes: [{ nodeType: 3, textContent: 'var ytcfg = {secret:1};' }] },
+        { nodeType: 1, tagName: 'STYLE', childNodes: [{ nodeType: 3, textContent: 'body{color:red}' }] },
+        { nodeType: 1, tagName: 'DIV', childNodes: [{ nodeType: 3, textContent: '404   Mapping   eksik' }] },
+      ],
+    },
+  };
+  const bodySnap = tvTest.extractInnerDocSnapshot(docWithHiddenErrAndScript);
+  ok(
+    'extractInnerDocSnapshot gizli .ytp-error ve script/style düğümlerini atlayıp body metnini okur',
+    bodySnap.accessible === true &&
+      bodySnap.hasVideo === false &&
+      bodySnap.hasYtpError === false &&
+      bodySnap.docTitle === '404 Not Found' &&
+      bodySnap.errorText === '404 Mapping eksik',
+    bodySnap.errorText
+  );
+}
+
+// Test C1 sınıflandırması
+ok(
+  'Test C1: load + video + ihlalsiz -> GEÇTİ',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: true,
+    innerDocAccessible: true,
+    hasVideo: true,
+    hasYtpError: false,
+    parentViolations: [],
+    innerViolations: [],
+  }) === 'GEÇTİ'
+);
+ok(
+  'Test C1: load + video + iç CSP ihlali -> KISMEN',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: true,
+    innerDocAccessible: true,
+    hasVideo: true,
+    innerViolations: [{ directive: 'img-src', blockedURI: 'https://i.ytimg.com/a.jpg' }],
+  }) === 'KISMEN'
+);
+ok(
+  'Test C1: load + video yok + iç CSP ihlali -> KISMEN',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: true,
+    innerDocAccessible: true,
+    hasVideo: false,
+    innerViolations: [{ directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/x/base.js' }],
+  }) === 'KISMEN'
+);
+ok(
+  'Test C1: load + parent frame-src ihlali (sahte load) -> ENGELLENDİ',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: true,
+    innerDocAccessible: false,
+    parentViolations: [{ directive: 'frame-src', blockedURI: 'https://123.discordsays.com/.proxy/yt/embed/x' }],
+  }) === 'ENGELLENDİ'
+);
+ok(
+  'Test C1: load gelmedi + ihlal yok + zaman aşımı -> ZAMAN AŞIMI',
+  tvTest.classifyProxyIframeOutcome({
+    loadFired: false,
+    timedOut: true,
+    parentViolations: [],
+    innerViolations: [],
+  }) === 'ZAMAN AŞIMI'
+);
+ok(
+  'Test C1: hata -> ENGELLENDİ',
+  tvTest.classifyProxyIframeOutcome({ error: 'proxy iframe yükleme hatası' }) === 'ENGELLENDİ'
+);
+
+// Test C2 sınıflandırması
+ok(
+  'Test C2: load + window.YT + ihlalsiz -> GEÇTİ',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: true,
+    hasYT: true,
+    violations: [],
+  }) === 'GEÇTİ'
+);
+ok(
+  'Test C2: load + window.YT + iç player CSP ihlali -> KISMEN',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: true,
+    hasYT: true,
+    violations: [{ directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/abc/www-widgetapi.js' }],
+  }) === 'KISMEN'
+);
+ok(
+  'Test C2: load + window.YT yok -> KISMEN',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: true,
+    hasYT: false,
+    violations: [],
+  }) === 'KISMEN'
+);
+ok(
+  'Test C2: betik error (ör. 404) -> ENGELLENDİ',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: false,
+    scriptError: true,
+    hasYT: false,
+    violations: [],
+  }) === 'ENGELLENDİ'
+);
+ok(
+  'Test C2: zaman aşımı + ihlalsiz -> ZAMAN AŞIMI',
+  tvTest.classifyProxyScriptOutcome({
+    scriptLoaded: false,
+    timedOut: true,
+    violations: [],
+  }) === 'ZAMAN AŞIMI'
+);
+
+// Rapor biçimleme (Test A/B + C1/C2 + 404 notu)
+{
+  const fullReport = tvTest.formatSmokeReport({
+    videoId: VALID_ID,
+    origin: 'https://1234567890.discordsays.com',
+    userAgent: sampleUa,
+    testA: {
+      status: 'ENGELLENDİ',
+      durationMs: 30,
+      violations: [{ directive: 'frame-src', blockedURI: 'https://www.youtube-nocookie.com' }],
+    },
+    testB: {
+      status: 'ENGELLENDİ',
+      durationMs: 28,
+      violations: [{ directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/iframe_api' }],
+    },
+    testC1: {
+      status: 'KISMEN',
+      durationMs: 12000,
+      loadFired: true,
+      loadDurationMs: 410,
+      innerDocAccessible: true,
+      hasVideo: false,
+      docTitle: 'YouTube',
+      errorText: 'An error occurred',
+      hasYtpError: true,
+      parentViolations: [],
+      innerViolations: [
+        { directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/abc/base.js' },
+        { directive: 'img-src', blockedURI: 'https://i.ytimg.com/vi/M7lc1UVf-VE/hqdefault.jpg' },
+      ],
+    },
+    testC2: {
+      status: 'KISMEN',
+      durationMs: 1650,
+      scriptLoaded: true,
+      scriptError: false,
+      hasYT: true,
+      hadYtBefore: false,
+      violations: [
+        { directive: 'script-src-elem', blockedURI: 'https://www.youtube.com/s/player/abc/www-widgetapi.js' },
+      ],
+    },
+  });
+  ok(
+    'tam smoke raporu Test C1, Test C2 ayrıntılarını ve 404 mapping notunu içerir',
+    fullReport.includes('Test C1 (proxy iframe): KISMEN') &&
+      fullReport.includes('load: evet (410 ms)') &&
+      fullReport.includes('parent CSP: yok') &&
+      fullReport.includes('iç CSP: script-src-elem (www.youtube.com); img-src (i.ytimg.com)') &&
+      fullReport.includes('video: yok') &&
+      fullReport.includes('başlık: YouTube') &&
+      fullReport.includes('hata(.ytp-error): An error occurred') &&
+      fullReport.includes('Test C2 (proxy betik): KISMEN') &&
+      fullReport.includes('window.YT: var') &&
+      fullReport.includes('CSP: script-src-elem (www.youtube.com)') &&
+      fullReport.includes('Mapping eksikse 404 görülebilir'),
+    fullReport.replace(/\n/g, ' | ')
+  );
+
+  const inaccessibleLine = tvTest.formatProxyIframeLine({
+    loadFired: true,
+    durationMs: 12000,
+    innerDocAccessible: false,
+    parentViolations: [],
+    innerViolations: [],
+  });
+  ok(
+    'C1 iç belge erişilemezse "iç belge erişilemedi" yazar',
+    inaccessibleLine.includes('Test C1 (proxy iframe): KISMEN') &&
+      inaccessibleLine.includes('iç belge erişilemedi'),
+    inaccessibleLine
+  );
+
+  const noDomRes = await tvTest.runTvSmokeTest();
+  ok(
+    'DOM olmadan runTvSmokeTest C1/C2 dahil güvenli yedek rapor döner',
+    noDomRes.testC1.status === 'ENGELLENDİ' &&
+      noDomRes.testC2.status === 'ENGELLENDİ' &&
+      noDomRes.reportText.includes('Test C1 (proxy iframe): ENGELLENDİ') &&
+      noDomRes.reportText.includes('Test C2 (proxy betik): ENGELLENDİ') &&
+      noDomRes.reportText.includes('Mapping eksikse 404 görülebilir')
+  );
+}
+
 // --- 6) hedef.js TV hedefi ve yönetici kapısı ---
 const nearTvMe = { id: 'me', x: constants.TV_SPOT.x, z: -constants.WALL_INNER + 4.0 };
 const farTvMe = { id: 'me', x: constants.TV_SPOT.x, z: -constants.WALL_INNER + 12.0 };
