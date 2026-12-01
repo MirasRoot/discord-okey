@@ -117,15 +117,23 @@ function ensureContext() {
 
   masterGain = ctx.createGain();
   masterGain.gain.value = hidden ? 0 : volumeToGain(volumes.master);
-  // Yumuşak master limiter: toplamda kırpılmayı (clipping) önler
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -6;
-  limiter.knee.value = 6;
-  limiter.ratio.value = 12;
-  limiter.attack.value = 0.003;
-  limiter.release.value = 0.25;
-  masterGain.connect(limiter);
-  limiter.connect(ctx.destination);
+  // Yumuşak master limiter: toplamda kırpılmayı (clipping) önler. Kompresörün otomatik telafi
+  // kazancı (~+3 dB) sonrasındaki trim ile geri alınır; düğüm kurulamazsa doğrudan çıkışa bağlanır.
+  try {
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -6;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 12;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.25;
+    const trim = ctx.createGain();
+    trim.gain.value = 0.708; // -3 dB
+    masterGain.connect(limiter);
+    limiter.connect(trim);
+    trim.connect(ctx.destination);
+  } catch {
+    masterGain.connect(ctx.destination);
+  }
 
   musicGain = ctx.createGain();
   musicGain.gain.value = enabled.music ? channelToGain(volumes.music) : 0;

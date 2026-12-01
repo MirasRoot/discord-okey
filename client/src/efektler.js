@@ -64,7 +64,9 @@ export function stepAdvance(accum, speed, dt, anim = 'walk') {
 // Anahtar başına bekleme + tür başına pencere içi ses sınırı (kalabalıkta gürültü/CPU patlamasını önler)
 // Tür bazlı bekleme: adım koşuda ~184 ms aralıklı (200 ms bekleme her ikinci adımı düşürürdü), çay için bekleme yok
 const KIND_COOLDOWN_MS = { step: 100, clink: 0 };
-export function createVoiceLimiter({ cooldownMs = 200, maxPerWindow = 4, windowMs = 250, cooldownByKind = KIND_COOLDOWN_MS } = {}) {
+// Tür bazlı pencere sınırı: koşan birkaç oyuncu adım penceresini doldurmasın (kendi adımların düşmesin)
+const KIND_MAX_PER_WINDOW = { step: 8 };
+export function createVoiceLimiter({ cooldownMs = 200, maxPerWindow = 4, windowMs = 250, cooldownByKind = KIND_COOLDOWN_MS, maxByKind = {} } = {}) {
   const lastByKey = new Map();
   const recent = new Map(); // tür -> zaman damgaları
   return {
@@ -74,7 +76,8 @@ export function createVoiceLimiter({ cooldownMs = 200, maxPerWindow = 4, windowM
       const cd = cooldownByKind && cooldownByKind[kind] !== undefined ? cooldownByKind[kind] : cooldownMs;
       if (last !== undefined && nowMs - last < cd) return false;
       const list = (recent.get(kind) || []).filter((t) => nowMs - t < windowMs);
-      if (list.length >= maxPerWindow) {
+      const max = maxByKind && maxByKind[kind] !== undefined ? maxByKind[kind] : maxPerWindow;
+      if (list.length >= max) {
         recent.set(kind, list);
         return false;
       }
@@ -201,7 +204,7 @@ function synthChair(ctx, out, t, sitting, v) {
 const SES_ONDE_SN = 0.02;
 
 export function createEfektler() {
-  const limiter = createVoiceLimiter();
+  const limiter = createVoiceLimiter({ maxByKind: KIND_MAX_PER_WINDOW });
   const stepAccum = new Map(); // oyuncu id -> biriken mesafe
   const prevSeated = new Map(); // oyuncu id -> son oturma durumu
   let listener = { x: 0, z: 0 };
