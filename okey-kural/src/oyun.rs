@@ -726,7 +726,8 @@ impl El {
 
     /// Verilen taş belirtilen oyuncu için masadaki mevcut dizilerden en az birine işlenebilir mi?
     ///
-    /// Takımlı modda oyuncunun takım arkadaşının açtığı diziler hariç tutulur.
+    /// Takımlı modda oyuncunun takım arkadaşının açtığı diziler hariç tutulur; bu yalnız işlek atma cezası
+    /// içindir (eşin dizisine işlemek serbesttir, ama eşin dizisine uyan taşı atmak ceza sayılmaz).
     pub fn tas_oyuncu_icin_islek_mi(&self, oyuncu: usize, tas: Tas) -> bool {
         self.masa_dizileri.iter().any(|md| {
             !self.takim_arkadasi_mi(oyuncu, md.sahip) && md.tas_islenebilir_mi(tas, self.okey)
@@ -735,7 +736,7 @@ impl El {
 
     /// Verilen taş sıradaki oyuncu açısından masadaki mevcut dizilerden en az birine işlenebilir mi?
     ///
-    /// Takımlı modda sıradaki oyuncunun takım arkadaşının açtığı diziler hariç tutulur.
+    /// Takımlı modda sıradaki oyuncunun takım arkadaşının açtığı diziler hariç tutulur (yalnız ceza için, yasaklık değil).
     pub fn tas_masaya_islek_mi(&self, tas: Tas) -> bool {
         self.tas_oyuncu_icin_islek_mi(self.sira, tas)
     }
@@ -1204,9 +1205,6 @@ impl El {
             return Err(KuralHatasi::GecersizMasaDizisi(masa_dizi));
         }
         let sahip = self.masa_dizileri[masa_dizi].sahip;
-        if self.takim_arkadasi_mi(oyuncu, sahip) {
-            return Err(KuralHatasi::TakimArkadasinaIslenemez);
-        }
 
         let ft = self
             .elde_bul(oyuncu, tas_id)
@@ -1308,9 +1306,6 @@ impl El {
             return Err(KuralHatasi::GecersizMasaDizisi(masa_dizi));
         }
         let sahip = self.masa_dizileri[masa_dizi].sahip;
-        if self.takim_arkadasi_mi(oyuncu, sahip) {
-            return Err(KuralHatasi::TakimArkadasinaIslenemez);
-        }
         // Okey alma da diziye taş koymaktır: tur başına diziye 2 taş sınırına sayılır.
         let mevcut_isleme = self
             .bu_turda_dizi_isleme
@@ -1400,9 +1395,6 @@ impl El {
         }
         if hedef_oyuncu >= OYUNCU_SAYISI {
             return Err(KuralHatasi::GecersizOyuncu(hedef_oyuncu));
-        }
-        if self.takim_arkadasi_mi(oyuncu, hedef_oyuncu) {
-            return Err(KuralHatasi::TakimArkadasinaIslenemez);
         }
         if self.acilislar[hedef_oyuncu] != AcilisTuru::Cift {
             return Err(KuralHatasi::HedefCiftAcmamis(hedef_oyuncu));

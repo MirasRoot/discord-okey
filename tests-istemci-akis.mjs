@@ -1650,7 +1650,7 @@ test('buildTableRules: takımsız ve takımlı mod satırını ve bölümleri do
   const teamSec = team.sections.find((s) => s.baslik === 'Takım');
   assert.ok(teamSec && teamSec.maddeler.length > 0);
   const teamText = teamSec.maddeler.join(' ');
-  assert.ok(teamText.includes('eşin dizisine işlenmez'));
+  assert.ok(teamText.includes('eşin dizisine ve çiftine işleyebilirsin'));
   assert.ok(teamText.includes('eşe ceza yazılmaz'));
   assert.ok(teamText.includes('el cezası silinir'));
 

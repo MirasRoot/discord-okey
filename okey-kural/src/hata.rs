@@ -78,8 +78,6 @@ pub enum KuralHatasi {
     HedefCiftAcmamis(usize),
     /// (Artık kilit uygulanmıyor; geriye uyumluluk için korunur.)
     HataliAcmaBuTurYapildi,
-    /// Takımlı modda takım arkadaşının açtığı dizi veya çifte işleme yapılamaz.
-    TakimArkadasinaIslenemez,
     /// Aynı turda bir masa dizisine en çok 2 taş işlenebilir.
     IslemeSiniriAsildi,
     /// Otomatik açma barajı (101 puan / 5 çift) tutmadı; hatalı açma cezası bu elde zaten yazıldı.
@@ -152,12 +150,6 @@ impl fmt::Display for KuralHatasi {
             }
             KuralHatasi::HataliAcmaBuTurYapildi => {
                 write!(f, "bu turda zaten hatalı açma yapıldı, tekrar denenemez")
-            }
-            KuralHatasi::TakimArkadasinaIslenemez => {
-                write!(
-                    f,
-                    "takımlı modda takım arkadaşının dizisine veya çiftine işleme yapılamaz"
-                )
             }
             KuralHatasi::IslemeSiniriAsildi => {
                 write!(f, "aynı turda bir diziye en çok 2 taş işlenebilir")

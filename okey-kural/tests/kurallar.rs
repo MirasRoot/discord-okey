@@ -3245,7 +3245,7 @@ fn test_17_okey_al_cift_soldan_alinan_ve_takimli_es_yasagi() {
     el.uygula(2, Hamle::At { tas: o2_kalan.id }).unwrap();
     tas_korunumu_dogrula(&el);
 
-    // 2) Takımlı modda eşin dizisinden OkeyAl yasak (TakimArkadasinaIslenemez), rakipten serbest + ceza
+    // 2) Takımlı modda eşin dizisinden OkeyAl serbest ve cezasız, rakipten serbest + ceza
     let mut ht = Havuz::yeni();
     let gt = ht.al_normal(Renk::Sari, 1);
     let ok_t = ht.al_normal(Renk::Sari, 2);
@@ -3356,7 +3356,7 @@ fn test_17_okey_al_cift_soldan_alinan_ve_takimli_es_yasagi() {
     .unwrap();
     tel.uygula(2, Hamle::At { tas: t2_at.id }).unwrap();
 
-    // Oyuncu 3 (1'in eşi!) açar, eşinin dizisinden OkeyAl veya Isle yapamaz
+    // Oyuncu 3 (1'in eşi!) açar, eşinin dizisinden OkeyAl yapabilir, ceza yazılmaz (kopyada denenir)
     tel.uygula(3, Hamle::DestedenCek).unwrap();
     tel.uygula(
         3,
@@ -3365,26 +3365,36 @@ fn test_17_okey_al_cift_soldan_alinan_ve_takimli_es_yasagi() {
         },
     )
     .unwrap();
-    assert_eq!(
-        tel.uygula(
+    let ol_es = tel
+        .clone()
+        .uygula(
             3,
             Hamle::OkeyAl {
                 masa_dizi: 0,
                 tas: mavi_13_o3.id,
-            }
-        ),
-        Err(KuralHatasi::TakimArkadasinaIslenemez)
-    );
-    assert_eq!(
-        tel.uygula(
+            },
+        )
+        .unwrap();
+    assert!(ol_es.iter().any(|o| matches!(
+        o,
+        Olay::OkeyAlindi {
+            oyuncu: 3,
+            masa_dizi: 0,
+            ..
+        }
+    )));
+    assert!(ol_es.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
+    let ol_es_isle = tel
+        .clone()
+        .uygula(
             3,
             Hamle::Isle {
                 masa_dizi: 0,
                 tas: mavi_13_o3.id,
-            }
-        ),
-        Err(KuralHatasi::TakimArkadasinaIslenemez)
-    );
+            },
+        )
+        .unwrap();
+    assert!(ol_es_isle.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
     tel.uygula(3, Hamle::At { tas: t3_at.id }).unwrap();
 
     tel.uygula(0, Hamle::DestedenCek).unwrap();

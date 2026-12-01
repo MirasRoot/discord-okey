@@ -536,7 +536,7 @@ fn k1_m03_takimli_es_siniri_isle_cift_isle_ve_islek() {
     })));
     el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
 
-    // Oyuncu 3 (B — O1'in eşi) açar; eş O1'in p12'sine Isle yasak!
+    // Oyuncu 3 (B — O1'in eşi) açar; eş O1'in p12'sine Isle serbest ve cezasız!
     el.uygula(3, Hamle::DestedenCek).unwrap();
     el.uygula(
         3,
@@ -545,15 +545,17 @@ fn k1_m03_takimli_es_siniri_isle_cift_isle_ve_islek() {
         },
     )
     .unwrap();
-    let hata_isle = el.uygula(
+    // Kopyada denenir: ana akış eşin p12 dizisinin rakibe işlek kaldığını sınar.
+    let hata_isle = el.clone().uygula(
         3,
         Hamle::Isle {
             masa_dizi: 1,
             tas: o3_k12.id,
         },
     );
-    assert_eq!(hata_isle, Err(KuralHatasi::TakimArkadasinaIslenemez));
-    assert!(format!("{}", KuralHatasi::TakimArkadasinaIslenemez).contains("takım arkadaşının"));
+    // Eşe işleme serbest ve eşe Islenen cezası yazılmaz.
+    let ol_es = hata_isle.unwrap();
+    assert!(ol_es.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
 
     // O3 için Kirmizi 9 yalnız eş O1'in s26'sına uyuyor -> tas_masaya_islek_mi false ve atınca ceza yok!
     assert!(!el.tas_masaya_islek_mi(o3_k9.tas));
@@ -570,17 +572,18 @@ fn k1_m03_takimli_es_siniri_isle_cift_isle_ve_islek() {
     )
     .unwrap();
 
-    // Eş O2'nin çiftine CiftIsle yasak!
-    assert_eq!(
-        el.uygula(
+    // Eş O2'nin çiftine CiftIsle serbest ve cezasız (aynı çift bir kopyada denenir, ana akış rakibe devam eder).
+    let ol_cift_es = el
+        .clone()
+        .uygula(
             0,
             Hamle::CiftIsle {
                 hedef_oyuncu: 2,
                 taslar: [o0_cift[0].id, o0_cift[1].id],
             },
-        ),
-        Err(KuralHatasi::TakimArkadasinaIslenemez)
-    );
+        )
+        .unwrap();
+    assert!(ol_cift_es.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
 
     // Rakip O3'ün çiftine CiftIsle kabul ve +180 Islenen!
     let ol_cift_rakip = el

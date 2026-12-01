@@ -50,7 +50,7 @@ const RULE_SECTIONS = [
 ];
 
 const TEAM_RULE =
-  'Takımlı: karşındaki eşindir; eşin dizisine işlenmez, eşe ceza yazılmaz, eşlerden biri bitirince diğerinin el cezası silinir.';
+  'Takımlı: karşındaki eşindir; eşin dizisine ve çiftine işleyebilirsin, eşe ceza yazılmaz, eşlerden biri bitirince diğerinin el cezası silinir.';
 
 // Saf: masa ayarlarından panel içeriği (test edilebilir)
 export function buildTableRules({ takimli = false, elSayisi = null } = {}) {

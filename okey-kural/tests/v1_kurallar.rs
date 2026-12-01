@@ -1047,7 +1047,7 @@ fn test_v1_04_islenen_cezasi_ve_takim_arkadasi_cezasiz() {
         puan: 130,
     })));
 
-    // Takımlı mod: kendi cezasız, rakip +120, takım arkadaşı (3 -> 1) yasak (TakimArkadasinaIslenemez)!
+    // Takımlı mod: kendi cezasız, rakip +120, takım arkadaşı (3 -> 1) serbest ve cezasız!
     let (kendi_tak, rakip_tak, es_tak) = kur_ve_isle(true);
     assert!(kendi_tak.iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
     assert!(rakip_tak.contains(&Olay::CezaKesildi(Ceza {
@@ -1055,7 +1055,7 @@ fn test_v1_04_islenen_cezasi_ve_takim_arkadasi_cezasiz() {
         tur: CezaTuru::Islenen,
         puan: 120,
     })));
-    assert_eq!(es_tak, Err(KuralHatasi::TakimArkadasinaIslenemez));
+    assert!(es_tak.unwrap().iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,7 +1280,7 @@ fn test_v1_05_cift_isleme_ve_takimli() {
         el.uygula(2, Hamle::At { tas: o2_at.id }).unwrap();
 
         // Oyuncu 3 (takımlı modda oyuncu 1'in eşi) çiftle açar ve oyuncu 1'in önüne [Mavi 8, Mavi 8] işler:
-        // takımsızda +160 Islenen, takımlıda TakimArkadasinaIslenemez hatası!
+        // takımsızda +160 Islenen, takımlıda serbest ve cezasız!
         el.uygula(3, Hamle::DestedenCek).unwrap();
         el.uygula(
             3,
@@ -1297,7 +1297,7 @@ fn test_v1_05_cift_isleme_ve_takimli() {
             },
         );
         if takimli {
-            assert_eq!(ol_es, Err(KuralHatasi::TakimArkadasinaIslenemez));
+            assert!(ol_es.unwrap().iter().all(|o| !matches!(o, Olay::CezaKesildi(_))));
         } else {
             assert!(ol_es.unwrap().contains(&Olay::CezaKesildi(Ceza {
                 oyuncu: 1,
