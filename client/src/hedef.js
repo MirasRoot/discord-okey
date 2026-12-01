@@ -2,13 +2,14 @@
 // Saf fonksiyonlar DOM'a dokunmaz (Node birim testlerinde doğrudan çalıştırılabilir).
 
 import * as THREE from 'three';
-import { INTERACT, LOUNGE_SEATS, OKEY_TABLES } from './constants.js';
+import { INTERACT, LOUNGE_SEATS, OKEY_TABLES, TV_SPOT } from './constants.js';
 
 export const DEFAULT_TARGET_RANGES = Object.freeze({
   tea: INTERACT.TEA_RANGE,
   punch: INTERACT.PUNCH_RANGE,
   sit: INTERACT.SIT_RANGE,
   watch: INTERACT.WATCH_RANGE,
+  tv: INTERACT.TV_RANGE,
 });
 
 // Görünür 3D nesne boyutlarıyla uyumlu isabet kutuları (world.js & avatar.js)
@@ -137,6 +138,7 @@ export function pickCrosshairTarget({
   loungeOccupied = [],
   hasActiveGame = null,
   isGameFinished = null,
+  tvTarget = null,
   ranges = DEFAULT_TARGET_RANGES,
   minRayT = null,
 } = {}) {
@@ -334,6 +336,33 @@ export function pickCrosshairTarget({
     }
   }
 
+  // 4) TV ekranı (yalnız yönetici için tvTarget verildiğinde aktif)
+  if (tvTarget && typeof tvTarget === 'object') {
+    const w = tvTarget.width || TV_SPOT.width;
+    const h = tvTarget.height || TV_SPOT.height;
+    box.x = tvTarget.x;
+    box.z = tvTarget.z;
+    box.ry = 0;
+    box.halfW = w * 0.5;
+    box.halfD = 0.2;
+    box.minY = tvTarget.y - h * 0.5;
+    box.maxY = tvTarget.y + h * 0.5;
+
+    const t = intersectRayOrientedBox(rayOrigin, unitDir, box, effectiveMinT);
+    if (t !== null && t < bestRayDist) {
+      bestRayDist = t;
+      best = {
+        kind: 'tv',
+        x: tvTarget.x,
+        y: tvTarget.y,
+        z: tvTarget.z,
+        width: w,
+        height: h,
+        rayDist: t,
+      };
+    }
+  }
+
   if (!best) return null;
 
   const playerDist = Math.hypot(best.x - me.x, best.z - me.z);
@@ -341,6 +370,7 @@ export function pickCrosshairTarget({
   const punchRange = ranges.punch ?? DEFAULT_TARGET_RANGES.punch;
   const sitRange = ranges.sit ?? DEFAULT_TARGET_RANGES.sit;
   const watchRange = ranges.watch ?? DEFAULT_TARGET_RANGES.watch;
+  const tvRange = ranges.tv ?? DEFAULT_TARGET_RANGES.tv;
 
   if (best.kind === 'player') {
     const canTea = playerDist <= teaRange;
@@ -373,6 +403,19 @@ export function pickCrosshairTarget({
       canPunch: false,
       canSit: false,
       canWatch: true,
+    };
+  }
+
+  if (best.kind === 'tv') {
+    if (playerDist > tvRange) return null;
+    return {
+      ...best,
+      playerDist,
+      canTea: false,
+      canPunch: false,
+      canSit: false,
+      canWatch: false,
+      canTv: true,
     };
   }
 
@@ -511,6 +554,15 @@ export function createTargetHighlight(scene) {
       outline.position.set(target.x, h - 0.07, target.z);
       outline.rotation.set(0, 0, 0);
       outline.scale.set(w, 0.18, d);
+      outline.visible = true;
+      return;
+    }
+    if (target.kind === 'tv') {
+      const w = (target.width || TV_SPOT.width) + 0.12;
+      const h = (target.height || TV_SPOT.height) + 0.12;
+      outline.position.set(target.x, target.y, target.z);
+      outline.rotation.set(0, 0, 0);
+      outline.scale.set(w, h, 0.14);
       outline.visible = true;
       return;
     }

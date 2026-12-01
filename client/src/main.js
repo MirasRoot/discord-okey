@@ -28,6 +28,7 @@ import { playIntro } from './intro.js';
 import { isSoundMuted, setSoundMuted } from './okey-sound.js';
 import { createSettingsPanel, settings } from './settings.js';
 import { createTeaFlightManager } from './tea.js';
+import { createTvController, isPlayerOnTvSofa, TV_SCREEN_TARGET } from './tv.js';
 import { createUI } from './ui.js';
 import { createPerfAndQuality } from './perf.js';
 import { buildWorld, isLowEnd, resolvePlayerCollisions } from './world.js';
@@ -454,6 +455,7 @@ let tables3d = [];
 let adminPanel = null;
 let settingsPanel = null;
 let ikram = null;
+let tvController = null;
 
 const POINTER_UNLOCK_ESC_GUARD_MS = 50;
 let wasPointerLocked = document.pointerLockElement === renderer.domElement;
@@ -473,7 +475,9 @@ function isPlayerStanding(me) {
 
 function syncCameraSuspension() {
   const uiOpen = Boolean(
-    (settingsPanel && settingsPanel.isOpen()) || (ikram && ikram.isOpen())
+    (settingsPanel && settingsPanel.isOpen()) ||
+      (ikram && ikram.isOpen()) ||
+      (tvController && tvController.isOpen())
   );
   if (uiOpen && document.pointerLockElement === renderer.domElement) {
     ignoreNextPointerUnlock = true;
@@ -518,6 +522,7 @@ document.addEventListener('pointerlockchange', () => {
   const uiOpen = Boolean(
     (settingsPanel && settingsPanel.isOpen()) ||
       (ikram && ikram.isOpen()) ||
+      (tvController && tvController.isOpen()) ||
       okeyUI.hasOpenModal()
   );
   const windowActive =
@@ -776,6 +781,7 @@ const net = createNetClient({
     isAdmin = false;
     adminBlockedIds = [];
     if (adminPanel) adminPanel.setAdmin(false);
+    if (tvController) tvController.setAdmin(false);
     if (settingsPanel && settingsPanel.isOpen()) settingsPanel.sync();
     if (joined) {
       ui.setReconnecting(true);
@@ -788,6 +794,7 @@ const net = createNetClient({
     isAdmin = false;
     adminBlockedIds = [];
     if (adminPanel) adminPanel.setAdmin(false);
+    if (tvController) tvController.setAdmin(false);
     if (settingsPanel && settingsPanel.isOpen()) settingsPanel.sync();
     ui.setReplaced(true);
   },
@@ -848,6 +855,9 @@ settings.onChange((next, changed) => {
     (changed.includes('muzikAcik') || changed.includes('muzikSeviyesi') || changed.includes('sesSeviyesi'))
   ) {
     ambiyans.guncelle();
+  }
+  if (changed.includes('sesSeviyesi') && tvController) {
+    tvController.setMasterVolume(next.sesSeviyesi);
   }
   if (changed.includes('kalite')) perf.setQuality(next.kalite);
   if (changed.includes('perfKatmani')) perf.setPerfVisible(next.perfKatmani);
@@ -1034,6 +1044,35 @@ ikram = createIkram({
   showToast: (message, variant) => ui.showToast(message, variant),
 });
 
+tvController = createTvController({
+  world,
+  camera,
+  domElement: renderer.domElement,
+  getMe: () => (myId ? players.get(myId) : null),
+  isJoined: () => joined,
+  isBlockedByUi: () =>
+    Boolean(
+      (settingsPanel && settingsPanel.isOpen()) ||
+        (ikram && ikram.isOpen()) ||
+        okeyUI.hasOpenModal() ||
+        (tvController && tvController.isOpen())
+    ),
+  isAimLocked: () => cameraControls.isLocked() || cameraControls.isFreeLook(),
+  getAimedTarget: () => aimedTarget,
+  initialVolume: settings.getKey('sesSeviyesi'),
+  onOpenChange(open) {
+    if (open) {
+      keys.clear();
+      if (ikram) ikram.close();
+      if (document.pointerLockElement === renderer.domElement && document.exitPointerLock) {
+        ignoreNextPointerUnlock = true;
+        document.exitPointerLock();
+      }
+    }
+    syncCameraSuspension();
+  },
+});
+
 // Masa lambaları (gölgeli SpotLight): oyun yokken intensity 0 olsa da gölge haritası her kare
 // çizilir ve her malzemede ışık/gölge maliyeti ödenir; söndüğünde görünmez yapılır (animate).
 scene.traverse((o) => {
@@ -1138,6 +1177,7 @@ function handleServerMessage(msg) {
     isAdmin = false;
     adminBlockedIds = [];
     if (adminPanel) adminPanel.setAdmin(false);
+    if (tvController) tvController.setAdmin(false);
     okeyUI.resetOnDisconnect();
     myId = msg.id;
     const me = addPlayer({
@@ -1300,6 +1340,9 @@ function handleServerMessage(msg) {
         adminPanel.sync();
       }
     }
+    if (tvController) {
+      tvController.setAdmin(nextAdmin);
+    }
     return;
   }
 
@@ -1436,6 +1479,13 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (tvController && tvController.isOpen()) {
+    if (e.code === 'Escape' && !e.repeat) {
+      tvController.close();
+    }
+    return;
+  }
+
   keys.add(e.code);
 
   if (e.repeat) return;
@@ -1505,8 +1555,16 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyE') {
+    if (isAdmin && tvController && isPlayerOnTvSofa(me)) {
+      tvController.open();
+      return;
+    }
     // Okey masasında (oyuncu/yancı), salon koltuğunda veya izlerken E hiçbir şey yapmaz
     if (!isPlayerStanding(me) || !aimedTarget) {
+      return;
+    }
+    if (isAdmin && tvController && aimedTarget.kind === 'tv' && aimedTarget.canTv) {
+      tvController.open();
       return;
     }
     if (aimedTarget.kind === 'watch' && aimedTarget.canWatch) {
@@ -1697,7 +1755,8 @@ function updateInteractions(me) {
 
   const standing = isPlayerStanding(me);
   const settingsOpen = Boolean(settingsPanel && settingsPanel.isOpen());
-  if (standing && !settingsOpen) {
+  const tvOpen = Boolean(tvController && tvController.isOpen());
+  if (standing && !settingsOpen && !tvOpen) {
     camera.getWorldDirection(aimRayDir);
     aimedTarget = pickCrosshairTarget({
       rayOrigin: camera.position,
@@ -1711,6 +1770,7 @@ function updateInteractions(me) {
       loungeOccupied,
       hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
       isGameFinished: (ti) => okeyUI.isGameFinished(ti),
+      tvTarget: isAdmin ? TV_SCREEN_TARGET : null,
     });
     if (!aimedTarget) {
       aimedTarget = pickProximitySeat({
@@ -1758,7 +1818,14 @@ function updateInteractions(me) {
   }
 
   if (me.salon !== null) {
-    ui.setHint('Q: Kalk', false);
+    if (isAdmin && tvController && isPlayerOnTvSofa(me)) {
+      ui.setHint(
+        tvController.isOn() ? 'E / Tıkla: TV İzle  ·  Q: Kalk' : 'E / Tıkla: TV Aç  ·  Q: Kalk',
+        false
+      );
+    } else {
+      ui.setHint('Q: Kalk', false);
+    }
     return;
   }
 
@@ -1768,7 +1835,12 @@ function updateInteractions(me) {
   }
 
   if (aimedTarget) {
-    if (aimedTarget.kind === 'watch') {
+    if (aimedTarget.kind === 'tv') {
+      ui.setHint(
+        tvController && tvController.isOn() ? 'E / Tıkla: TV İzle' : 'E / Tıkla: TV Aç',
+        false
+      );
+    } else if (aimedTarget.kind === 'watch') {
       ui.setHint('E: İzle', false);
     } else if (aimedTarget.kind === 'yanci') {
       ui.setHint('E: Yancı otur', false);
