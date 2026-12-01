@@ -47,7 +47,7 @@ const CSS = `
 `;
 
 // Intro'yu oynatır. Video gerçekten başlarsa gösterim günü kaydedilir. Hiçbir koşulda hata fırlatmaz.
-// onKapandi: intro kapandığında ya da hiç gösterilmediğinde tam bir kez çağrılır (ör. ambiyansı başlatmak için).
+// onKapandi: intro kapandığında ya da hiç gösterilmediğinde tam bir kez çağrılır (isteğe bağlı).
 export function playIntro({ storage, now = new Date(), url = INTRO_VIDEO_URL, onKapandi } = {}) {
   let bildirildi = false;
   const bildir = () => {

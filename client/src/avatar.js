@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import { createTeaGlassMesh } from './tea.js';
-import { ayakTemasSayisi } from './efektler.js';
 
 // Tüm avatarlar arasında paylaşılan düşük poligonlu geometriler
 const torsoGeo = new THREE.CapsuleGeometry(0.27, 0.44, 4, 8);
@@ -249,7 +248,6 @@ export function createAvatar({ name, color, teaGiven = 0, away = false }) {
 
   // Prosedürel animasyon durumları
   let walkPhase = 0;
-  let footfalls = 0; // yürüme animasyonunda ayağın yere bastığı an sayısı (adım sesi buna bağlı)
   let idlePhase = Math.random() * Math.PI * 2;
   let punchTimer = 0; // 0..0.25
   let staggerTimer = 0; // 0..0.5
@@ -309,9 +307,7 @@ export function createAvatar({ name, color, teaGiven = 0, away = false }) {
       headGroup.position.y = 1.56 + breath;
     } else if (anim === 'walk') {
       const cadence = speed > 5.0 ? 12.0 : 8.5;
-      const oncekiFaz = walkPhase;
       walkPhase += dt * cadence;
-      footfalls += ayakTemasSayisi(oncekiFaz, walkPhase);
       const swing = Math.sin(walkPhase);
       legL.rotation.x = swing * 0.65;
       legR.rotation.x = -swing * 0.65;
@@ -433,7 +429,6 @@ export function createAvatar({ name, color, teaGiven = 0, away = false }) {
     triggerStagger,
     holdTea,
     getHandWorldPosition,
-    getFootfalls: () => footfalls,
     update,
     dispose,
   };
