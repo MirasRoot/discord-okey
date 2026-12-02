@@ -49,19 +49,30 @@ import {
 } from './client/src/settings.js';
 import {
   ATARI_SPOT,
+  BLACKJACK_SEAT_SPOTS,
   BOX_COLLIDERS,
+  DIVIDER_HALF_T,
+  DIVIDER_X,
+  DOOR_H,
+  DOOR_Z_MAX,
+  DOOR_Z_MIN,
+  GAME_ZONES,
+  INTERIOR_WALLS,
   LOUNGE_SEATS,
   MAP_LIMIT,
   MAP_LIMIT_X,
   MAP_LIMIT_Z,
+  MAP_SIZE,
   OKEY_TABLES,
   PLANTER_SPOTS,
-  RAIL_SEGMENTS_Z,
+  PLAYER_RADIUS,
   SPAWN_ZONE,
+  TV_SPOT,
   WALL_INNER,
   WALL_X,
   WALL_Z,
 } from './client/src/constants.js';
+import { crossesDivider, INTERIOR_WALLS as WALLS_INTERIOR_WALLS } from './client/src/walls.js';
 import { createRemoteInterp } from './client/src/interp.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
@@ -1975,9 +1986,9 @@ test('efektler: ses sınırlayıcı anahtar beklemesi ve tür penceresi', () => 
   assert.equal(lim.tryAcquire('chair', 'c', 300), true); // pencere ve bekleme geçti
 });
 
-// --- 18) Mekân 3 istemci-sunucu sabit paritesi ve X/Z ekstrapolasyon sınırı ---
-test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitleri birebir eşleşir', () => {
-  // Kaynak: server-rs/src/world.rs (MAP_LIMIT_X/Z, SPAWN_*, LOUNGE_SEATS, TABLE_DEFS, OTHER_STATIC_BOXES)
+// --- 18) Mekân 4 istemci-sunucu sabit paritesi, iç duvar, BFS yol bulma ve X/Z ekstrapolasyon sınırı ---
+test('Mekân 4: constants.js ve server-rs/src/world.rs harita/duvar/koltuk/kutu sabitleri birebir eşleşir', () => {
+  // Kaynak: server-rs/src/world.rs (MAP_LIMIT_X/Z, SPAWN_*, DIVIDER_*, DOOR_*, LOUNGE_SEATS, TABLE_DEFS, OTHER_STATIC_BOXES)
   const worldRs = fs.readFileSync(new URL('./server-rs/src/world.rs', import.meta.url), 'utf8');
 
   const numConst = (name) => {
@@ -1997,22 +2008,34 @@ test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitl
     assert.ok(Math.abs(a - b) < 1e-9, `${label}: istemci=${a}, sunucu=${b}`);
 
   // 1) Harita sınırları ve geriye uyum takma adları
-  assert.equal(WALL_X, 17.5);
+  assert.equal(WALL_X, 21.0);
   assert.equal(WALL_Z, 12.0);
+  assert.equal(MAP_SIZE, 44);
   assert.equal(WALL_INNER, WALL_Z);
   assert.equal(MAP_LIMIT, MAP_LIMIT_X);
   approx(MAP_LIMIT_X, numConst('MAP_LIMIT_X'), 'MAP_LIMIT_X');
   approx(MAP_LIMIT_Z, numConst('MAP_LIMIT_Z'), 'MAP_LIMIT_Z');
 
-  // 2) Doğma alanı
-  const spawnXHalf = numConst('SPAWN_X_HALF');
-  approx(SPAWN_ZONE.minX, -spawnXHalf, 'SPAWN_ZONE.minX');
-  approx(SPAWN_ZONE.maxX, spawnXHalf, 'SPAWN_ZONE.maxX');
+  // 2) Doğma alanı (SPAWN_X_MIN / SPAWN_X_MAX)
+  approx(SPAWN_ZONE.minX, numConst('SPAWN_X_MIN'), 'SPAWN_ZONE.minX');
+  approx(SPAWN_ZONE.maxX, numConst('SPAWN_X_MAX'), 'SPAWN_ZONE.maxX');
   approx(SPAWN_ZONE.minZ, numConst('SPAWN_Z_MIN'), 'SPAWN_ZONE.minZ');
   approx(SPAWN_ZONE.maxZ, numConst('SPAWN_Z_MAX'), 'SPAWN_ZONE.maxZ');
   approx(SPAWN_ZONE.ry, Math.PI, 'SPAWN_ZONE.ry');
 
-  // 3) Okey masaları (TABLE_DEFS)
+  // 3) İç duvar ve kapı sabitleri + INTERIOR_WALLS (3 AABB)
+  approx(DIVIDER_X, numConst('DIVIDER_X'), 'DIVIDER_X');
+  approx(DIVIDER_HALF_T, numConst('DIVIDER_HALF_T'), 'DIVIDER_HALF_T');
+  approx(DOOR_Z_MIN, numConst('DOOR_Z_MIN'), 'DOOR_Z_MIN');
+  approx(DOOR_Z_MAX, numConst('DOOR_Z_MAX'), 'DOOR_Z_MAX');
+  approx(DOOR_H, numConst('DOOR_H'), 'DOOR_H');
+  assert.equal(INTERIOR_WALLS.length, 3);
+  assert.strictEqual(WALLS_INTERIOR_WALLS, INTERIOR_WALLS);
+  approx(INTERIOR_WALLS[0].maxZ, DOOR_Z_MIN, 'INTERIOR_WALLS[0].maxZ');
+  approx(INTERIOR_WALLS[1].minZ, DOOR_Z_MAX, 'INTERIOR_WALLS[1].minZ');
+  approx(INTERIOR_WALLS[2].minY, DOOR_H, 'INTERIOR_WALLS[2].minY');
+
+  // 4) Okey masaları (TABLE_DEFS)
   const tableBlock = worldRs.match(/const\s+TABLE_DEFS:\s*\[TableDef;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/);
   assert.ok(tableBlock, 'world.rs TABLE_DEFS bulunamadı');
   const serverTables = [...tableBlock[1].matchAll(/TableDef\s*\{\s*x:\s*([-\d.]+),\s*z:\s*([-\d.]+),?\s*\}/g)].map(
@@ -2024,7 +2047,7 @@ test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitl
     approx(OKEY_TABLES[i].z, serverTables[i].z, `TABLE_DEFS[${i}].z`);
   }
 
-  // 4) Salon oturma yerleri (LOUNGE_SEATS, dizi boyu 7)
+  // 5) Salon oturma yerleri (LOUNGE_SEATS, dizi boyu 7)
   const loungeBlock = worldRs.match(/const\s+LOUNGE_SEATS:\s*\[SeatDef;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/);
   assert.ok(loungeBlock, 'world.rs LOUNGE_SEATS bulunamadı');
   const serverLounge = [...loungeBlock[1].matchAll(/lseat\(([^)]+)\)/g)].map((m) => {
@@ -2047,7 +2070,7 @@ test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitl
     approx(LOUNGE_SEATS[i].standZ, serverLounge[i].standZ, `LOUNGE_SEATS[${i}].standZ`);
   }
 
-  // 5) Statik çarpışma kutuları (BOX_COLLIDERS === TABLE_DEFS + OTHER_STATIC_BOXES)
+  // 6) Statik çarpışma kutuları (BOX_COLLIDERS === TABLE_DEFS + OTHER_STATIC_BOXES; 2 + 12 = 14)
   const boxBlock = worldRs.match(/const\s+OTHER_STATIC_BOXES:\s*\[StaticBox;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/);
   assert.ok(boxBlock, 'world.rs OTHER_STATIC_BOXES bulunamadı');
   const serverOtherBoxes = [
@@ -2058,6 +2081,7 @@ test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitl
     halfW: Number(m[3]),
     halfD: Number(m[4]),
   }));
+  assert.equal(serverOtherBoxes.length, 12);
   const expectedServerBoxes = [
     ...serverTables.map((t) => ({ x: t.x, z: t.z, halfW: 1.5, halfD: 1.5 })),
     ...serverOtherBoxes,
@@ -2070,12 +2094,184 @@ test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitl
     approx(BOX_COLLIDERS[i].halfD, expectedServerBoxes[i].halfD, `BOX_COLLIDERS[${i}].halfD`);
   }
 
-  // 6) Taraf başına ayrı korkuluk parçaları ve adlandırılmış dekor sabitleri oda içinde
-  assert.equal(RAIL_SEGMENTS_Z.west.length, 3);
-  assert.equal(RAIL_SEGMENTS_Z.east.length, 2);
+  // 7) TV_SPOT arayüzü korunur; dekor sabitleri ve BLACKJACK tabureleri oda içinde ve kutu dışında
+  assert.deepEqual(TV_SPOT, { x: 10.1, y: 2.65, width: 5.0, height: 2.8125 });
   assert.ok(Math.abs(ATARI_SPOT.x) <= WALL_X && Math.abs(ATARI_SPOT.z) <= WALL_Z);
   for (const p of PLANTER_SPOTS) {
     assert.ok(Math.abs(p.x) <= WALL_X && Math.abs(p.z) <= WALL_Z);
+  }
+  assert.equal(BLACKJACK_SEAT_SPOTS.length, 5);
+  for (let i = 0; i < BLACKJACK_SEAT_SPOTS.length; i++) {
+    const s = BLACKJACK_SEAT_SPOTS[i];
+    assert.ok(
+      Math.abs(s.x) + s.r <= WALL_X && Math.abs(s.z) + s.r <= WALL_Z,
+      `BLACKJACK_SEAT_SPOTS[${i}] duvar dışında`
+    );
+    for (const b of BOX_COLLIDERS) {
+      const cx = Math.max(b.x - b.halfW, Math.min(b.x + b.halfW, s.x));
+      const cz = Math.max(b.z - b.halfD, Math.min(b.z + b.halfD, s.z));
+      const dist = Math.hypot(s.x - cx, s.z - cz);
+      assert.ok(
+        dist >= s.r - 1e-9,
+        `BLACKJACK_SEAT_SPOTS[${i}] kutu (${b.x},${b.z}) ile çakıştı: dist=${dist}`
+      );
+    }
+    for (let j = i + 1; j < BLACKJACK_SEAT_SPOTS.length; j++) {
+      const o = BLACKJACK_SEAT_SPOTS[j];
+      assert.ok(
+        Math.hypot(s.x - o.x, s.z - o.z) >= s.r + o.r,
+        `BLACKJACK_SEAT_SPOTS[${i}] ve [${j}] çakıştı`
+      );
+    }
+  }
+});
+
+test('Mekân 4: crossesDivider istemci-sunucu örnek segment tablosuyla eşleşir', () => {
+  // server-rs/src/world.rs ic_duvar_crosses_divider_tablo_testi ile birebir aynı örnek listesi
+  const cases = [
+    [-4.0, -3.0, -6.0, -3.0, true],
+    [-6.0, -3.0, -4.0, -3.0, true],
+    [-4.0, 5.0, -6.0, 5.0, true],
+    [-6.0, 5.0, -4.0, 5.0, true],
+    [-4.0, 1.5, -6.0, 1.5, false],
+    [-6.0, 1.5, -4.0, 1.5, false],
+    [-4.0, 0.7, -6.0, 0.7, false],
+    [-4.0, 2.3, -6.0, 2.3, false],
+    [-4.0, 0.69, -6.0, 0.69, true],
+    [-4.0, 2.31, -6.0, 2.31, true],
+    [-4.0, 0.0, -6.0, 3.0, false],
+    [-4.0, -1.0, -6.0, 2.0, true],
+    [-4.0, 1.0, -6.0, 4.0, true],
+    [-3.0, -3.0, -4.0, 5.0, false],
+    [-7.0, -3.0, -6.0, 5.0, false],
+    [-4.38, -3.0, -5.0, -3.0, true],
+    [-5.62, 5.0, -5.0, 5.0, true],
+    [-5.0, 1.5, -4.5, 0.5, false],
+    [-5.0, -3.0, -5.0, 5.0, false],
+  ];
+  for (let i = 0; i < cases.length; i++) {
+    const [x0, z0, x1, z1, expected] = cases[i];
+    assert.equal(
+      crossesDivider(x0, z0, x1, z1),
+      expected,
+      `crossesDivider vaka ${i} (${x0},${z0})->(${x1},${z1})`
+    );
+    assert.equal(
+      crossesDivider(x1, z1, x0, z0),
+      expected,
+      `crossesDivider simetri vaka ${i} (${x1},${z1})->(${x0},${z0})`
+    );
+  }
+  assert.equal(crossesDivider(NaN, 0, -6, 0), false);
+  assert.equal(crossesDivider(-4, 0, Infinity, 0), false);
+});
+
+test('Mekân 4: doğmadan her GAME_ZONE yakınına ve LOUNGE kalkışına kapıdan geçen BFS yolu vardır', () => {
+  const STEP = 0.2; // <= 0.25 m
+  const minX = -MAP_LIMIT_X;
+  const minZ = -MAP_LIMIT_Z;
+  const cols = Math.round((MAP_LIMIT_X - minX) / STEP) + 1;
+  const rows = Math.round((MAP_LIMIT_Z - minZ) / STEP) + 1;
+  const total = cols * rows;
+
+  const xOf = (ix) => minX + ix * STEP;
+  const zOf = (iz) => minZ + iz * STEP;
+  const idxOf = (ix, iz) => iz * cols + ix;
+  const snap = (x, z) => [
+    Math.max(0, Math.min(cols - 1, Math.round((x - minX) / STEP))),
+    Math.max(0, Math.min(rows - 1, Math.round((z - minZ) / STEP))),
+  ];
+
+  // Her hücre BOX_COLLIDERS'ın PLAYER_RADIUS (0.42) şişirilmiş hâline göre engelli/açık işaretlenir
+  const blocked = new Uint8Array(total);
+  for (let iz = 0; iz < rows; iz++) {
+    const z = zOf(iz);
+    for (let ix = 0; ix < cols; ix++) {
+      const x = xOf(ix);
+      for (let bi = 0; bi < BOX_COLLIDERS.length; bi++) {
+        const b = BOX_COLLIDERS[bi];
+        if (Math.abs(x - b.x) < b.halfW + PLAYER_RADIUS && Math.abs(z - b.z) < b.halfD + PLAYER_RADIUS) {
+          blocked[idxOf(ix, iz)] = 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const [sx, sz] = snap((SPAWN_ZONE.minX + SPAWN_ZONE.maxX) / 2, (SPAWN_ZONE.minZ + SPAWN_ZONE.maxZ) / 2);
+  const startId = idxOf(sx, sz);
+  assert.equal(blocked[startId], 0, 'doğma merkezi ızgarada engelli olmamalı');
+
+  const parent = new Int32Array(total).fill(-1);
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+  visited[startId] = 1;
+  queue[tail++] = startId;
+
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  while (head < tail) {
+    const u = queue[head++];
+    const ux = u % cols;
+    const uz = (u - ux) / cols;
+    const wx0 = xOf(ux);
+    const wz0 = zOf(uz);
+    for (let d = 0; d < 4; d++) {
+      const vx = ux + dirs[d][0];
+      const vz = uz + dirs[d][1];
+      if (vx < 0 || vx >= cols || vz < 0 || vz >= rows) continue;
+      const v = idxOf(vx, vz);
+      if (visited[v] || blocked[v]) continue;
+      if (crossesDivider(wx0, wz0, xOf(vx), zOf(vz))) continue;
+      visited[v] = 1;
+      parent[v] = u;
+      queue[tail++] = v;
+    }
+  }
+
+  // 1) Her LOUNGE_SEATS kalkış noktasına yol var
+  for (let i = 0; i < LOUNGE_SEATS.length; i++) {
+    const s = LOUNGE_SEATS[i];
+    const [gx, gz] = snap(s.standX, s.standZ);
+    const gid = idxOf(gx, gz);
+    assert.equal(blocked[gid], 0, `LOUNGE_SEATS[${i}] kalkış hücresi engelli`);
+    assert.equal(visited[gid], 1, `doğmadan LOUNGE_SEATS[${i}] kalkışına yol bulunamadı`);
+  }
+
+  // 2) Her GAME_ZONE yakınına kapı açıklığından geçen yol var
+  for (const [name, z] of Object.entries(GAME_ZONES)) {
+    const nearX = z.x + z.halfW + PLAYER_RADIUS + 0.3;
+    const nearZ = z.z;
+    const [gx, gz] = snap(nearX, nearZ);
+    const gid = idxOf(gx, gz);
+    assert.equal(blocked[gid], 0, `GAME_ZONES.${name} yakın hücresi engelli`);
+    assert.equal(visited[gid], 1, `doğmadan GAME_ZONES.${name} yakınına yol bulunamadı`);
+
+    // Yolun iç duvarı yalnız kapı aralığından [DOOR_Z_MIN, DOOR_Z_MAX] geçtiğini doğrula
+    let passedDoor = false;
+    for (let cur = gid; parent[cur] !== -1; cur = parent[cur]) {
+      const p = parent[cur];
+      const cx0 = xOf(p % cols);
+      const cz0 = zOf(Math.floor(p / cols));
+      const cx1 = xOf(cur % cols);
+      const cz1 = zOf(Math.floor(cur / cols));
+      assert.equal(crossesDivider(cx0, cz0, cx1, cz1), false);
+      if ((cx0 - DIVIDER_X) * (cx1 - DIVIDER_X) <= 0 && cx0 !== cx1) {
+        const midZ = (cz0 + cz1) * 0.5;
+        assert.ok(
+          midZ >= DOOR_Z_MIN && midZ <= DOOR_Z_MAX,
+          `GAME_ZONES.${name} yolu kapı dışından geçti: z=${midZ}`
+        );
+        passedDoor = true;
+      }
+    }
+    assert.equal(passedDoor, true, `GAME_ZONES.${name} yolu kapıdan geçmeliydi`);
   }
 });
 
@@ -2091,13 +2287,13 @@ test('createRemoteInterp: X ve Z harita sınırlarını ayrı ayrı uygular', ()
     mapLimit: { x: MAP_LIMIT_X, z: MAP_LIMIT_Z },
   });
   interp.push(100, 15.3, -11.4, 0, 'walk');
-  // renderTime = 200 -> 100 ms ekstrapolasyon: x = 15.6 (MAP_LIMIT_X=17 içinde), z = -11.6 -> -11.5'e kırpılır
+  // renderTime = 200 -> 100 ms ekstrapolasyon: x = 15.6 (MAP_LIMIT_X=20.5 içinde), z = -11.6 -> -11.5'e kırpılır
   const pose = interp.sample(300);
   assert.ok(Math.abs(pose.x - 15.6) < 1e-9, `X sınırı yanlış kırpıldı: ${pose.x}`);
   assert.ok(Math.abs(pose.z - -MAP_LIMIT_Z) < 1e-9, `Z sınırı -MAP_LIMIT_Z'ye kırpılmalıydı: ${pose.z}`);
 
   const interpX = createRemoteInterp({
-    x: 16.5,
+    x: MAP_LIMIT_X - 0.5,
     z: 0,
     ry: 0,
     anim: 'walk',
@@ -2106,7 +2302,7 @@ test('createRemoteInterp: X ve Z harita sınırlarını ayrı ayrı uygular', ()
     maxExtrapMs: 150,
     mapLimit: { x: MAP_LIMIT_X, z: MAP_LIMIT_Z },
   });
-  interpX.push(100, 16.9, 0, 0, 'walk');
+  interpX.push(100, MAP_LIMIT_X - 0.1, 0, 0, 'walk');
   const poseX = interpX.sample(300);
   assert.ok(Math.abs(poseX.x - MAP_LIMIT_X) < 1e-9, `X sınırı MAP_LIMIT_X'e kırpılmalıydı: ${poseX.x}`);
 });

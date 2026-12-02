@@ -3,6 +3,8 @@ import {
   ATARI_SPOT,
   BOX_COLLIDERS,
   CIRCLE_COLLIDERS,
+  DIVIDER_HALF_T,
+  DIVIDER_X,
   EMMI_GLASS_CHAIRS,
   EMMI_GLASS_TABLE,
   EMMI_ROUND_TABLES,
@@ -14,10 +16,6 @@ import {
   OKEY_TABLES,
   PLANTER_SPOTS,
   PLAYER_RADIUS,
-  RAIL_SEGMENTS_Z,
-  BLUE_RUG_SPOTS,
-  RED_RUG_SPOTS,
-  RUG_SIZE,
   SEMAVER_COUNTER,
   SIDE_TABLES,
   TV_SOFAS,
@@ -26,8 +24,8 @@ import {
   WALL_HEIGHT,
   WALL_X,
   WALL_Z,
-  ZONE_EDGE_X,
 } from './constants.js';
+import { crossesDivider } from './walls.js';
 import { createTeaGlassMesh } from './tea.js';
 import { addFramedPortrait, ejderhaPortreTexture, makePassepartoutCanvas } from './portrait.js';
 import { StaticBatch, boxGeo, coneGeo, cylGeo, sphereGeo, torusGeo } from './world-batch.js';
@@ -110,10 +108,18 @@ function ejectFromExpandedBox(state, box) {
   return false;
 }
 
-// Duvar, masalar, tezgâh, korkuluklar ve dekor için çarpışma çözümü (sunucuyla uyumlu yuvarlatılmış kutu)
-export function resolvePlayerCollisions(pos) {
-  _collisionState.x = clamp(pos.x, -MAP_LIMIT_X, MAP_LIMIT_X);
-  _collisionState.z = clamp(pos.z, -MAP_LIMIT_Z, MAP_LIMIT_Z);
+// Duvar, masalar, tezgâh ve dekor için çarpışma çözümü (sunucuyla uyumlu yuvarlatılmış kutu + iç duvar geçiş koruması)
+export function resolvePlayerCollisions(pos, prev) {
+  const hasPrev = Boolean(prev && Number.isFinite(prev.x) && Number.isFinite(prev.z));
+  let startX = pos.x;
+  const startZ = pos.z;
+  if (hasPrev && crossesDivider(prev.x, prev.z, startX, startZ)) {
+    const side = prev.x >= DIVIDER_X ? 1 : -1;
+    startX = DIVIDER_X + side * (DIVIDER_HALF_T + PLAYER_RADIUS);
+  }
+
+  _collisionState.x = clamp(startX, -MAP_LIMIT_X, MAP_LIMIT_X);
+  _collisionState.z = clamp(startZ, -MAP_LIMIT_Z, MAP_LIMIT_Z);
 
   // Yuvarlatılmış kutu itme
   for (let i = 0; i < BOX_COLLIDERS.length; i++) {
@@ -137,6 +143,11 @@ export function resolvePlayerCollisions(pos) {
         _collisionState.x += minDist;
       }
     }
+  }
+
+  if (hasPrev && crossesDivider(prev.x, prev.z, _collisionState.x, _collisionState.z)) {
+    const side = prev.x >= DIVIDER_X ? 1 : -1;
+    _collisionState.x = DIVIDER_X + side * (DIVIDER_HALF_T + PLAYER_RADIUS);
   }
 
   _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT_X, MAP_LIMIT_X);
@@ -460,8 +471,9 @@ export function buildWorld(scene) {
   outerGround.position.y = -0.03;
   scene.add(outerGround);
 
-  const wingW = WX - ZONE_EDGE_X; // 8 m
-  const centerW = ZONE_EDGE_X * 2; // 19 m
+  const LEGACY_ZONE_EDGE_X = 9.5; // M1 nötrleme: ZONE_EDGE_X kaldırıldı (M3 temizleyecek)
+  const wingW = WX - LEGACY_ZONE_EDGE_X;
+  const centerW = LEGACY_ZONE_EDGE_X * 2;
   const depth = WZ * 2; // 24 m
   const parkeRepY = Math.round((19 * WZ) / WX);
 
@@ -490,7 +502,7 @@ export function buildWorld(scene) {
   );
   addFloor(
     wingW,
-    -(ZONE_EDGE_X + wingW / 2),
+    -(LEGACY_ZONE_EDGE_X + wingW / 2),
     sceneTexture('parke', {
       wrapS: THREE.RepeatWrapping,
       wrapT: THREE.RepeatWrapping,
@@ -504,10 +516,10 @@ export function buildWorld(scene) {
   // Doğu kanadı: kuzey ucu (Emmi köşesi, z -12…-5) orta ton parke, kalanı kumarhane halısı
   const emmiFloorD = EMMI_PANEL_Z1 + WZ; // 7 m
   const carpetD = depth - emmiFloorD;
-  addFloor(wingW, ZONE_EDGE_X + wingW / 2, carpetTexture(wingW / 1.2, carpetD / 1.2), 0xffffff, 0.95, carpetD, EMMI_PANEL_Z1 + carpetD / 2);
+  addFloor(wingW, LEGACY_ZONE_EDGE_X + wingW / 2, carpetTexture(wingW / 1.2, carpetD / 1.2), 0xffffff, 0.95, carpetD, EMMI_PANEL_Z1 + carpetD / 2);
   addFloor(
     wingW,
-    ZONE_EDGE_X + wingW / 2,
+    LEGACY_ZONE_EDGE_X + wingW / 2,
     sceneTexture('parke', {
       wrapS: THREE.RepeatWrapping,
       wrapT: THREE.RepeatWrapping,
@@ -521,11 +533,10 @@ export function buildWorld(scene) {
     -WZ + emmiFloorD / 2
   );
 
-  // Kilimler: okey yuvaları sırayla kırmızı/lacivert + lounge + TV köşesi + giriş paspası (2 InstancedMesh)
-  // 16:9 kilim dokusuna yakın 6.4x4.1 oran; uçlardaki açık saçak kenarı UV ile kırpılır, kenarlıklar tam oturur
-  const rugGeo = new THREE.PlaneGeometry(RUG_SIZE.w, RUG_SIZE.d);
-  const redRugSpots = RED_RUG_SPOTS;
-  const blueRugSpots = BLUE_RUG_SPOTS;
+  // M1 nötrleme: kilim sabitleri kaldırıldı, çizim kapalı (M3 temizleyecek)
+  const rugGeo = new THREE.PlaneGeometry(6.4, 4.1);
+  const redRugSpots = [];
+  const blueRugSpots = [];
   function addRugInstances(spots, assetName, fallbackColor) {
     if (spots.length === 0) return;
     const mesh = new THREE.InstancedMesh(
@@ -627,11 +638,8 @@ export function buildWorld(scene) {
   for (const z of [-10.8, -3.6, 3.6, 10.8]) sconce(wallBatch.west, -WX + 0.04, z, 1, 0);
   for (const z of [-3.5, 4.5, 10.5]) sconce(wallBatch.east, WX - 0.04, z, -1, 0); // z=-10.5 ahşap panelde
 
-  // --- Bölge sınırı: kolon + lento + alçak korkuluk (kamerayı kapatmaz; taraf başına ayrı) ---
-  for (const [sx, segments] of [
-    [-ZONE_EDGE_X, RAIL_SEGMENTS_Z.west],
-    [ZONE_EDGE_X, RAIL_SEGMENTS_Z.east],
-  ]) {
+  // M1 nötrleme: korkuluk sabitleri kaldırıldı, çizim kapalı (M3 temizleyecek)
+  for (const [sx, segments] of []) {
     const colZ = [];
     for (const [z1, z2] of segments) {
       if (z1 > -WZ) colZ.push(z1 + 0.25);

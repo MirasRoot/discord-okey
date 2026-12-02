@@ -1659,9 +1659,11 @@ function updateLocalMovement(me, dt, now) {
     const isRunning = keys.has('ShiftLeft') || keys.has('ShiftRight');
     const moveSpeed = isRunning ? 6.8 : 4.0;
 
+    const prevX = me.x;
+    const prevZ = me.z;
     me.x += mx * moveSpeed * dt;
     me.z += mz * moveSpeed * dt;
-    resolvePlayerCollisions(me);
+    resolvePlayerCollisions(me, { x: prevX, z: prevZ });
 
     const targetYaw = Math.atan2(mx, mz);
     me.ry = lerpAngle(me.ry, targetYaw, 1 - Math.exp(-15 * dt));
