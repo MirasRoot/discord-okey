@@ -956,7 +956,6 @@ export function buildWorld(scene) {
     for (const st of SIDE_TABLES) {
       B.cyl('gloss', st.r, st.r, 0.08, 12, st.x, 0.72, st.z, C.woodLight);
       B.cyl('matte', 0.08, 0.14, 0.68, 8, st.x, 0.34, st.z, C.woodDark);
-      B.box('matte', 0.5, 0.05, 0.36, st.x, 0.785, st.z, C.woodRed); // tavla
       for (const [dx, dz] of [
         [-1.05, 0],
         [1.05, 0],

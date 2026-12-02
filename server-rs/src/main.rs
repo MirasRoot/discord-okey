@@ -3,6 +3,7 @@ mod dev_dagitim;
 mod discord;
 mod okey;
 mod protocol;
+mod tavla;
 mod world;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -452,6 +453,7 @@ async fn tick_all_rooms(
             let mut world = world_arc.lock().await;
             let mut out = world.bot_tick(now);
             out.extend(world.tick_okey(now));
+            out.extend(world.tick_tavla(now));
             out.extend(world.expire_disconnected(now));
             out.extend(world.build_state_deliveries());
             (out, world.is_empty())
@@ -1014,9 +1016,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                                 .collect(),
                                         )
                                     }
-                                    ClientMsg::KatilimciDegisti => {
-                                        (true, world.has_active_okey_game(), Vec::new())
-                                    }
+                                    ClientMsg::KatilimciDegisti => (
+                                        true,
+                                        world.has_active_okey_game()
+                                            || world.has_active_tavla_game(),
+                                        Vec::new(),
+                                    ),
                                     ClientMsg::AdminKaldir { hedef } => (
                                         true,
                                         false,
@@ -1054,6 +1059,53 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         false,
                                         world.handle_admin_bot_kaldir(pid, masa, now),
                                     ),
+                                    ClientMsg::TavlaOtur { masa, koltuk } => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_otur(pid, masa, koltuk, now),
+                                    ),
+                                    ClientMsg::TavlaKalk => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_kalk(pid, now),
+                                    ),
+                                    ClientMsg::TavlaStart { hedef } => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_start(pid, hedef, now),
+                                    ),
+                                    ClientMsg::TavlaZar => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_zar(pid, now),
+                                    ),
+                                    ClientMsg::TavlaHamle { hamle } => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_hamle(pid, hamle, now),
+                                    ),
+                                    ClientMsg::TavlaHamleInvalid => (
+                                        true,
+                                        false,
+                                        world
+                                            .make_tavla_error(
+                                                pid,
+                                                "gecersiz_hamle",
+                                                "Geçersiz hamle biçimi.",
+                                            )
+                                            .into_iter()
+                                            .collect(),
+                                    ),
+                                    ClientMsg::TavlaHazir => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_hazir(pid, now),
+                                    ),
+                                    ClientMsg::AdminTavlaBoz { masa } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_tavla_boz(pid, masa, now),
+                                    ),
                                 }
                             }
                         };
@@ -1085,10 +1137,11 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     if let (Some(world_arc), Some(pid)) = (room_world.as_ref(), player_id.as_deref()) {
         let (should_check, deliveries) = {
             let mut world = world_arc.lock().await;
-            let was_active_okey =
-                world.is_current_conn(pid, conn_id) && world.is_active_okey_participant(pid);
+            let was_active_game = world.is_current_conn(pid, conn_id)
+                && (world.is_active_okey_participant(pid)
+                    || world.is_active_tavla_participant(pid));
             let deliveries = world.mark_disconnected(pid, conn_id, Instant::now());
-            (was_active_okey, deliveries)
+            (was_active_game, deliveries)
         };
         for d in deliveries {
             deliver(d);
@@ -1228,7 +1281,10 @@ fn spawn_participant_check(
         loop {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
-                let has_active_game = world_arc.lock().await.has_active_okey_game();
+                let has_active_game = {
+                    let w = world_arc.lock().await;
+                    w.has_active_okey_game() || w.has_active_tavla_game()
+                };
                 let run_mode = {
                     let mut map = checks.lock().await;
                     let Some(entry) = map.get_mut(&room_key) else {
@@ -1258,7 +1314,10 @@ fn spawn_participant_check(
             }
 
             let mut follow_up: Option<(Duration, bool)> = None;
-            let has_active_game = world_arc.lock().await.has_active_okey_game();
+            let has_active_game = {
+                let w = world_arc.lock().await;
+                w.has_active_okey_game() || w.has_active_tavla_game()
+            };
             if has_active_game {
                 match discord
                     .fetch_instance_participants_detailed(&instance_id)

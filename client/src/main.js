@@ -9,6 +9,8 @@ import {
   MAP_LIMIT_Z,
   OKEY_TABLE,
   OKEY_TABLES,
+  TAVLA_TABLE_Y,
+  TAVLA_TABLES,
   WALL_X,
   WALL_Z,
 } from './constants.js';
@@ -35,6 +37,17 @@ import { installAudioUnlock } from './audio-engine.js';
 import { playIntro } from './intro.js';
 import { isSoundMuted, setSoundMuted } from './okey-sound.js';
 import { createSettingsPanel, settings } from './settings.js';
+import { createTavlaBoard3D } from './tavla-board3d.js';
+import {
+  BEYAZ as TAVLA_BEYAZ,
+  SIYAH as TAVLA_SIYAH,
+  gorunumuCevir as tavlaGorunumuCevir,
+  hamleNiyeti as tavlaHamleNiyeti,
+  hamleOlustur as tavlaHamleOlustur,
+  niyetZarAdaylari as tavlaNiyetZarAdaylari,
+  yerdenHedef as tavlaYerdenHedef,
+} from './tavla-flow.js';
+import { createTavlaUI, TAVLA_MSG } from './tavla-ui.js';
 import { createTeaFlightManager } from './tea.js';
 import { createTvController, isPlayerOnTvSofa, TV_SCREEN_TARGET } from './tv.js';
 import { createUI } from './ui.js';
@@ -291,7 +304,58 @@ const tableSeatsOccupied = OKEY_TABLES.map(() => [null, null, null, null]);
 const tableYanciOccupied = OKEY_TABLES.map(() => null); // masa başına en fazla 1 yancı: { id, seat, name } | null
 // Salon oturma yerleri (okey dışı): dizin -> oyuncu id
 const loungeOccupied = LOUNGE_SEATS.map(() => null);
+const tavlaSeatsOccupied = TAVLA_TABLES.map(() => [null, null]);
+const tavlaStates = TAVLA_TABLES.map(() => ({
+  gorunum: null,
+  acilis: null,
+  benimRengim: null,
+  oyuncular: [null, null],
+  hazir: [false, false],
+  dusmus: [false, false],
+  siraBitisMs: null,
+  sunucuMs: null,
+}));
 const seenIds = new Set();
+
+function baslangicTavlaGorunumu() {
+  const t = new Array(24).fill(0);
+  t[23] = 2;
+  t[12] = 5;
+  t[7] = 3;
+  t[5] = 5;
+  t[0] = -2;
+  t[11] = -5;
+  t[16] = -3;
+  t[18] = -5;
+  return {
+    tahta: t,
+    bar: [0, 0],
+    toplanan: [0, 0],
+    sira: TAVLA_BEYAZ,
+    zarlar: null,
+    kalan_zarlar: [],
+    mac_puani: [0, 0],
+    hedef_puan: null,
+    mac_kazanani: null,
+    bitis: null,
+  };
+}
+
+function getTavlaSeatedCameraPose(tableId, seatIndex, outPos, outLookAt, aspect) {
+  const tbl = TAVLA_TABLES[tableId] || TAVLA_TABLES[0];
+  const k = clamp(0.96 / Math.max(0.65, aspect || 1.6), 1.0, 1.55);
+  const lx = 0.03;
+  const ly = 0.58 * k;
+  const lz = 0.74 * k;
+  const yBase = tbl.y ?? TAVLA_TABLE_Y;
+  if (seatIndex === 1) {
+    outPos.set(tbl.x + lz, yBase + ly, tbl.z - lx);
+    outLookAt.set(tbl.x + 0.01, yBase, tbl.z - lx);
+  } else {
+    outPos.set(tbl.x - lz, yBase + ly, tbl.z + lx);
+    outLookAt.set(tbl.x - 0.01, yBase, tbl.z + lx);
+  }
+}
 
 const MOVE_SEND_INTERVAL_MS = 40; // 25 Hz birikimli konum gönderimi (30/sn sınırında ikram/okey/ping için pay bırakır)
 const MOVE_CATCHUP_MAX_MS = 120; // Uzun kare gecikmesinde birikimli zamanlamayı şimdiki zamana sıfırla
@@ -461,6 +525,13 @@ const SEAT_ZOOM_MOVE = 0.5; // en yakında kameranın odak noktasına kat ettiğ
 const SEAT_ZOOM_LOOK = 0.75; // en yakında bakış noktasının odağa kayma oranı
 
 let tables3d = [];
+let tavlaBoards = [];
+let tavlaUI = null;
+let tavlaDragActive = false;
+let tavlaDragTableId = null;
+let tavlaDragPointerId = null;
+const tavlaRaycaster = new THREE.Raycaster();
+const tavlaMouse = new THREE.Vector2();
 let adminPanel = null;
 let settingsPanel = null;
 let ikram = null;
@@ -478,6 +549,7 @@ function isPlayerStanding(me) {
       me.seat === null &&
       me.salon === null &&
       me.yanci === null &&
+      me.tavlaSeat === null &&
       !okeyUI.isSpectating()
   );
 }
@@ -576,7 +648,7 @@ renderer.domElement.addEventListener(
       }
       return;
     }
-    if (me && (me.salon !== null || okeyUI.isSpectating())) return;
+    if (me && (me.salon !== null || me.tavlaSeat !== null || okeyUI.isSpectating())) return;
     e.preventDefault();
     camDistance = clamp(camDistance + e.deltaY * 0.005, 4.5, 14.0);
   },
@@ -590,6 +662,7 @@ window.addEventListener('resize', () => {
 window.addEventListener('blur', () => {
   keys.clear();
   for (let i = 0; i < tables3d.length; i++) tables3d[i].cancelDrag();
+  cancelTavlaDrag();
 });
 
 function extractSeatInfo(sp) {
@@ -617,6 +690,17 @@ function extractYanciInfo(sp) {
     const s = sp.yanci.koltuk;
     if (m >= 0 && m < OKEY_TABLES.length && s >= 0 && s < 4) {
       return { tableId: m, seat: s };
+    }
+  }
+  return { tableId: null, seat: null };
+}
+
+function extractTavlaInfo(sp) {
+  if (sp && sp.tavla && Number.isInteger(sp.tavla.masa) && Number.isInteger(sp.tavla.koltuk)) {
+    const m = sp.tavla.masa;
+    const k = sp.tavla.koltuk;
+    if (m >= 0 && m < TAVLA_TABLES.length && k >= 0 && k < 2) {
+      return { tableId: m, seat: k };
     }
   }
   return { tableId: null, seat: null };
@@ -679,8 +763,8 @@ function clampCameraXZToRoom(pos) {
 
 function updateLocalAvatarVisibility(me) {
   if (!me) return;
-  // Okey masasında (oyuncu veya yancı olarak) otururken kendi avatarım masa kamerasını kapatmasın diye gizlenir
-  if (me.seat !== null || me.yanci !== null) {
+  // Okey veya tavla masasında otururken kendi avatarım masa kamerasını kapatmasın diye gizlenir
+  if (me.seat !== null || me.yanci !== null || me.tavlaSeat !== null) {
     me.avatar.setVisibility(false);
     return;
   }
@@ -708,6 +792,7 @@ function addPlayer(data) {
   const isAway = Boolean(data.away);
   const seatInfo = extractSeatInfo(data);
   const yanciInfo = extractYanciInfo(data);
+  const tavlaInfo = extractTavlaInfo(data);
   const avatar = createAvatar({
     name: data.name,
     color: data.color,
@@ -727,6 +812,8 @@ function addPlayer(data) {
     seat: seatInfo.seat,
     yanciTableId: yanciInfo.tableId,
     yanci: yanciInfo.seat,
+    tavlaTableId: tavlaInfo.tableId,
+    tavlaSeat: tavlaInfo.seat,
     salon: extractSalon(data),
     away: isAway,
     bot: Boolean(data.bot),
@@ -771,6 +858,9 @@ function clearAllPlayers() {
   }
   tableYanciOccupied.fill(null);
   loungeOccupied.fill(null);
+  for (let t = 0; t < tavlaSeatsOccupied.length; t++) {
+    tavlaSeatsOccupied[t].fill(null);
+  }
   seatedCount = 0;
 }
 
@@ -849,6 +939,19 @@ const okeyUI = createOkeyUI({
   onStand: () => net.send({ t: 'stand' }),
   showScoreIndicator: settings.getKey('puanGostergesi'),
 });
+
+tavlaUI = createTavlaUI({
+  send: (payload) => net.send(payload),
+  onStand: () => net.send({ t: TAVLA_MSG.KALK }),
+  isBlocked: () =>
+    Boolean(
+      (settingsPanel && settingsPanel.isOpen()) ||
+        (ikram && ikram.isOpen()) ||
+        (tvController && tvController.isOpen()) ||
+        okeyUI.hasOpenModal()
+    ),
+});
+tavlaUI.update(null, null, { oturuyor: false });
 
 settings.onChange((next, changed) => {
   if (changed.includes('sesSeviyesi') && tvController) {
@@ -951,6 +1054,223 @@ function buildTables3DWithRetry() {
 }
 tables3d = buildTables3DWithRetry();
 
+tavlaBoards = TAVLA_TABLES.map((tbl) => {
+  const board = createTavlaBoard3D({
+    THREE,
+    scene,
+    position: { x: tbl.x, y: tbl.y, z: tbl.z },
+    rotationY: -Math.PI / 2,
+  });
+  board.update(baslangicTavlaGorunumu(), null);
+  return board;
+});
+
+function tavlaRayFromEvent(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  tavlaMouse.set(
+    ((e.clientX - r.left) / Math.max(1, r.width)) * 2 - 1,
+    -((e.clientY - r.top) / Math.max(1, r.height)) * 2 + 1
+  );
+  tavlaRaycaster.setFromCamera(tavlaMouse, camera);
+  return tavlaRaycaster;
+}
+
+function cancelTavlaDrag() {
+  if (!tavlaDragActive) return false;
+  const tid = tavlaDragTableId;
+  const pid = tavlaDragPointerId;
+  tavlaDragActive = false;
+  tavlaDragTableId = null;
+  tavlaDragPointerId = null;
+  if (pid !== null && renderer.domElement.hasPointerCapture?.(pid)) {
+    try {
+      renderer.domElement.releasePointerCapture(pid);
+    } catch {
+      // yoksay
+    }
+  }
+  if (tid !== null && tavlaBoards[tid]) {
+    tavlaBoards[tid].endDrag(false);
+  }
+  return true;
+}
+
+function resetTavlaAll() {
+  cancelTavlaDrag();
+  for (let i = 0; i < tavlaStates.length; i++) {
+    tavlaStates[i] = {
+      gorunum: null,
+      acilis: null,
+      benimRengim: null,
+      oyuncular: [null, null],
+      hazir: [false, false],
+      dusmus: [false, false],
+      siraBitisMs: null,
+      sunucuMs: null,
+    };
+    if (tavlaBoards[i]) {
+      tavlaBoards[i].group.rotation.y = -Math.PI / 2;
+      tavlaBoards[i].update(baslangicTavlaGorunumu(), null);
+    }
+  }
+  if (tavlaUI) {
+    tavlaUI.update(null, null, { oturuyor: false });
+  }
+}
+
+function syncTavlaBoardsAndUI() {
+  const me = myId ? players.get(myId) : null;
+  const myTavlaMasa = me && Number.isInteger(me.tavlaTableId) ? me.tavlaTableId : null;
+  const myTavlaSeat = me && Number.isInteger(me.tavlaSeat) ? me.tavlaSeat : null;
+
+  for (let i = 0; i < tavlaBoards.length; i++) {
+    const board = tavlaBoards[i];
+    const st = tavlaStates[i];
+    if (!board) continue;
+    const myColorAtTable =
+      myTavlaMasa === i && myTavlaSeat !== null
+        ? myTavlaSeat === 1
+          ? TAVLA_SIYAH
+          : TAVLA_BEYAZ
+        : null;
+    const desiredRotY = myColorAtTable === TAVLA_SIYAH ? Math.PI / 2 : -Math.PI / 2;
+    if (Math.abs(board.group.rotation.y - desiredRotY) > 1e-6) {
+      board.group.rotation.y = desiredRotY;
+      board.update(st.gorunum || baslangicTavlaGorunumu(), myColorAtTable);
+    }
+  }
+
+  if (!tavlaUI) return;
+  if (myTavlaMasa === null || myTavlaSeat === null) {
+    tavlaUI.update(null, null, { oturuyor: false });
+    return;
+  }
+
+  const st = tavlaStates[myTavlaMasa];
+  const myColor = myTavlaSeat === 1 ? TAVLA_SIYAH : TAVLA_BEYAZ;
+  const occ = tavlaSeatsOccupied[myTavlaMasa] || [null, null];
+  const koltuklar = [0, 1].map((idx) => {
+    const pid = occ[idx];
+    if (!pid) return null;
+    const p = players.get(pid);
+    return p ? { id: p.id, ad: p.name } : null;
+  });
+  const adlar = {
+    [TAVLA_BEYAZ]: (st.oyuncular[0] && st.oyuncular[0].ad) || (koltuklar[0] && koltuklar[0].ad) || undefined,
+    [TAVLA_SIYAH]: (st.oyuncular[1] && st.oyuncular[1].ad) || (koltuklar[1] && koltuklar[1].ad) || undefined,
+  };
+  tavlaUI.update(st.gorunum, myColor, {
+    oturuyor: true,
+    masa: myTavlaMasa,
+    koltuklar,
+    ikiKoltukDolu: Boolean(occ[0] && occ[1]),
+    adlar,
+    acilis: st.acilis,
+    hazirlar: {
+      [TAVLA_BEYAZ]: Boolean(st.hazir[0]),
+      [TAVLA_SIYAH]: Boolean(st.hazir[1]),
+    },
+    dusmus: {
+      [TAVLA_BEYAZ]: Boolean(st.dusmus[0]),
+      [TAVLA_SIYAH]: Boolean(st.dusmus[1]),
+    },
+    siraBitisMs: st.siraBitisMs,
+    sunucuMs: st.sunucuMs,
+  });
+}
+
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || !joined) return;
+  const me = myId ? players.get(myId) : null;
+  if (!me || me.tavlaTableId === null || me.tavlaSeat === null) return;
+  if (
+    (settingsPanel && settingsPanel.isOpen()) ||
+    (ikram && ikram.isOpen()) ||
+    (tvController && tvController.isOpen())
+  ) {
+    return;
+  }
+  const tid = me.tavlaTableId;
+  const st = tavlaStates[tid];
+  const board = tavlaBoards[tid];
+  if (!board || !st || !st.gorunum || st.acilis || st.gorunum.bitis || st.gorunum.mac_kazanani) {
+    return;
+  }
+  const pick = board.pickAt(tavlaRayFromEvent(e));
+  const bd = board.beginDrag(pick);
+  if (bd) {
+    tavlaDragActive = true;
+    tavlaDragTableId = tid;
+    tavlaDragPointerId = e.pointerId;
+    try {
+      renderer.domElement.setPointerCapture(e.pointerId);
+    } catch {
+      // yoksay
+    }
+  }
+});
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!tavlaDragActive || tavlaDragTableId === null) return;
+  const board = tavlaBoards[tavlaDragTableId];
+  if (board) board.updateDrag(tavlaRayFromEvent(e));
+});
+
+async function finishTavlaPointerDrag(e, committed) {
+  if (!tavlaDragActive || tavlaDragTableId === null) return;
+  const tid = tavlaDragTableId;
+  const pid = tavlaDragPointerId;
+  tavlaDragActive = false;
+  tavlaDragTableId = null;
+  tavlaDragPointerId = null;
+  if (pid !== null && renderer.domElement.hasPointerCapture?.(pid)) {
+    try {
+      renderer.domElement.releasePointerCapture(pid);
+    } catch {
+      // yoksay
+    }
+  }
+  const board = tavlaBoards[tid];
+  const st = tavlaStates[tid];
+  if (!board) return;
+  const son = board.endDrag(committed);
+  if (!committed || !son || !st || !st.gorunum) return;
+  const me = myId ? players.get(myId) : null;
+  const myColor =
+    me && me.tavlaTableId === tid && me.tavlaSeat !== null
+      ? me.tavlaSeat === 1
+        ? TAVLA_SIYAH
+        : TAVLA_BEYAZ
+      : st.benimRengim;
+  const model = tavlaGorunumuCevir(st.gorunum, myColor);
+  const args = {
+    kaynak: son.kaynak,
+    hedef: tavlaYerdenHedef(son.yer),
+    kalanZarlar: model ? model.kalanZarlar : [],
+    model,
+  };
+  let hamle = tavlaHamleNiyeti(args);
+  if (!hamle) {
+    const adaylar = tavlaNiyetZarAdaylari(args);
+    if (adaylar.length > 1 && tavlaUI) {
+      const z = await tavlaUI.zarSec(adaylar);
+      hamle = z ? tavlaHamleOlustur(args.kaynak, args.hedef, z) : null;
+    }
+  }
+  if (hamle && tavlaUI) {
+    tavlaUI.hamleGonder(hamle);
+  } else if (tavlaStates[tid] && tavlaStates[tid].gorunum) {
+    board.update(tavlaStates[tid].gorunum, myColor);
+  }
+}
+
+renderer.domElement.addEventListener('pointerup', (e) => {
+  void finishTavlaPointerDrag(e, true);
+});
+renderer.domElement.addEventListener('pointercancel', (e) => {
+  void finishTavlaPointerDrag(e, false);
+});
+
 ikram = createIkram({
   camera,
   domElement: renderer.domElement,
@@ -964,7 +1284,23 @@ ikram = createIkram({
   },
   isStanding: (me) => isPlayerStanding(me),
   isAimLocked: () => cameraControls.isLocked() || cameraControls.isFreeLook(),
-  isBlockedByGame: (x, y) => tables3d.some((t) => t.pick(x, y) !== null),
+  isBlockedByGame: (x, y) => {
+    if (tavlaDragActive) return true;
+    const me = myId ? players.get(myId) : null;
+    if (me && me.tavlaSeat !== null && me.tavlaTableId !== null) {
+      const board = tavlaBoards[me.tavlaTableId];
+      if (board && renderer.domElement) {
+        const r = renderer.domElement.getBoundingClientRect();
+        tavlaMouse.set(
+          ((x - r.left) / Math.max(1, r.width)) * 2 - 1,
+          -((y - r.top) / Math.max(1, r.height)) * 2 + 1
+        );
+        tavlaRaycaster.setFromCamera(tavlaMouse, camera);
+        if (board.pickAt(tavlaRaycaster) !== null) return true;
+      }
+    }
+    return tables3d.some((t) => t.pick(x, y) !== null);
+  },
   onOpenChange: () => syncCameraSuspension(),
   getExtraPickTargets() {
     const out = [];
@@ -1156,7 +1492,7 @@ function handleServerMessage(msg) {
       } else {
         me.name = msg.name;
         me.away = false;
-        if (me.seat === null && me.yanci === null) {
+        if (me.seat === null && me.yanci === null && me.tavlaSeat === null) {
           me.x = msg.x;
           me.z = msg.z;
           me.ry = msg.ry || Math.PI;
@@ -1175,6 +1511,7 @@ function handleServerMessage(msg) {
     if (adminPanel) adminPanel.setAdmin(false);
     if (tvController) tvController.setAdmin(false);
     okeyUI.resetOnDisconnect();
+    resetTavlaAll();
     myId = msg.id;
     const me = addPlayer({
       id: msg.id,
@@ -1191,6 +1528,7 @@ function handleServerMessage(msg) {
     camTarget.set(me.x, 1.3, me.z);
     ui.setPlayerCount(players.size);
     syncOkeySeats();
+    syncTavlaBoardsAndUI();
     sendPingNow(performance.now());
     return;
   }
@@ -1204,6 +1542,9 @@ function handleServerMessage(msg) {
     }
     tableYanciOccupied.fill(null);
     loungeOccupied.fill(null);
+    for (let t = 0; t < tavlaSeatsOccupied.length; t++) {
+      tavlaSeatsOccupied[t].fill(null);
+    }
     seatedCount = 0;
 
     for (let i = 0; i < msg.players.length; i++) {
@@ -1225,6 +1566,10 @@ function handleServerMessage(msg) {
       }
       const salon = extractSalon(sp);
       if (salon !== null) loungeOccupied[salon] = sp.id;
+      const tavlaInfo = extractTavlaInfo(sp);
+      if (tavlaInfo.tableId !== null && tavlaInfo.seat !== null) {
+        tavlaSeatsOccupied[tavlaInfo.tableId][tavlaInfo.seat] = sp.id;
+      }
 
       if (sp.id === myId) {
         let me = players.get(myId);
@@ -1244,13 +1589,22 @@ function handleServerMessage(msg) {
           seatInfo.seat !== me.seat ||
           salon !== me.salon ||
           yanciInfo.tableId !== me.yanciTableId ||
-          yanciInfo.seat !== me.yanci
+          yanciInfo.seat !== me.yanci ||
+          tavlaInfo.tableId !== me.tavlaTableId ||
+          tavlaInfo.seat !== me.tavlaSeat
         ) {
           const salonSatDown = salon !== null && me.salon !== salon;
+          const tavlaSatDown =
+            tavlaInfo.tableId !== null &&
+            tavlaInfo.seat !== null &&
+            (me.tavlaTableId !== tavlaInfo.tableId || me.tavlaSeat !== tavlaInfo.seat);
+          const tavlaStoodUp = me.tavlaSeat !== null && tavlaInfo.seat === null;
           me.tableId = seatInfo.tableId;
           me.seat = seatInfo.seat;
           me.yanciTableId = yanciInfo.tableId;
           me.yanci = yanciInfo.seat;
+          me.tavlaTableId = tavlaInfo.tableId;
+          me.tavlaSeat = tavlaInfo.seat;
           me.salon = salon;
           me.x = sp.x;
           me.z = sp.z;
@@ -1258,7 +1612,14 @@ function handleServerMessage(msg) {
             // Kalkınca takip kamerası oturduğu yönün arkasından devam etsin
             camYaw = LOUNGE_SEATS[salon].ry + Math.PI;
           }
-          if (me.seat !== null || me.salon !== null || me.yanci !== null) {
+          if (tavlaSatDown) {
+            const ts = TAVLA_TABLES[tavlaInfo.tableId]?.seats[tavlaInfo.seat];
+            if (ts) camYaw = ts.ry + Math.PI;
+          }
+          if (tavlaStoodUp) {
+            cancelTavlaDrag();
+          }
+          if (me.seat !== null || me.salon !== null || me.yanci !== null || me.tavlaSeat !== null) {
             me.ry = sp.ry;
             me.anim = 'sit';
             markStandingHintDone();
@@ -1281,6 +1642,8 @@ function handleServerMessage(msg) {
         remote.seat = seatInfo.seat;
         remote.yanciTableId = yanciInfo.tableId;
         remote.yanci = yanciInfo.seat;
+        remote.tavlaTableId = tavlaInfo.tableId;
+        remote.tavlaSeat = tavlaInfo.seat;
         remote.salon = salon;
         remote.away = Boolean(sp.away);
         remote.bot = Boolean(sp.bot);
@@ -1326,6 +1689,7 @@ function handleServerMessage(msg) {
 
     ui.setPlayerCount(players.size);
     syncOkeySeats();
+    syncTavlaBoardsAndUI();
     const nextAdmin = msg.ben_admin === true;
     isAdmin = nextAdmin;
     adminBlockedIds =
@@ -1358,8 +1722,14 @@ function handleServerMessage(msg) {
     for (let i = 0; i < loungeOccupied.length; i++) {
       if (loungeOccupied[i] === msg.id) loungeOccupied[i] = null;
     }
+    for (let t = 0; t < tavlaSeatsOccupied.length; t++) {
+      for (let i = 0; i < tavlaSeatsOccupied[t].length; i++) {
+        if (tavlaSeatsOccupied[t][i] === msg.id) tavlaSeatsOccupied[t][i] = null;
+      }
+    }
     ui.setPlayerCount(players.size);
     syncOkeySeats();
+    syncTavlaBoardsAndUI();
     if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
       adminPanel.sync();
     }
@@ -1404,6 +1774,103 @@ function handleServerMessage(msg) {
     okeyUI.handleOkeyIptal(msg);
     if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
       adminPanel.sync();
+    }
+    return;
+  }
+
+  if (msg.t === 'tavla_zar_olayi') {
+    const masa = Number.isInteger(msg.masa) ? msg.masa : -1;
+    if (masa >= 0 && masa < tavlaBoards.length && Array.isArray(msg.zar)) {
+      const me = myId ? players.get(myId) : null;
+      const mySeatedHere = Boolean(me && me.tavlaTableId === masa && me.tavlaSeat !== null);
+      const myColor = mySeatedHere ? (me.tavlaSeat === 1 ? TAVLA_SIYAH : TAVLA_BEYAZ) : null;
+      const benimAtis = myColor ? msg.renk === myColor : msg.renk === TAVLA_BEYAZ;
+      tavlaBoards[masa].rollDice(msg.zar, { benimAtis });
+      if (mySeatedHere) {
+        if (msg.gele && tavlaUI) {
+          tavlaUI.gele(msg.renk);
+        } else if (msg.renk == null && msg.zar.length === 2) {
+          ui.showToast(`Açılış zarı eşit (${msg.zar[0]}-${msg.zar[1]}), tekrar atın!`);
+        }
+      }
+    }
+    return;
+  }
+
+  if (msg.t === 'tavla_durum') {
+    const masa = Number.isInteger(msg.masa) ? msg.masa : -1;
+    if (masa >= 0 && masa < tavlaStates.length) {
+      const st = tavlaStates[masa];
+      st.gorunum = msg.gorunum || null;
+      st.acilis = msg.acilis || null;
+      st.benimRengim = msg.benim_rengim ?? null;
+      st.oyuncular = Array.isArray(msg.oyuncular)
+        ? [msg.oyuncular[0] || null, msg.oyuncular[1] || null]
+        : [null, null];
+      st.hazir = Array.isArray(msg.hazir) ? [Boolean(msg.hazir[0]), Boolean(msg.hazir[1])] : [false, false];
+      st.dusmus = Array.isArray(msg.dusmus) ? [Boolean(msg.dusmus[0]), Boolean(msg.dusmus[1])] : [false, false];
+      st.siraBitisMs = Number.isFinite(msg.sira_bitis_ms) ? msg.sira_bitis_ms : null;
+      st.sunucuMs = Number.isFinite(msg.sunucu_ms) ? msg.sunucu_ms : null;
+      const board = tavlaBoards[masa];
+      if (board && st.gorunum) {
+        const desiredRotY = st.benimRengim === TAVLA_SIYAH ? Math.PI / 2 : -Math.PI / 2;
+        board.group.rotation.y = desiredRotY;
+        board.update(st.gorunum, st.benimRengim);
+      }
+      syncTavlaBoardsAndUI();
+    }
+    return;
+  }
+
+  if (msg.t === 'tavla_bozuldu') {
+    const masa = Number.isInteger(msg.masa) ? msg.masa : -1;
+    if (masa >= 0 && masa < tavlaStates.length) {
+      const me = myId ? players.get(myId) : null;
+      const wasSeatedHere = Boolean(me && me.tavlaTableId === masa && me.tavlaSeat !== null);
+      if (tavlaDragTableId === masa) cancelTavlaDrag();
+      tavlaStates[masa] = {
+        gorunum: null,
+        acilis: null,
+        benimRengim: null,
+        oyuncular: [null, null],
+        hazir: [false, false],
+        dusmus: [false, false],
+        siraBitisMs: null,
+        sunucuMs: null,
+      };
+      if (tavlaBoards[masa]) {
+        const myColorAtTable = wasSeatedHere ? (me.tavlaSeat === 1 ? TAVLA_SIYAH : TAVLA_BEYAZ) : null;
+        tavlaBoards[masa].group.rotation.y = myColorAtTable === TAVLA_SIYAH ? Math.PI / 2 : -Math.PI / 2;
+        tavlaBoards[masa].update(baslangicTavlaGorunumu(), myColorAtTable);
+      }
+      if (wasSeatedHere) {
+        const ad = msg.oyuncu_adi || 'Oyuncu';
+        const metin =
+          msg.neden === 'admin'
+            ? 'Yönetici tavla maçını bozdu.'
+            : msg.neden === 'baglanti'
+              ? `${ad} bağlantısı koptu, tavla maçı bozuldu.`
+              : msg.neden === 'dagildi'
+                ? 'Tavla masası dağıldı.'
+                : `${ad} masadan ayrıldığı için tavla maçı bozuldu.`;
+        ui.showToast(metin, 'error');
+      }
+      syncTavlaBoardsAndUI();
+    }
+    return;
+  }
+
+  if (msg.t === 'tavla_hata') {
+    const text = (msg && msg.mesaj) || 'Geçersiz hamle.';
+    ui.showToast(text, 'error');
+    const me = myId ? players.get(myId) : null;
+    if (me && me.tavlaTableId !== null && me.tavlaSeat !== null) {
+      const st = tavlaStates[me.tavlaTableId];
+      const board = tavlaBoards[me.tavlaTableId];
+      if (board && st && st.gorunum) {
+        const myColor = me.tavlaSeat === 1 ? TAVLA_SIYAH : TAVLA_BEYAZ;
+        board.update(st.gorunum, myColor);
+      }
     }
     return;
   }
@@ -1511,6 +1978,9 @@ window.addEventListener('keydown', (e) => {
     if (tables3d.some((t) => t.cancelDrag())) {
       return;
     }
+    if (cancelTavlaDrag()) {
+      return;
+    }
     if (okeyUI.hasSelection()) {
       okeyUI.clearSelection();
       return;
@@ -1552,6 +2022,10 @@ window.addEventListener('keydown', (e) => {
       net.send({ t: 'stand' });
       return;
     }
+    if (me.tavlaSeat !== null) {
+      net.send({ t: TAVLA_MSG.KALK });
+      return;
+    }
     if (me.seat !== null) {
       okeyUI.requestStand();
     }
@@ -1584,6 +2058,8 @@ window.addEventListener('keydown', (e) => {
           masa: aimedTarget.tableId,
           koltuk: aimedTarget.index,
         });
+      } else if (aimedTarget.kind === 'tavla_seat') {
+        net.send({ t: TAVLA_MSG.OTUR, masa: aimedTarget.tableId, koltuk: aimedTarget.index });
       } else if (aimedTarget.kind === 'seat') {
         net.send({ t: 'sit', masa: aimedTarget.tableId, seat: aimedTarget.index });
       }
@@ -1621,7 +2097,7 @@ window.addEventListener('keyup', (e) => {
 let lastTime = performance.now();
 
 function updateLocalMovement(me, dt, now) {
-  if (me.seat !== null || me.salon !== null || me.yanci !== null) {
+  if (me.seat !== null || me.salon !== null || me.yanci !== null || me.tavlaSeat !== null) {
     me.anim = 'sit';
     me.speed = 0;
     return;
@@ -1751,6 +2227,7 @@ function updateInteractions(me) {
       me.seat !== null ||
       me.salon !== null ||
       me.yanci !== null ||
+      me.tavlaSeat !== null ||
       (standingHintJoinedAt !== null && performance.now() - standingHintJoinedAt >= 12000)
     ) {
       markStandingHintDone();
@@ -1772,6 +2249,8 @@ function updateInteractions(me) {
       tableYanciOccupied,
       loungeSeats: LOUNGE_SEATS,
       loungeOccupied,
+      tavlaTables: TAVLA_TABLES,
+      tavlaSeatsOccupied,
       hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
       isGameFinished: (ti) => okeyUI.isGameFinished(ti),
       tvTarget: isAdmin ? TV_SCREEN_TARGET : null,
@@ -1783,6 +2262,8 @@ function updateInteractions(me) {
         tableSeatsOccupied,
         loungeSeats: LOUNGE_SEATS,
         loungeOccupied,
+        tavlaTables: TAVLA_TABLES,
+        tavlaSeatsOccupied,
       });
     }
   }
@@ -1806,8 +2287,8 @@ function updateInteractions(me) {
   // Sandalye / yancı taburesi / salon koltuğu / aktif masa kenar vurgusu
   targetHighlight.update(aimedTarget && aimedTarget.kind !== 'player' ? aimedTarget : null);
 
-  if (me.seat !== null) {
-    // 2D Okey masası alt yarıda açıkken alt ipucu çubuğu çakışmaması için gizlenir
+  if (me.seat !== null || me.tavlaSeat !== null) {
+    // 2D Okey / Tavla HUD açıkken alt ipucu çubuğu çakışmaması için gizlenir
     ui.setHint('');
     return;
   }
@@ -1848,6 +2329,8 @@ function updateInteractions(me) {
       ui.setHint('E: İzle', false);
     } else if (aimedTarget.kind === 'yanci') {
       ui.setHint('E: Yancı otur', false);
+    } else if (aimedTarget.kind === 'tavla_seat') {
+      ui.setHint('E: Otur (Tavla)', false);
     } else if (aimedTarget.kind === 'seat' || aimedTarget.kind === 'salon') {
       ui.setHint('E: Otur', false);
     } else if (aimedTarget.kind === 'player') {
@@ -1945,6 +2428,16 @@ function updateCamera(me, dt) {
       seatedLookAt.lerp(seatZoomFocus, k * SEAT_ZOOM_LOOK);
     }
 
+    camera.position.lerp(desiredCamPos, damp);
+    camTarget.lerp(seatedLookAt, damp);
+  } else if (me.tavlaSeat !== null && Number.isInteger(me.tavlaTableId)) {
+    // Tavla koltuğu: tahtayı üstten-önden gören masa kamerası + hafif parallax
+    targetFov = SEATED_CAM_FOV;
+    getTavlaSeatedCameraPose(me.tavlaTableId, me.tavlaSeat, seatedCamPos, seatedLookAt, camera.aspect);
+    camForward.subVectors(seatedLookAt, seatedCamPos).normalize();
+    camRight.crossVectors(camForward, camUp).normalize();
+    desiredCamPos.copy(seatedCamPos).addScaledVector(camRight, parallaxX * 0.02);
+    desiredCamPos.y += parallaxY * 0.012;
     camera.position.lerp(desiredCamPos, damp);
     camTarget.lerp(seatedLookAt, damp);
   } else if (me.yanci !== null) {
@@ -2106,7 +2599,16 @@ function animate(now) {
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
     if (p.id !== myId) {
-      p.avatar.setVisibility(true, tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci));
+      let opacity = tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci);
+      if (
+        me &&
+        me.tavlaSeat !== null &&
+        Number.isInteger(me.tavlaTableId) &&
+        p.tavlaTableId === me.tavlaTableId
+      ) {
+        opacity = TABLE_PEER_ACROSS_OPACITY;
+      }
+      p.avatar.setVisibility(true, opacity);
     }
     p.avatar.update(dt, p.anim, p.speed);
   }
@@ -2127,6 +2629,10 @@ function animate(now) {
       t3d.setSeatedView(Boolean(me && me.seat !== null && me.tableId === i));
       t3d.update(okeyVm, dt);
     }
+  }
+
+  for (let i = 0; i < tavlaBoards.length; i++) {
+    tavlaBoards[i].tick(now);
   }
 
   for (let i = 0; i < tableLamps.length; i++) {

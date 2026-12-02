@@ -5,6 +5,8 @@ import { computeRemainingSeconds, createClockAnchor } from './okey-flow.js';
 import { BEYAZ, SIYAH, gorunumuCevir, rakipRenk, zarAdi } from './tavla-flow.js';
 
 export const TAVLA_MSG = Object.freeze({
+  OTUR: 'tavla_otur', // { t, masa, koltuk }
+  KALK: 'tavla_kalk', // { t }
   ZAR: 'tavla_zar', // { t }
   HAMLE: 'tavla_hamle', // { t, hamle: { kaynak, hedef, zar } }
   HAZIR: 'tavla_hazir', // { t }
@@ -42,6 +44,14 @@ export function zarCipleri(zarlar, kalanZarlar) {
 /** Zar At düğmesi gösterilsin mi. */
 export function zarAtilabilir(model) {
   return !!model && model.benimSiram && !model.zarlar && !model.bitis && !model.macKazanani;
+}
+
+/** Açılış zarı aşamasında yerel oyuncu kendi tek zarını atabilir mi. */
+export function acilisZarAtilabilir(model, acilis) {
+  if (!model || !model.benimRengim || !acilis || typeof acilis !== 'object') return false;
+  if (model.bitis || model.macKazanani) return false;
+  const benimZar = model.benimRengim === BEYAZ ? acilis.beyaz : acilis.siyah;
+  return benimZar == null;
 }
 
 const STYLE_ID = 'tavla-hud-styles';
@@ -120,9 +130,16 @@ function el(tag, cls, metin) {
 }
 
 /**
- * @param {{ send: (msg: object) => void, root?: HTMLElement, now?: () => number }} opts
+ * @param {{ send: (msg: object) => void, onStand?: () => void, isBlocked?: () => boolean,
+ *           root?: HTMLElement, now?: () => number }} opts
  */
-export function createTavlaUI({ send, root = null, now = () => performance.now() } = {}) {
+export function createTavlaUI({
+  send,
+  onStand = null,
+  isBlocked = null,
+  root = null,
+  now = () => performance.now(),
+} = {}) {
   if (typeof send !== 'function') throw new Error('createTavlaUI: send gerekli');
   stilleriEkle();
   const kok = el('div', 'tavla-hud');
@@ -152,8 +169,18 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
     }
   }
 
+  function hudGizli() {
+    return ekstra.oturuyor === false;
+  }
+
+  function zarButonuAktif() {
+    if (hudGizli() || !model) return false;
+    if (ekstra.acilis) return acilisZarAtilabilir(model, ekstra.acilis);
+    return zarAtilabilir(model);
+  }
+
   function zarAt() {
-    if (!zarAtilabilir(model) || zarIstendi) return;
+    if (!zarButonuAktif() || zarIstendi) return;
     zarIstendi = true;
     gonder({ t: TAVLA_MSG.ZAR });
     ciz();
@@ -161,9 +188,10 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
 
   function onKey(e) {
     if (e.code !== 'Space' || e.repeat) return;
+    if (typeof isBlocked === 'function' && isBlocked()) return;
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-    if (!zarAtilabilir(model) || zarIstendi) return;
+    if (!zarButonuAktif() || zarIstendi) return;
     e.preventDefault();
     zarAt();
   }
@@ -171,6 +199,19 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
 
   function zarKutusu(d, kullanildi) {
     return el('span', `tavla-die${kullanildi ? ' used' : ''}`, String(d));
+  }
+
+  function kalkDugmesi(kucuk = false) {
+    if (typeof onStand !== 'function') return null;
+    const b = el('button', 'tavla-btn secondary', 'Kalk');
+    b.type = 'button';
+    if (kucuk) {
+      b.style.padding = '4px 10px';
+      b.style.fontSize = '0.8rem';
+    }
+    b.appendChild(el('span', 'tavla-kbd', 'Q'));
+    b.addEventListener('click', () => onStand());
+    return b;
   }
 
   function baslatKontrolleri(kap) {
@@ -202,37 +243,61 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
   function ciz() {
     kok.replaceChildren();
     sayacEl = null;
+    if (hudGizli()) return;
     if (!model) {
       if (ekstra.oturuyor) {
         const kart = el('div', 'tavla-card tavla-panel');
-        kart.appendChild(el('div', 'tavla-card-title', 'Tavla'));
-        kart.appendChild(el('div', 'tavla-card-sub', 'Maç kaç puana oynansın?'));
-        baslatKontrolleri(kart);
+        const baslik = Number.isInteger(ekstra.masa) ? `Tavla · Masa ${ekstra.masa + 1}` : 'Tavla';
+        kart.appendChild(el('div', 'tavla-card-title', baslik));
+        if (Array.isArray(ekstra.koltuklar)) {
+          const bAd = ekstra.koltuklar[0] ? ekstra.koltuklar[0].ad : 'Boş';
+          const sAd = ekstra.koltuklar[1] ? ekstra.koltuklar[1].ad : 'Boş';
+          kart.appendChild(el('div', 'tavla-card-sub', `Beyaz: ${bAd}  ·  Siyah: ${sAd}`));
+        }
+        if (ekstra.ikiKoltukDolu === false) {
+          kart.appendChild(el('div', 'tavla-card-sub', 'Rakip bekleniyor…'));
+        } else {
+          kart.appendChild(el('div', 'tavla-card-sub', 'Maç kaç puana oynansın?'));
+          baslatKontrolleri(kart);
+        }
+        const kb = kalkDugmesi(false);
+        if (kb) kart.appendChild(kb);
         kok.appendChild(kart);
       }
       return;
     }
 
+    const acilis = ekstra.acilis && typeof ekstra.acilis === 'object' ? ekstra.acilis : null;
+    const acilisSiram = acilisZarAtilabilir(model, acilis);
+
     // Üst levha
     const ust = el('div', 'tavla-top tavla-panel');
-    if (model.benimSiram) ust.classList.add('my-turn');
-    ust.appendChild(el('span', `tavla-dot ${model.sira}`));
-    const siraMetni = model.bitis
-      ? 'Oyun bitti'
-      : model.benimSiram
-        ? 'Sıra sende'
-        : `Sıra: ${adi(model.sira)}`;
+    if (acilis ? acilisSiram : model.benimSiram) ust.classList.add('my-turn');
+    ust.appendChild(el('span', `tavla-dot ${acilis && model.benimRengim ? model.benimRengim : model.sira}`));
+    let siraMetni;
+    if (model.bitis || model.macKazanani) {
+      siraMetni = model.macKazanani ? 'Maç bitti' : 'Oyun bitti';
+    } else if (acilis) {
+      siraMetni = acilisSiram ? 'Açılış zarı at' : 'Açılış zarı bekleniyor';
+    } else {
+      siraMetni = model.benimSiram ? 'Sıra sende' : `Sıra: ${adi(model.sira)}`;
+    }
     ust.appendChild(el('span', 'tavla-turn', siraMetni));
 
     const kalan = computeRemainingSeconds(ekstra.siraBitisMs, saatCapasi, now());
-    if (kalan !== null && !model.bitis) {
+    if (kalan !== null && !model.bitis && !model.macKazanani) {
       sayacEl = el('span', 'tavla-timer');
       sayacEl.title = 'Hamle süresi';
       ust.appendChild(sayacEl);
       sayaciYaz();
     }
 
-    if (model.zarlar) {
+    if (acilis) {
+      ust.appendChild(el('span', 'tavla-sep'));
+      const bVal = acilis.beyaz != null ? String(acilis.beyaz) : '…';
+      const sVal = acilis.siyah != null ? String(acilis.siyah) : '…';
+      ust.appendChild(el('span', 'tavla-score', `Açılış · Beyaz: ${bVal} · Siyah: ${sVal}`));
+    } else if (model.zarlar) {
       ust.appendChild(el('span', 'tavla-sep'));
       const zk = el('span', 'tavla-dice');
       for (const c of zarCipleri(model.zarlar, model.kalanZarlar)) zk.appendChild(zarKutusu(c.deger, c.kullanildi));
@@ -249,6 +314,17 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
           `${BEYAZ} ${model.macPuani[BEYAZ]} – ${model.macPuani[SIYAH]} ${SIYAH} · ${model.hedefPuan} puana`,
         ),
       );
+    }
+
+    if (ekstra.dusmus && (ekstra.dusmus[BEYAZ] || ekstra.dusmus[SIYAH])) {
+      ust.appendChild(el('span', 'tavla-sep'));
+      ust.appendChild(el('span', 'tavla-zar-adi', 'Bağlantı bekleniyor'));
+    }
+
+    const ustKalk = kalkDugmesi(true);
+    if (ustKalk) {
+      ust.appendChild(el('span', 'tavla-sep'));
+      ust.appendChild(ustKalk);
     }
     kok.appendChild(ust);
 
@@ -267,9 +343,9 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
       v.addEventListener('click', () => zarSecimBitir(null));
       alt.appendChild(v);
       kok.appendChild(alt);
-    } else if (zarAtilabilir(model)) {
+    } else if (zarButonuAktif()) {
       const alt = el('div', 'tavla-bottom tavla-panel');
-      const b = el('button', 'tavla-btn', 'Zar At');
+      const b = el('button', 'tavla-btn', acilis ? 'Açılış Zarı At' : 'Zar At');
       b.type = 'button';
       b.disabled = zarIstendi;
       b.appendChild(el('span', 'tavla-kbd', 'Space'));
@@ -284,14 +360,21 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
     }
 
     // Oyun / maç sonu kartı
-    if (model.bitis) {
+    if (model.bitis || model.macKazanani) {
       const b = model.bitis;
+      const kazanan = model.macKazanani || (b && b.kazanan) || BEYAZ;
       const kart = el('div', 'tavla-card tavla-panel');
-      const kazandim = model.benimRengim && b.kazanan === model.benimRengim;
+      const kazandim = model.benimRengim && kazanan === model.benimRengim;
       kart.appendChild(
-        el('div', 'tavla-card-title', model.benimRengim ? (kazandim ? 'Kazandın!' : 'Kaybettin') : `${adi(b.kazanan)} kazandı`),
+        el(
+          'div',
+          'tavla-card-title',
+          model.benimRengim ? (kazandim ? 'Kazandın!' : 'Kaybettin') : `${adi(kazanan)} kazandı`,
+        ),
       );
-      kart.appendChild(el('div', 'tavla-card-sub', `${bitisTuruEtiketi(b.tur)} · ${b.puan} puan`));
+      if (b) {
+        kart.appendChild(el('div', 'tavla-card-sub', `${bitisTuruEtiketi(b.tur)} · ${b.puan} puan`));
+      }
       if (model.hedefPuan) {
         kart.appendChild(
           el('div', 'tavla-card-score', `${BEYAZ} ${model.macPuani[BEYAZ]} – ${model.macPuani[SIYAH]} ${SIYAH}`),
@@ -299,7 +382,21 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
       }
       if (model.macKazanani) {
         kart.appendChild(el('div', 'tavla-card-sub', `Maç bitti: ${adi(model.macKazanani)} kazandı`));
-        if (model.benimRengim) baslatKontrolleri(kart);
+        if (model.benimRengim) {
+          const benHazir = hazirGonderildi || !!(ekstra.hazirlar && ekstra.hazirlar[model.benimRengim]);
+          const rakipHazir = !!(ekstra.hazirlar && ekstra.hazirlar[rakipRenk(model.benimRengim)]);
+          const hb = el('button', 'tavla-btn', benHazir ? 'Hazırsın' : 'Hazırım (Yeni Maç)');
+          hb.type = 'button';
+          hb.disabled = benHazir;
+          hb.addEventListener('click', () => {
+            hazirGonderildi = true;
+            gonder({ t: TAVLA_MSG.HAZIR });
+            ciz();
+          });
+          kart.appendChild(hb);
+          if (benHazir && !rakipHazir) kart.appendChild(el('div', 'tavla-card-sub', 'Rakip bekleniyor…'));
+          baslatKontrolleri(kart);
+        }
       } else if (model.benimRengim) {
         const benHazir = hazirGonderildi || !!(ekstra.hazirlar && ekstra.hazirlar[model.benimRengim]);
         const rakipHazir = !!(ekstra.hazirlar && ekstra.hazirlar[rakipRenk(model.benimRengim)]);
@@ -314,6 +411,8 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
         kart.appendChild(hb);
         if (benHazir && !rakipHazir) kart.appendChild(el('div', 'tavla-card-sub', 'Rakip bekleniyor…'));
       }
+      const kartKalk = kalkDugmesi(false);
+      if (kartKalk) kart.appendChild(kartKalk);
       kok.appendChild(kart);
     }
   }
@@ -325,19 +424,30 @@ export function createTavlaUI({ send, root = null, now = () => performance.now()
     if (s) s.resolve(z);
   }
 
+  function acilisImza(ac) {
+    if (!ac || typeof ac !== 'object') return '';
+    return `${ac.beyaz ?? '-'}:${ac.siyah ?? '-'}`;
+  }
+
   /**
    * @param {object|null} gorunum sunucu Gorunum JSON'u (null: masada oyun yok)
    * @param {'Beyaz'|'Siyah'|null} benimRengim
    * @param {{ siraBitisMs?: number, sunucuMs?: number, adlar?: {Beyaz?: string, Siyah?: string},
-   *           hazirlar?: {Beyaz?: boolean, Siyah?: boolean}, oturuyor?: boolean }} [ek]
+   *           hazirlar?: {Beyaz?: boolean, Siyah?: boolean}, dusmus?: {Beyaz?: boolean, Siyah?: boolean},
+   *           acilis?: {beyaz?: number|null, siyah?: number|null}|null, oturuyor?: boolean,
+   *           masa?: number, koltuklar?: Array<{id: string, ad: string}|null>, ikiKoltukDolu?: boolean }} [ek]
    */
   function update(gorunum, benimRengim, ek = {}) {
     const onceki = model;
+    const oncekiAcilis = acilisImza(ekstra.acilis);
     model = gorunum ? gorunumuCevir(gorunum, benimRengim ?? null) : null;
     ekstra = ek || {};
+    const yeniAcilis = acilisImza(ekstra.acilis);
     saatCapasi = Number.isFinite(ekstra.sunucuMs) ? createClockAnchor(ekstra.sunucuMs, now()) : null;
-    if (!model || model.zarlar || !onceki || onceki.sira !== model.sira) zarIstendi = false;
-    if (!model || !model.bitis) hazirGonderildi = false;
+    if (!model || model.zarlar || !onceki || onceki.sira !== model.sira || oncekiAcilis !== yeniAcilis) {
+      zarIstendi = false;
+    }
+    if (!model || (!model.bitis && !model.macKazanani)) hazirGonderildi = false;
     if (zarSecim && (!model || !model.benimSiram)) zarSecimBitir(null);
     ciz();
   }

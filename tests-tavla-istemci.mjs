@@ -24,7 +24,13 @@ import {
   zarAdi,
 } from './client/src/tavla-flow.js';
 import { createTavlaBoard3D } from './client/src/tavla-board3d.js';
-import { TAVLA_MSG, bitisTuruEtiketi, zarAtilabilir, zarCipleri } from './client/src/tavla-ui.js';
+import {
+  TAVLA_MSG,
+  acilisZarAtilabilir,
+  bitisTuruEtiketi,
+  zarAtilabilir,
+  zarCipleri,
+} from './client/src/tavla-ui.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -270,6 +276,8 @@ test('hamleOlustur ve yerdenHedef', () => {
 
 // --- UI saf yardımcıları ---
 test('UI: mesaj sabitleri, zar çipleri, zar at koşulu, bitiş etiketi', () => {
+  assert.equal(TAVLA_MSG.OTUR, 'tavla_otur');
+  assert.equal(TAVLA_MSG.KALK, 'tavla_kalk');
   assert.equal(TAVLA_MSG.ZAR, 'tavla_zar');
   assert.equal(TAVLA_MSG.HAMLE, 'tavla_hamle');
   assert.equal(TAVLA_MSG.HAZIR, 'tavla_hazir');
@@ -285,6 +293,10 @@ test('UI: mesaj sabitleri, zar çipleri, zar at koşulu, bitiş etiketi', () => 
   assert.equal(zarAtilabilir(gorunumuCevir(gorunum(), BEYAZ)), true);
   assert.equal(zarAtilabilir(gorunumuCevir(gorunum(), SIYAH)), false);
   assert.equal(zarAtilabilir(gorunumuCevir(gorunum({ zarlar: [1, 2], kalan_zarlar: [1, 2] }), BEYAZ)), false);
+  assert.equal(acilisZarAtilabilir(gorunumuCevir(gorunum(), BEYAZ), { beyaz: null, siyah: null }), true);
+  assert.equal(acilisZarAtilabilir(gorunumuCevir(gorunum(), BEYAZ), { beyaz: 4, siyah: null }), false);
+  assert.equal(acilisZarAtilabilir(gorunumuCevir(gorunum(), SIYAH), { beyaz: 4, siyah: null }), true);
+  assert.equal(acilisZarAtilabilir(gorunumuCevir(gorunum(), null), { beyaz: null, siyah: null }), false);
   assert.equal(bitisTuruEtiketi('KatmerliMars'), 'Katmerli Mars');
   assert.equal(bitisTuruEtiketi('Mars'), 'Mars');
   assert.equal(bitisTuruEtiketi('Normal'), 'Normal');

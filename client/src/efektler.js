@@ -53,7 +53,9 @@ export function isSeatedPlayer(p) {
   return (
     (p.seat !== null && p.seat !== undefined) ||
     (p.salon !== null && p.salon !== undefined) ||
-    (p.yanci !== null && p.yanci !== undefined)
+    (p.yanci !== null && p.yanci !== undefined) ||
+    (p.tavla !== null && p.tavla !== undefined) ||
+    (p.tavlaSeat !== null && p.tavlaSeat !== undefined)
   );
 }
 

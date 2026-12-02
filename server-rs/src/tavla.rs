@@ -1,0 +1,621 @@
+use std::f64::consts::FRAC_PI_2;
+use std::time::{Duration, Instant};
+
+use rand::Rng;
+use serde::Serialize;
+use tavla_kural::{
+    acilis_yap, acilis_zari, tek_zar_at, AcilisSonucu, Ayarlar, Bitis, BitisTuru, Gorunum, Hamle,
+    Mac, Renk, TavlaHata, ZarAtmaSonucu, GECERLI_HEDEF_PUANLAR,
+};
+
+use crate::okey::instant_to_epoch_ms;
+
+/// Masa merkezine göre tavla koltuğu (±X) ve kalkış noktası uzaklıkları.
+pub const TAVLA_SEAT_OFFSET_X: f64 = 1.05;
+pub const TAVLA_STAND_OFFSET_X: f64 = 1.65;
+pub const TAVLA_SEATS_PER_TABLE: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TavlaKoltukDef {
+    pub x: f64,
+    pub z: f64,
+    pub ry: f64,
+    pub stand_x: f64,
+    pub stand_z: f64,
+}
+
+/// Bir tavla masasının konumu, iki oyuncu koltuğu ve aktif oturumu.
+pub struct TavlaMasasi {
+    pub id: usize,
+    pub x: f64,
+    pub z: f64,
+    pub koltuk_tanimlari: [TavlaKoltukDef; TAVLA_SEATS_PER_TABLE],
+    pub koltuklar: [Option<String>; TAVLA_SEATS_PER_TABLE],
+    pub oturum: Option<TavlaSession>,
+}
+
+impl TavlaMasasi {
+    pub fn yeni(id: usize, x: f64, z: f64) -> Self {
+        Self {
+            id,
+            x,
+            z,
+            // Koltuk 0 (Beyaz): -x taburesi, masaya (+x) bakar; Koltuk 1 (Siyah): +x taburesi, masaya (-x) bakar.
+            koltuk_tanimlari: [
+                TavlaKoltukDef {
+                    x: x - TAVLA_SEAT_OFFSET_X,
+                    z,
+                    ry: FRAC_PI_2,
+                    stand_x: x - TAVLA_STAND_OFFSET_X,
+                    stand_z: z,
+                },
+                TavlaKoltukDef {
+                    x: x + TAVLA_SEAT_OFFSET_X,
+                    z,
+                    ry: -FRAC_PI_2,
+                    stand_x: x + TAVLA_STAND_OFFSET_X,
+                    stand_z: z,
+                },
+            ],
+            koltuklar: [None, None],
+            oturum: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TavlaAcilisDurumu {
+    pub beyaz: Option<u8>,
+    pub siyah: Option<u8>,
+}
+
+/// Açılış tek zar atışı sonrası durum geçişi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcilisZarAdimi {
+    Bekliyor {
+        renk: Renk,
+        zar: u8,
+    },
+    Tekrar {
+        zar: [u8; 2],
+    },
+    Basladi {
+        baslayan: Renk,
+        ilk_zar: ZarAtmaSonucu,
+    },
+}
+
+/// Hamle uygulaması sonrası durum özeti.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TavlaHamleAdimi {
+    pub oyun_bitti: Option<Bitis>,
+    pub yeni_oyun_basladi: bool,
+    pub mac_bitti: bool,
+}
+
+/// Süre aşımı tick sonucu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TavlaZamanAsimiSonucu {
+    OtomatikOynandi {
+        zar_olayi: Option<(Renk, ZarAtmaSonucu)>,
+    },
+    HukmenKayip {
+        kaybeden: Renk,
+        kazanan: Renk,
+    },
+}
+
+/// Masada devam eden (veya yeni bitmiş) tavla maçı oturumu.
+/// Koltuk 0 = Beyaz, Koltuk 1 = Siyah.
+pub struct TavlaSession {
+    pub mac: Mac,
+    pub oyuncu_idleri: [String; 2],
+    pub oyuncu_adlari: [String; 2],
+    pub acilis: Option<TavlaAcilisDurumu>,
+    pub sira_bitis: Option<Instant>,
+    pub ardisik_asim: [u8; 2],
+    pub kopma_zamani: [Option<Instant>; 2],
+    pub dusmus: [bool; 2],
+    pub hazir: [bool; 2],
+    pub hukmen_kazanan: Option<Renk>,
+    pub hukmen_neden: Option<&'static str>,
+}
+
+impl TavlaSession {
+    pub fn yeni(
+        hedef_puan: u8,
+        oyuncu_idleri: [String; 2],
+        oyuncu_adlari: [String; 2],
+        kopma_zamani: [Option<Instant>; 2],
+        now: Instant,
+        turn_base: Duration,
+    ) -> Result<Self, TavlaHata> {
+        if !GECERLI_HEDEF_PUANLAR.contains(&hedef_puan) {
+            return Err(TavlaHata::GecersizHedefPuan(hedef_puan));
+        }
+        let mac = Mac::yeni(hedef_puan, Renk::Beyaz, Ayarlar::default())?;
+        Ok(Self {
+            mac,
+            oyuncu_idleri,
+            oyuncu_adlari,
+            acilis: Some(TavlaAcilisDurumu {
+                beyaz: None,
+                siyah: None,
+            }),
+            sira_bitis: Some(now + turn_base),
+            ardisik_asim: [0, 0],
+            kopma_zamani,
+            dusmus: [false, false],
+            hazir: [false, false],
+            hukmen_kazanan: None,
+            hukmen_neden: None,
+        })
+    }
+
+    pub fn seat_of(&self, player_id: &str) -> Option<usize> {
+        self.oyuncu_idleri.iter().position(|id| id == player_id)
+    }
+
+    pub fn renk_of(&self, player_id: &str) -> Option<Renk> {
+        match self.seat_of(player_id) {
+            Some(0) => Some(Renk::Beyaz),
+            Some(1) => Some(Renk::Siyah),
+            _ => None,
+        }
+    }
+
+    pub fn mac_kazanani(&self) -> Option<Renk> {
+        self.hukmen_kazanan.or_else(|| self.mac.kazanan())
+    }
+
+    pub fn mac_bitti_mi(&self) -> bool {
+        self.mac_kazanani().is_some()
+    }
+
+    pub fn gorunum(&self) -> Gorunum {
+        let mut g = self.mac.gorunum();
+        if let Some(kazanan) = self.hukmen_kazanan {
+            g.mac_kazanani = Some(kazanan);
+            g.zarlar = None;
+            g.kalan_zarlar.clear();
+            let hedef = self.mac.hedef_puan();
+            if g.bitis.is_none() {
+                g.bitis = Some(Bitis {
+                    kazanan,
+                    puan: 1,
+                    tur: BitisTuru::Normal,
+                });
+            }
+            g.mac_puani[kazanan.indeks()] = hedef;
+        }
+        g
+    }
+
+    pub fn sira_bitis_ms(&self, now: Instant, sunucu_ms: u64) -> Option<u64> {
+        if self.mac_bitti_mi() {
+            return None;
+        }
+        self.sira_bitis
+            .map(|deadline| instant_to_epoch_ms(deadline, now, sunucu_ms))
+    }
+
+    /// Açılış tek zarını atar. İki oyuncu da atınca başlatıcı belirlenir ve başlatıcının iki zarı otomatik atılır.
+    pub fn acilis_zari_at<R: Rng + ?Sized>(
+        &mut self,
+        renk: Renk,
+        rng: &mut R,
+        now: Instant,
+        turn_base: Duration,
+    ) -> Result<AcilisZarAdimi, TavlaHata> {
+        if self.mac_bitti_mi() {
+            return Err(TavlaHata::MacBitti);
+        }
+        let Some(acilis) = self.acilis.as_mut() else {
+            return Err(TavlaHata::ZarZatenAtildi);
+        };
+        let slot = match renk {
+            Renk::Beyaz => &mut acilis.beyaz,
+            Renk::Siyah => &mut acilis.siyah,
+        };
+        if slot.is_some() {
+            return Err(TavlaHata::ZarZatenAtildi);
+        }
+        let z = tek_zar_at(rng);
+        *slot = Some(z);
+        self.ardisik_asim[renk.indeks()] = 0;
+
+        let (Some(b), Some(s)) = (acilis.beyaz, acilis.siyah) else {
+            self.sira_bitis = Some(now + turn_base);
+            return Ok(AcilisZarAdimi::Bekliyor { renk, zar: z });
+        };
+
+        match acilis_zari(b, s)? {
+            AcilisSonucu::Tekrar => {
+                self.acilis = Some(TavlaAcilisDurumu {
+                    beyaz: None,
+                    siyah: None,
+                });
+                self.sira_bitis = Some(now + turn_base);
+                Ok(AcilisZarAdimi::Tekrar { zar: [b, s] })
+            }
+            AcilisSonucu::Baslayan(baslayan) => {
+                let hedef = self.mac.hedef_puan();
+                let ayarlar = self.mac.ayarlar();
+                self.mac = Mac::yeni(hedef, baslayan, ayarlar)?;
+                self.acilis = None;
+                let ilk_zar = self.mac.zar_at(rng)?;
+                self.sira_bitis = Some(now + turn_base);
+                Ok(AcilisZarAdimi::Basladi { baslayan, ilk_zar })
+            }
+        }
+    }
+
+    /// Normal turda oyuncunun zarını atar.
+    pub fn zar_at_oyuncu<R: Rng + ?Sized>(
+        &mut self,
+        renk: Renk,
+        rng: &mut R,
+        now: Instant,
+        turn_base: Duration,
+    ) -> Result<ZarAtmaSonucu, TavlaHata> {
+        if self.mac_bitti_mi() {
+            return Err(TavlaHata::MacBitti);
+        }
+        let res = self.mac.oyuncu_zar_at(renk, rng)?;
+        self.ardisik_asim[renk.indeks()] = 0;
+        if res.gele {
+            self.sira_bitis = Some(now + turn_base);
+        }
+        Ok(res)
+    }
+
+    /// Normal turda tek bir pul hamlesi uygular; oyun biter ve maç sürerse yeni oyunu otomatik başlatır.
+    pub fn hamle_uygula(
+        &mut self,
+        renk: Renk,
+        hamle: Hamle,
+        now: Instant,
+        turn_base: Duration,
+    ) -> Result<TavlaHamleAdimi, TavlaHata> {
+        if self.mac_bitti_mi() {
+            return Err(TavlaHata::MacBitti);
+        }
+        if self.acilis.is_some() {
+            return Err(TavlaHata::ZarYok);
+        }
+        let sonuc = self.mac.hamle_yap(renk, hamle)?;
+        self.ardisik_asim[renk.indeks()] = 0;
+
+        if let Some(bitis) = sonuc.oyun_bitti {
+            if self.mac.bitti_mi() {
+                self.sira_bitis = None;
+                self.hazir = [false, false];
+                return Ok(TavlaHamleAdimi {
+                    oyun_bitti: Some(bitis),
+                    yeni_oyun_basladi: false,
+                    mac_bitti: true,
+                });
+            }
+            // Oyun arası yeni oyun otomatik başlar, önceki kazanan zar atar.
+            self.mac.yeni_oyun()?;
+            self.sira_bitis = Some(now + turn_base);
+            return Ok(TavlaHamleAdimi {
+                oyun_bitti: Some(bitis),
+                yeni_oyun_basladi: true,
+                mac_bitti: false,
+            });
+        }
+
+        if sonuc.sira_gecti {
+            self.sira_bitis = Some(now + turn_base);
+        }
+
+        Ok(TavlaHamleAdimi {
+            oyun_bitti: None,
+            yeni_oyun_basladi: false,
+            mac_bitti: false,
+        })
+    }
+
+    /// Süre aşımı işler: ilk aşımda gerekirse zar atıp `otomatik_oyna` ile oynar;
+    /// aynı oyuncu bir sonraki sırasında da süreyi doldurursa maçı hükmen kaybeder.
+    pub fn zaman_asimi_isle<R: Rng + ?Sized>(
+        &mut self,
+        rng: &mut R,
+        now: Instant,
+        turn_base: Duration,
+    ) -> Option<TavlaZamanAsimiSonucu> {
+        if self.mac_bitti_mi() {
+            return None;
+        }
+        if self.sira_bitis.map_or(true, |dl| now < dl) {
+            return None;
+        }
+
+        // Açılış aşamasında süre dolduysa açılışı tamamlayıp başlatıcının ilk zarını at.
+        if let Some(ac) = self.acilis {
+            if ac.beyaz.is_none() {
+                self.ardisik_asim[0] = self.ardisik_asim[0].saturating_add(1);
+            }
+            if ac.siyah.is_none() {
+                self.ardisik_asim[1] = self.ardisik_asim[1].saturating_add(1);
+            }
+            let baslayan = match (ac.beyaz, ac.siyah) {
+                (Some(b), None) => {
+                    let s = tek_zar_at(rng);
+                    match acilis_zari(b, s) {
+                        Ok(AcilisSonucu::Baslayan(r)) => r,
+                        _ => acilis_yap(rng).0,
+                    }
+                }
+                (None, Some(s)) => {
+                    let b = tek_zar_at(rng);
+                    match acilis_zari(b, s) {
+                        Ok(AcilisSonucu::Baslayan(r)) => r,
+                        _ => acilis_yap(rng).0,
+                    }
+                }
+                _ => acilis_yap(rng).0,
+            };
+            let hedef = self.mac.hedef_puan();
+            let ayarlar = self.mac.ayarlar();
+            if let Ok(yeni_mac) = Mac::yeni(hedef, baslayan, ayarlar) {
+                self.mac = yeni_mac;
+            }
+            self.acilis = None;
+            let zar_olayi = self.mac.zar_at(rng).ok().map(|z| (baslayan, z));
+            self.sira_bitis = Some(now + turn_base);
+            return Some(TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi });
+        }
+
+        let renk = self.mac.oyun().sira();
+        let seat = renk.indeks();
+
+        // Aynı oyuncu ikinci ardışık süre aşımında maçı kaybeder.
+        if self.ardisik_asim[seat] >= 1 {
+            let kazanan = renk.rakip();
+            self.hukmen_kazanan = Some(kazanan);
+            self.hukmen_neden = Some("sure_asimi");
+            self.sira_bitis = None;
+            self.hazir = [false, false];
+            return Some(TavlaZamanAsimiSonucu::HukmenKayip {
+                kaybeden: renk,
+                kazanan,
+            });
+        }
+
+        self.ardisik_asim[seat] = 1;
+        let mut zar_olayi = None;
+        if self.mac.oyun().zar().is_none() {
+            if let Ok(zres) = self.mac.zar_at(rng) {
+                zar_olayi = Some((renk, zres));
+                if zres.gele {
+                    self.sira_bitis = Some(now + turn_base);
+                    return Some(TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi });
+                }
+            }
+        }
+
+        if self.mac.oyun().zar().is_some() {
+            let _ = self.mac.otomatik_oyna();
+        }
+
+        if self.mac.oyun().bitti_mi() {
+            if self.mac.bitti_mi() {
+                self.sira_bitis = None;
+                self.hazir = [false, false];
+            } else {
+                let _ = self.mac.yeni_oyun();
+                self.sira_bitis = Some(now + turn_base);
+            }
+        } else {
+            self.sira_bitis = Some(now + turn_base);
+        }
+
+        Some(TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi })
+    }
+}
+
+pub fn hata_kodu_ve_mesaji(err: &TavlaHata) -> (&'static str, String) {
+    match err {
+        TavlaHata::OyunBitti => ("oyun_bitti", "Oyun zaten bitti.".to_owned()),
+        TavlaHata::MacBitti => ("mac_bitti", "Maç zaten tamamlandı.".to_owned()),
+        TavlaHata::OyunDevamEdiyor => ("oyun_devam_ediyor", "Oyun hâlâ devam ediyor.".to_owned()),
+        TavlaHata::SiraSendeDegil { .. } => ("sira_sende_degil", "Sıra sende değil.".to_owned()),
+        TavlaHata::ZarYok => ("zar_yok", "Hamle yapmadan önce zar atmalısın.".to_owned()),
+        TavlaHata::ZarZatenAtildi => ("zar_zaten_atildi", "Bu turda zar zaten atıldı.".to_owned()),
+        TavlaHata::GecersizZar(_, _) => ("gecersiz_zar", "Geçersiz zar değeri.".to_owned()),
+        TavlaHata::GecersizHamle => ("gecersiz_hamle", "Geçersiz hamle.".to_owned()),
+        TavlaHata::GecersizTahta(_) => ("gecersiz_tahta", "Geçersiz tahta durumu.".to_owned()),
+        TavlaHata::GecersizHedefPuan(_) => (
+            "gecersiz_hedef",
+            "Hedef puan 3, 5 veya 7 olmalıdır.".to_owned(),
+        ),
+    }
+}
+
+#[derive(Serialize)]
+pub struct TavlaOyuncuBilgi<'a> {
+    pub id: &'a str,
+    pub ad: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct TavlaDurumMsg<'a> {
+    pub t: &'static str,
+    pub masa: usize,
+    pub gorunum: Gorunum,
+    pub acilis: Option<TavlaAcilisDurumu>,
+    pub benim_rengim: Option<Renk>,
+    pub oyuncular: [Option<TavlaOyuncuBilgi<'a>>; 2],
+    pub hazir: [bool; 2],
+    pub dusmus: [bool; 2],
+    pub sira_bitis_ms: Option<u64>,
+    pub sunucu_ms: u64,
+}
+
+#[derive(Serialize)]
+pub struct TavlaZarOlayiMsg {
+    pub t: &'static str,
+    pub masa: usize,
+    pub zar: [u8; 2],
+    pub gele: bool,
+    pub renk: Option<Renk>,
+}
+
+#[derive(Serialize)]
+pub struct TavlaHataMsg<'a> {
+    pub t: &'static str,
+    pub kod: &'static str,
+    pub mesaj: &'a str,
+}
+
+#[derive(Serialize)]
+pub struct TavlaBozulduMsg<'a> {
+    pub t: &'static str,
+    pub masa: usize,
+    pub neden: &'static str,
+    pub oyuncu_adi: &'a str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::mock::StepRng;
+
+    #[test]
+    fn acilis_iki_tek_zar_ve_baslatan_otomatik_iki_zar() {
+        let now = Instant::now();
+        let turn = Duration::from_secs(45);
+        let mut session = TavlaSession::yeni(
+            5,
+            ["p1".to_owned(), "p2".to_owned()],
+            ["Ali".to_owned(), "Veli".to_owned()],
+            [None, None],
+            now,
+            turn,
+        )
+        .expect("oturum kurulmalı");
+
+        assert!(session.acilis.is_some());
+
+        // StepRng deterministik: beyaz ve siyah farklı açılış zarları atsın
+        let mut rng_b = StepRng::new(1, 715_827_883);
+        let adim1 = session
+            .acilis_zari_at(Renk::Beyaz, &mut rng_b, now, turn)
+            .expect("beyaz açılış zarı");
+        assert!(matches!(adim1, AcilisZarAdimi::Bekliyor { renk: Renk::Beyaz, .. }));
+        // Aynı oyuncu ikinci kez açılış zarı atamaz
+        assert!(matches!(
+            session.acilis_zari_at(Renk::Beyaz, &mut rng_b, now, turn),
+            Err(TavlaHata::ZarZatenAtildi)
+        ));
+
+        let beyaz_zar = session.acilis.unwrap().beyaz.unwrap();
+        let mut rng_s = StepRng::new(3_000_000_000, 715_827_883);
+        let adim2 = session
+            .acilis_zari_at(Renk::Siyah, &mut rng_s, now, turn)
+            .expect("siyah açılış zarı");
+        match adim2 {
+            AcilisZarAdimi::Basladi { baslayan, ilk_zar } => {
+                assert!(session.acilis.is_none());
+                assert_eq!(session.mac.oyun().sira(), baslayan);
+                assert_eq!(session.mac.oyun().zar(), Some(ilk_zar.zar));
+                assert!((1..=6).contains(&beyaz_zar));
+            }
+            other => panic!("farklı zarlarla maç başlamalıydı: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acilis_esit_zarda_tekrar_istenir() {
+        let now = Instant::now();
+        let turn = Duration::from_secs(45);
+        let mut session = TavlaSession::yeni(
+            5,
+            ["p1".to_owned(), "p2".to_owned()],
+            ["Ali".to_owned(), "Veli".to_owned()],
+            [None, None],
+            now,
+            turn,
+        )
+        .expect("oturum kurulmalı");
+
+        let mut rng1 = StepRng::new(1, 715_827_883);
+        let mut rng2 = StepRng::new(1, 715_827_883);
+        let _ = session
+            .acilis_zari_at(Renk::Beyaz, &mut rng1, now, turn)
+            .expect("beyaz");
+        let adim = session
+            .acilis_zari_at(Renk::Siyah, &mut rng2, now, turn)
+            .expect("siyah");
+        assert!(matches!(adim, AcilisZarAdimi::Tekrar { zar: [a, b] } if a == b));
+        assert_eq!(
+            session.acilis,
+            Some(TavlaAcilisDurumu {
+                beyaz: None,
+                siyah: None
+            })
+        );
+    }
+
+    #[test]
+    fn zaman_asimi_otomatik_oynar_ve_ikinci_asimda_mac_kaybi() {
+        let now = Instant::now();
+        let turn = Duration::from_secs(45);
+        let mut session = TavlaSession::yeni(
+            3,
+            ["p1".to_owned(), "p2".to_owned()],
+            ["Ali".to_owned(), "Veli".to_owned()],
+            [None, None],
+            now,
+            turn,
+        )
+        .expect("oturum kurulmalı");
+        // Açılışı atla: Beyaz başlasın, zar henüz atılmamış
+        session.acilis = None;
+        session.mac = Mac::yeni(3, Renk::Beyaz, Ayarlar::default()).unwrap();
+        session.sira_bitis = Some(now + turn);
+
+        let mut rng = StepRng::new(12345, 987654321);
+        // Süre dolmadan işlem olmaz
+        assert!(session.zaman_asimi_isle(&mut rng, now + Duration::from_secs(44), turn).is_none());
+
+        // 1. süre aşımı (Beyaz): sunucu zar atar ve otomatik oynar, sıra Siyah'a geçer
+        let t1 = now + Duration::from_secs(45);
+        let r1 = session
+            .zaman_asimi_isle(&mut rng, t1, turn)
+            .expect("ilk zaman aşımı işlenmeli");
+        assert!(matches!(r1, TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi: Some((Renk::Beyaz, _)) }));
+        assert_eq!(session.ardisik_asim, [1, 0]);
+        assert_eq!(session.mac.oyun().sira(), Renk::Siyah);
+        assert!(!session.mac_bitti_mi());
+
+        // Siyah kendi sırasını normal oynasın (zar + otomatik_oyna ile hızlı ilerlet)
+        let _ = session.zar_at_oyuncu(Renk::Siyah, &mut rng, t1 + Duration::from_secs(2), turn);
+        if session.mac.oyun().sira() == Renk::Siyah && session.mac.oyun().zar().is_some() {
+            let _ = session.mac.otomatik_oyna();
+        }
+        assert_eq!(session.mac.oyun().sira(), Renk::Beyaz);
+        let t2 = t1 + Duration::from_secs(10);
+        session.sira_bitis = Some(t2 + turn);
+
+        // 2. ardışık süre aşımı (Beyaz): Beyaz maçı kaybeder, Siyah kazanır
+        let r2 = session
+            .zaman_asimi_isle(&mut rng, t2 + turn, turn)
+            .expect("ikinci zaman aşımı hükmen bitirmeli");
+        assert_eq!(
+            r2,
+            TavlaZamanAsimiSonucu::HukmenKayip {
+                kaybeden: Renk::Beyaz,
+                kazanan: Renk::Siyah
+            }
+        );
+        assert!(session.mac_bitti_mi());
+        assert_eq!(session.mac_kazanani(), Some(Renk::Siyah));
+        let g = session.gorunum();
+        assert_eq!(g.mac_kazanani, Some(Renk::Siyah));
+        assert_eq!(g.mac_puani[Renk::Siyah.indeks()], 3);
+        assert!(g.bitis.is_some());
+    }
+}

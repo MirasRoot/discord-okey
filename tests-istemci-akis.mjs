@@ -57,7 +57,9 @@ import {
   OKEY_TABLES,
   PLANTER_SPOTS,
   RAIL_SEGMENTS_Z,
+  SIDE_TABLES,
   SPAWN_ZONE,
+  TAVLA_TABLES,
   WALL_INNER,
   WALL_X,
   WALL_Z,
@@ -1957,11 +1959,13 @@ test('efektler: mesafe kazancı tam, azalan, 10 m ötesi sessiz', () => {
   assert.equal(distanceGain(-1), 0);
 });
 
-test('efektler: oturma durumu seat/salon/yanci ile', () => {
+test('efektler: oturma durumu seat/salon/yanci/tavla ile', () => {
   assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null }), false);
   assert.equal(isSeatedPlayer({ seat: 0, salon: null, yanci: null }), true);
   assert.equal(isSeatedPlayer({ seat: null, salon: 2, yanci: null }), true);
   assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: 1 }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null, tavla: { masa: 0, koltuk: 1 } }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null, tavlaSeat: 0 }), true);
   assert.equal(isSeatedPlayer(null), false);
 });
 
@@ -2077,6 +2081,69 @@ test('Mekân 3: constants.js ve server-rs/src/world.rs harita/koltuk/kutu sabitl
   for (const p of PLANTER_SPOTS) {
     assert.ok(Math.abs(p.x) <= WALL_X && Math.abs(p.z) <= WALL_Z);
   }
+
+  // 7) Tavla masaları (TAVLA_TABLE_DEFS + server-rs/src/tavla.rs koltuk/kalkış ofsetleri)
+  const tavlaRs = fs.readFileSync(new URL('./server-rs/src/tavla.rs', import.meta.url), 'utf8');
+  const tavlaBlock = worldRs.match(
+    /pub\s+const\s+TAVLA_TABLE_DEFS:\s*\[\(f64,\s*f64\);\s*\d+\]\s*=\s*\[([\s\S]*?)\];/
+  );
+  assert.ok(tavlaBlock, 'world.rs TAVLA_TABLE_DEFS bulunamadı');
+  const serverTavlaTables = [...tavlaBlock[1].matchAll(/\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/g)].map(
+    (m) => ({ x: Number(m[1]), z: Number(m[2]) })
+  );
+  const tavlaNum = (name) => {
+    const m = tavlaRs.match(new RegExp(`pub\\s+const\\s+${name}:\\s*f64\\s*=\\s*([-\\d.]+);`));
+    assert.ok(m, `tavla.rs içinde ${name} sabiti bulunamadı`);
+    return Number(m[1]);
+  };
+  const seatOffX = tavlaNum('TAVLA_SEAT_OFFSET_X');
+  const standOffX = tavlaNum('TAVLA_STAND_OFFSET_X');
+
+  assert.equal(TAVLA_TABLES.length, serverTavlaTables.length);
+  assert.equal(SIDE_TABLES.length, serverTavlaTables.length);
+  for (let i = 0; i < serverTavlaTables.length; i++) {
+    approx(SIDE_TABLES[i].x, serverTavlaTables[i].x, `SIDE_TABLES[${i}].x`);
+    approx(SIDE_TABLES[i].z, serverTavlaTables[i].z, `SIDE_TABLES[${i}].z`);
+    approx(TAVLA_TABLES[i].x, serverTavlaTables[i].x, `TAVLA_TABLES[${i}].x`);
+    approx(TAVLA_TABLES[i].z, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].z`);
+    assert.equal(TAVLA_TABLES[i].seats.length, 2);
+    approx(TAVLA_TABLES[i].seats[0].x, serverTavlaTables[i].x - seatOffX, `TAVLA_TABLES[${i}].seats[0].x`);
+    approx(TAVLA_TABLES[i].seats[0].z, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[0].z`);
+    approx(TAVLA_TABLES[i].seats[0].ry, Math.PI / 2, `TAVLA_TABLES[${i}].seats[0].ry`);
+    approx(TAVLA_TABLES[i].seats[0].standX, serverTavlaTables[i].x - standOffX, `TAVLA_TABLES[${i}].seats[0].standX`);
+    approx(TAVLA_TABLES[i].seats[0].standZ, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[0].standZ`);
+    approx(TAVLA_TABLES[i].seats[1].x, serverTavlaTables[i].x + seatOffX, `TAVLA_TABLES[${i}].seats[1].x`);
+    approx(TAVLA_TABLES[i].seats[1].z, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[1].z`);
+    approx(TAVLA_TABLES[i].seats[1].ry, -Math.PI / 2, `TAVLA_TABLES[${i}].seats[1].ry`);
+    approx(TAVLA_TABLES[i].seats[1].standX, serverTavlaTables[i].x + standOffX, `TAVLA_TABLES[${i}].seats[1].standX`);
+    approx(TAVLA_TABLES[i].seats[1].standZ, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[1].standZ`);
+  }
+});
+
+test('hedef: tavla taburesi crosshair ve yakınlık seçimiyle bulunur, doluysa atlanır', () => {
+  const tbl = TAVLA_TABLES[0];
+  const s0 = tbl.seats[0];
+  const me = { id: 'p1', x: s0.standX, z: s0.standZ };
+  const near = pickProximitySeat({
+    me,
+    tables: [],
+    loungeSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: [[null, null], [null, null]],
+  });
+  assert.equal(near?.kind, 'tavla_seat');
+  assert.equal(near?.tableId, 0);
+  assert.equal(near?.index, 0);
+  assert.equal(near?.canSit, true);
+
+  const occupied = pickProximitySeat({
+    me,
+    tables: [],
+    loungeSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: [['p2', null], [null, null]],
+  });
+  assert.equal(occupied, null);
 });
 
 test('createRemoteInterp: X ve Z harita sınırlarını ayrı ayrı uygular', () => {
