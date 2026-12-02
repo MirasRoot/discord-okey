@@ -134,8 +134,9 @@ fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 IpAddr::V4(v4)
             } else {
-                let [s0, s1, s2, s3, ..] = v6.segments();
-                IpAddr::V6(Ipv6Addr::new(s0, s1, s2, s3, 0, 0, 0, 0))
+                // /48: tek bir önek sahibinin /64 rotasyonuyla Discord kovasını tüketmesini önler
+                let [s0, s1, s2, ..] = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s0, s1, s2, 0, 0, 0, 0, 0))
             }
         }
     }
@@ -300,6 +301,8 @@ impl AuthFailLimiter {
     fn is_over_limit(&self, recorded: usize, pending: usize) -> bool {
         recorded >= self.limit
             || (recorded > 0 && recorded.saturating_add(pending) >= self.limit)
+            // Kayıtsız anahtarda da eşzamanlı bekleyen doğrulamaya üst sınır (ortak IP'ye geniş pay)
+            || pending >= self.limit.saturating_mul(4)
     }
 
     fn is_limited(&self, ip: IpAddr, now: Instant) -> bool {
@@ -2405,15 +2408,15 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_64_tek_kova_ve_ipv4_mapped_normalizasyon() {
+    fn ipv6_48_tek_kova_ve_ipv4_mapped_normalizasyon() {
         let v4: IpAddr = "198.51.100.10".parse().unwrap();
         let v4_mapped: IpAddr = "::ffff:198.51.100.10".parse().unwrap();
         let v6_a: IpAddr = "2001:db8:abcd:12:1111:2222:3333:4444".parse().unwrap();
         let v6_b: IpAddr = "2001:db8:abcd:12:aaaa:bbbb:cccc:dddd".parse().unwrap();
         let v6_c: IpAddr = "2001:db8:abcd:12::1".parse().unwrap();
         let v6_d: IpAddr = "2001:db8:abcd:12::ffff".parse().unwrap();
-        let v6_other_prefix: IpAddr = "2001:db8:abcd:13::1".parse().unwrap();
-        let v6_prefix: IpAddr = "2001:db8:abcd:12::".parse().unwrap();
+        let v6_other_prefix: IpAddr = "2001:db8:abce:13::1".parse().unwrap();
+        let v6_prefix: IpAddr = "2001:db8:abcd::".parse().unwrap();
         let v6_loopback: IpAddr = "::1".parse().unwrap();
         let v6_zero: IpAddr = "::".parse().unwrap();
 
@@ -5047,12 +5050,12 @@ mod tests {
         assert!(af_lim.is_limited(v4, t0));
         assert!(af_lim.is_limited(v4_mapped, t0));
 
-        // 3) IpRateLimiter /64 kalmaya devam eder: aynı /48 farklı /64 ayrı kovada
+        // 3) IpRateLimiter de /48: aynı /48 farklı /64 aynı kovada (/64 rotasyonu Discord kovasını tüketemez)
         let mut ip_lim = IpRateLimiter::with_limits(1, 16);
         assert!(ip_lim.check_and_record(v6_sub1, t0));
         assert!(ip_lim.is_limited(v6_sub1, t0));
-        assert!(!ip_lim.is_limited(v6_sub2, t0));
-        assert!(ip_lim.check_and_record(v6_sub2, t0));
+        assert!(ip_lim.is_limited(v6_sub2, t0));
+        assert!(!ip_lim.check_and_record(v6_sub2, t0));
     }
 
     #[tokio::test]
