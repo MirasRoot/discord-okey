@@ -3,6 +3,7 @@
 
 import * as THREE from 'three';
 import { INTERACT, LOUNGE_SEATS, OKEY_TABLES, TV_SPOT } from './constants.js';
+import { crossesDivider } from './walls.js';
 
 export const DEFAULT_TARGET_RANGES = Object.freeze({
   tea: INTERACT.TEA_RANGE,
@@ -167,10 +168,11 @@ export function pickCrosshairTarget({
   let bestRayDist = Infinity;
   const box = { x: 0, z: 0, ry: 0, halfW: 0, halfD: 0, minY: 0, maxY: 0 };
 
-  // 1) Oyuncular (away olanlar ve kendimiz hariç)
+  // 1) Oyuncular (away olanlar, kendimiz ve iç duvar arkasındakiler hariç)
   if (players) {
     for (const p of players) {
       if (!p || p.id === me.id || p.away) continue;
+      if (crossesDivider(me.x, me.z, p.x, p.z)) continue;
       const seated = isPlayerSeated(p);
       const dims = seated ? PLAYER_SIT_BOX : PLAYER_STAND_BOX;
       box.x = p.x;
@@ -210,6 +212,7 @@ export function pickCrosshairTarget({
           if (!s) continue;
           const seatIndex = s.index ?? si;
           if (occ[seatIndex] != null) continue;
+          if (crossesDivider(me.x, me.z, s.x, s.z)) continue;
 
           box.x = s.x;
           box.z = s.z;
@@ -247,6 +250,7 @@ export function pickCrosshairTarget({
           if (!ys) continue;
           const seatIndex = ys.index ?? si;
           if (occ[seatIndex] == null) continue;
+          if (crossesDivider(me.x, me.z, ys.x, ys.z)) continue;
 
           box.x = ys.x;
           box.z = ys.z;
@@ -273,7 +277,11 @@ export function pickCrosshairTarget({
         }
       }
 
-      if (typeof hasActiveGame === 'function' && hasActiveGame(tableId)) {
+      if (
+        typeof hasActiveGame === 'function' &&
+        hasActiveGame(tableId) &&
+        !crossesDivider(me.x, me.z, tbl.x, tbl.z)
+      ) {
         const w = tbl.width || 2.8;
         const d = tbl.depth || 2.8;
         const h = tbl.height || 0.85;
@@ -311,6 +319,7 @@ export function pickCrosshairTarget({
       if (!ls) continue;
       const idx = ls.index ?? i;
       if (loungeOccupied[idx] != null) continue;
+      if (crossesDivider(me.x, me.z, ls.x, ls.z)) continue;
 
       box.x = ls.x;
       box.z = ls.z;
@@ -337,7 +346,11 @@ export function pickCrosshairTarget({
   }
 
   // 4) TV ekranı (yalnız yönetici için tvTarget verildiğinde aktif)
-  if (tvTarget && typeof tvTarget === 'object') {
+  if (
+    tvTarget &&
+    typeof tvTarget === 'object' &&
+    !crossesDivider(me.x, me.z, tvTarget.x, tvTarget.z)
+  ) {
     const w = tvTarget.width || TV_SPOT.width;
     const h = tvTarget.height || TV_SPOT.height;
     box.x = tvTarget.x;
@@ -454,6 +467,7 @@ export function pickProximitySeat({
         if (!s) continue;
         const seatIndex = s.index ?? si;
         if (occ[seatIndex] != null) continue;
+        if (crossesDivider(me.x, me.z, s.x, s.z)) continue;
 
         const dist = Math.hypot(s.x - me.x, s.z - me.z);
         if (dist <= maxRange && dist < bestDist) {
@@ -479,6 +493,7 @@ export function pickProximitySeat({
       if (!ls) continue;
       const idx = ls.index ?? i;
       if (loungeOccupied[idx] != null) continue;
+      if (crossesDivider(me.x, me.z, ls.x, ls.z)) continue;
 
       const dist = Math.hypot(ls.x - me.x, ls.z - me.z);
       if (dist <= maxRange && dist < bestDist) {

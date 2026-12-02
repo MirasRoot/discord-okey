@@ -3,30 +3,29 @@ import * as THREE from 'three';
 // Gemini sahne dokuları (Vite statik URL analizi + saf Node uyumu için sabit dizge)
 const SCENE_ASSET_URLS = {
   parke: new URL('./assets/sahne/parke.webp', import.meta.url).href,
-  kilim_kirmizi: new URL('./assets/sahne/kilim_kirmizi.webp', import.meta.url).href,
-  kilim_lacivert: new URL('./assets/sahne/kilim_lacivert.webp', import.meta.url).href,
-  cini_duvar: new URL('./assets/sahne/cini_duvar.webp', import.meta.url).href,
-  cini_kusak: new URL('./assets/sahne/cini_kusak.webp', import.meta.url).href,
   masa_ahsap: new URL('./assets/sahne/masa_ahsap.webp', import.meta.url).href,
   kece_yesil: new URL('./assets/sahne/kece_yesil.webp', import.meta.url).href,
   tablo_bogaz: new URL('./assets/sahne/tablo_bogaz.webp', import.meta.url).href,
   tablo_galata: new URL('./assets/sahne/tablo_galata.webp', import.meta.url).href,
-  afis_cay: new URL('./assets/sahne/afis_cay.webp', import.meta.url).href,
-  tabela_zemin: new URL('./assets/sahne/tabela_zemin.webp', import.meta.url).href,
   duvar_kilimi: new URL('./assets/sahne/duvar_kilimi.webp', import.meta.url).href,
   sedir_cicek: new URL('./assets/sahne/sedir_cicek.webp', import.meta.url).href,
   hat_levha: new URL('./assets/sahne/hat_levha.webp', import.meta.url).href,
+  siva_tutun: new URL('./assets/sahne/siva_tutun.webp', import.meta.url).href,
+  salon_hali: new URL('./assets/sahne/salon_hali.webp', import.meta.url).href,
+  salon_duvar: new URL('./assets/sahne/salon_duvar.webp', import.meta.url).href,
+  tablo_harita: new URL('./assets/sahne/tablo_harita.webp', import.meta.url).href,
   // Sağ portre yuvası boş (krem paspartu yedeği). Doldurmak için assets/sahne/portre_sag.webp ekleyip
   // yukarıdaki kalıpla tek satır yaz: portre_sag (anahtar) -> './assets/sahne/portre_sag.webp'
 };
 
-// world.js'de RepeatWrapping ile döşenen sahne dokuları (tek seferlik tablo/afiş/TV/tabela/kilim hariç)
+// RepeatWrapping ile döşenen sahne dokuları (tek seferlik tablo/levha/kilim hariç)
 const TILEABLE_SCENE_ASSETS = new Set([
   'parke',
   'masa_ahsap',
   'kece_yesil',
-  'cini_duvar',
-  'cini_kusak',
+  'siva_tutun',
+  'salon_hali',
+  'salon_duvar',
 ]);
 
 let currentAnisotropy = 4;
@@ -410,7 +409,7 @@ export function sceneTexture(
   return tex;
 }
 
-// --- Mevcut prosedürel dokular (kumarhane halısı + geriye uyum) ---
+// --- Mevcut prosedürel dokular (geriye uyum) ---
 function rng(seed) {
   let s = seed >>> 0;
   return () => {
@@ -459,40 +458,6 @@ export function plankTexture(repeatX, repeatY, seed = 7) {
     }
     g.fillStyle = 'rgba(30,16,8,0.6)';
     g.fillRect(0, row * rowH, S, 2);
-  }
-  return finish(c, repeatX, repeatY);
-}
-
-// Kumarhane halısı: koyu bordo zemin, altın baklava ızgarası
-export function carpetTexture(repeatX, repeatY) {
-  const S = 128;
-  const c = makeCanvas(S, S);
-  const g = c.getContext('2d');
-  g.fillStyle = '#4a1016';
-  g.fillRect(0, 0, S, S);
-  g.strokeStyle = 'rgba(214,170,80,0.55)';
-  g.lineWidth = 3;
-  g.beginPath();
-  g.moveTo(S / 2, 0);
-  g.lineTo(S, S / 2);
-  g.lineTo(S / 2, S);
-  g.lineTo(0, S / 2);
-  g.closePath();
-  g.stroke();
-  g.fillStyle = 'rgba(214,170,80,0.7)';
-  g.beginPath();
-  g.arc(S / 2, S / 2, 6, 0, Math.PI * 2);
-  g.fill();
-  g.fillStyle = 'rgba(20,40,60,0.6)';
-  for (const [x, y] of [
-    [0, 0],
-    [S, 0],
-    [0, S],
-    [S, S],
-  ]) {
-    g.beginPath();
-    g.arc(x, y, 10, 0, Math.PI * 2);
-    g.fill();
   }
   return finish(c, repeatX, repeatY);
 }
