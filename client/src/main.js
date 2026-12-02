@@ -440,6 +440,7 @@ let activeCamDist = 8.4;
 const camTarget = new THREE.Vector3(OKEY_TABLE.x, 1.1, OKEY_TABLE.z);
 const camOrigin = new THREE.Vector3();
 const shoulderOrigin = new THREE.Vector3();
+const altCamPos = new THREE.Vector3();
 const desiredLookAt = new THREE.Vector3();
 const desiredCamPos = new THREE.Vector3();
 const seatedCamPos = new THREE.Vector3();
@@ -2005,6 +2006,22 @@ function updateCamera(me, dt) {
     );
     // Kamera çarpışması: dış/iç duvarların gerisine veya tavanın üstüne geçmez, hedefe doğru yaklaşır
     constrainCameraToRoom(shoulderOrigin, desiredCamPos);
+    // Omuz pivotu duvar tarafına düşüp kamera pivota kadar çekildiyse (salonda iç duvara yaslanma),
+    // oyuncu merkezinden aynı açıyla dene; daha uzun mesafe veriyorsa pivotu merkeze al (kamera kafa içine çökmesin)
+    const shoulderDist = desiredCamPos.distanceTo(shoulderOrigin);
+    if (shoulderDist < activeCamDist * 0.5) {
+      altCamPos.set(
+        camOrigin.x + Math.sin(camYaw) * horizDist,
+        camOrigin.y + Math.sin(camPitch) * activeCamDist,
+        camOrigin.z + Math.cos(camYaw) * horizDist
+      );
+      constrainCameraToRoom(camOrigin, altCamPos);
+      if (altCamPos.distanceTo(camOrigin) > shoulderDist + 0.3) {
+        desiredCamPos.copy(altCamPos);
+        shoulderOrigin.copy(camOrigin);
+        desiredLookAt.copy(camOrigin);
+      }
+    }
 
     // Duvara/kapı kasasına yaslanınca kamera kafa içine girmesin: yakın mesafede baş üstüne çıkar (lento altına kısıtlı)
     const constrainedHoriz = Math.hypot(desiredCamPos.x - me.x, desiredCamPos.z - me.z);
