@@ -1,5 +1,5 @@
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Mutex as StdMutex;
@@ -14,6 +14,8 @@ pub const INSTANCE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const NEG_TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const NEG_INSTANCE_CACHE_TTL: Duration = Duration::from_secs(5);
 pub const NEG_CODE_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const USER_VERIFY_WINDOW: Duration = Duration::from_secs(10);
+pub const USER_VERIFY_LIMIT: usize = 2;
 pub const MAX_CODE_LEN: usize = 512;
 pub const MAX_TOKEN_LEN: usize = 512;
 pub const MAX_INSTANCE_ID_LEN: usize = 128;
@@ -21,6 +23,7 @@ pub const MAX_INSTANCE_ID_LEN: usize = 128;
 const MAX_DISCORD_ID_LEN: usize = 64;
 const MAX_AVATAR_HASH_LEN: usize = 128;
 const MAX_CACHE_ENTRIES: usize = 4096;
+const USER_VERIFY_MAX_ENTRIES: usize = 4096;
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const TOKEN_BUCKET_RATE_PER_SEC: f64 = 10.0;
 const TOKEN_BUCKET_BURST: f64 = 20.0;
@@ -175,6 +178,85 @@ pub struct DiscordClient {
     neg_instance_missing_cache: StdMutex<HashMap<String, Instant>>,
     neg_token_cache: StdMutex<HashMap<u64, Instant>>,
     neg_code_cache: StdMutex<HashMap<u64, Instant>>,
+    user_verify_limiter: StdMutex<UserVerifyLimiter>,
+}
+
+/// Discord kullanıcı kimliği (`user.id`) başına taze `verify_instance` çağrılarını sınırlar.
+/// Tablo boyutu sınırlıdır; dolunca süresi dolanlar temizlenir, yine doluysa limit dışı en eski kayıt çıkarılır.
+pub(crate) struct UserVerifyLimiter {
+    entries: HashMap<String, VecDeque<Instant>>,
+    limit: usize,
+    window: Duration,
+    max_entries: usize,
+}
+
+impl UserVerifyLimiter {
+    pub(crate) fn new(limit: usize, window: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            limit,
+            window,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn check_and_record(&mut self, user_id: &str, now: Instant) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        if let Some(times) = self.entries.get_mut(user_id) {
+            prune_verify_window(times, now, self.window);
+            if times.len() >= self.limit {
+                return false;
+            }
+            times.push_back(now);
+            return true;
+        }
+
+        if self.entries.len() >= self.max_entries {
+            self.prune_expired(now);
+            while self.entries.len() >= self.max_entries {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .filter(|(_, times)| times.len() < self.limit)
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .min_by_key(|(_, times)| times.back().copied())
+                    })
+                    .map(|(k, _)| k.clone());
+                let Some(evict) = oldest_key else {
+                    break;
+                };
+                self.entries.remove(&evict);
+            }
+        }
+
+        let mut times = VecDeque::with_capacity(self.limit.min(4));
+        times.push_back(now);
+        self.entries.insert(user_id.to_owned(), times);
+        true
+    }
+
+    pub(crate) fn prune_expired(&mut self, now: Instant) {
+        let window = self.window;
+        self.entries.retain(|_, times| {
+            prune_verify_window(times, now, window);
+            !times.is_empty()
+        });
+    }
+}
+
+fn prune_verify_window(times: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while let Some(&front) = times.front() {
+        if now.saturating_duration_since(front) >= window {
+            times.pop_front();
+        } else {
+            break;
+        }
+    }
 }
 
 impl fmt::Debug for DiscordClient {
@@ -438,6 +520,11 @@ impl DiscordClient {
             neg_instance_missing_cache: StdMutex::new(HashMap::new()),
             neg_token_cache: StdMutex::new(HashMap::new()),
             neg_code_cache: StdMutex::new(HashMap::new()),
+            user_verify_limiter: StdMutex::new(UserVerifyLimiter::new(
+                USER_VERIFY_LIMIT,
+                USER_VERIFY_WINDOW,
+                USER_VERIFY_MAX_ENTRIES,
+            )),
         }
     }
 
@@ -445,9 +532,26 @@ impl DiscordClient {
         self.neg_instance_cache_ttl
     }
 
+    pub fn prune_user_verify_limiter(&self, now: Instant) {
+        self.user_verify_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_expired(now);
+    }
+
     #[cfg(test)]
     pub fn with_neg_instance_cache_ttl(mut self, ttl: Duration) -> Self {
         self.neg_instance_cache_ttl = ttl;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_user_verify_window(mut self, window: Duration) -> Self {
+        self.user_verify_limiter = StdMutex::new(UserVerifyLimiter::new(
+            USER_VERIFY_LIMIT,
+            window,
+            USER_VERIFY_MAX_ENTRIES,
+        ));
         self
     }
 
@@ -770,6 +874,16 @@ impl DiscordClient {
             now,
         ) {
             return Ok(VerifyInstanceOutcome::NotInInstanceCached);
+        }
+
+        {
+            let mut limiter = self
+                .user_verify_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !limiter.check_and_record(discord_id, now) {
+                return Err(DiscordError::Busy);
+            }
         }
 
         let _permit = self.acquire_verify_permit().await?;
@@ -2277,5 +2391,88 @@ mod tests {
             Ok(VerifyInstanceOutcome::Verified)
         );
         assert_eq!(state.verify_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn user_verify_siniri_iki_taze_ucuncu_red_ve_sure_dolunca_acilir() {
+        assert_eq!(USER_VERIFY_LIMIT, 2);
+        assert_eq!(USER_VERIFY_WINDOW, Duration::from_secs(10));
+
+        // 1) Birim: 10 sn içinde kullanıcı başına en çok 2 taze çağrı, sınırlı tablo ve süre aşımı temizliği
+        let t0 = Instant::now();
+        let mut lim = UserVerifyLimiter::new(USER_VERIFY_LIMIT, USER_VERIFY_WINDOW, 3);
+        assert!(lim.check_and_record("u1", t0));
+        assert!(lim.check_and_record("u1", t0 + Duration::from_secs(1)));
+        assert!(!lim.check_and_record("u1", t0 + Duration::from_secs(2)));
+        // Farklı kullanıcı etkilenmez
+        assert!(lim.check_and_record("u2", t0 + Duration::from_secs(2)));
+        // Tablo kapasitesi (3) dolunca sınırda olmayan en eski kayıt düşer, u1 korunur
+        assert!(lim.check_and_record("u3", t0 + Duration::from_secs(3)));
+        assert!(lim.check_and_record("u4", t0 + Duration::from_secs(4)));
+        assert_eq!(lim.entries.len(), 3);
+        assert!(lim.entries.contains_key("u1"));
+        assert!(!lim.check_and_record("u1", t0 + Duration::from_secs(9)));
+        // 10 sn dolunca ilk kayıt düşer ve u1 yeniden kabul edilir
+        assert!(lim.check_and_record("u1", t0 + USER_VERIFY_WINDOW));
+        lim.prune_expired(t0 + Duration::from_secs(30));
+        assert!(lim.entries.is_empty());
+
+        // 2) İstemci: önbellek isabeti sayılmaz, 3. taze çağrı Discord'a gitmeden Busy döner, süre dolunca açılır
+        let (raw_client, state) = client_from_mock_full().await;
+        let client = raw_client.with_user_verify_window(Duration::from_millis(250));
+
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing-1", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // Negatif önbellek isabeti taze çağrı sayılmaz
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing-1", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceCached)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // 2. taze çağrı geçer
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing-2", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // 3. taze çağrı pencere içinde Discord'a gitmeden reddedilir
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "111222333")
+                .await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // Başka kullanıcı etkilenmez
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "999888777")
+                .await,
+            Ok(VerifyInstanceOutcome::Verified)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 3);
+
+        // Süre dolunca 111222333 yeniden doğrulanabilir
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::Verified)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 4);
     }
 }

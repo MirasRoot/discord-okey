@@ -16,6 +16,7 @@ services:
       KAHVEHANE_CLIENT_IP_HEADER: cf-connecting-ip
       KAHVEHANE_WEB_MODE: "0"
       # Opsiyonel sinir env degiskenleri (atanmazsa varsayilanlar gecerli):
+      # KAHVEHANE_IP_RATE_LIMIT: 20       # 60 sn icinde IP basina token + join toplam limiti (0 = kapali)
       # KAHVEHANE_AUTH_FAIL_LIMIT: 5      # 10 dk icinde IP basina basarisiz dogrulama limiti (0 = kilit kapali)
       # KAHVEHANE_WS_PREJOIN_PER_IP: 16   # IP basina join oncesi eszamanli WS baglanti siniri
       # KAHVEHANE_WS_PREJOIN_GLOBAL: 200  # Kuresel join oncesi eszamanli WS baglanti siniri
