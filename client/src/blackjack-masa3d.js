@@ -699,15 +699,21 @@ export function createBlackjackTable3D({
   function halkalariBoya() {
     for (let i = 0; i < halkalar.length; i++) {
       const mat = halkalar[i].material;
-      const dolu = Boolean(sonGorunum && sonGorunum.koltuklar[i]);
-      if (i === siraKoltugu) {
+      const kol = sonGorunum ? sonGorunum.koltuklar[i] : null;
+      const dolu = Boolean(kol);
+      if (kol && kol.ayrildi) {
+        mat.color.setHex(0x9c8f7a);
+        mat.opacity = 0.25;
+      } else if (i === siraKoltugu) {
         mat.color.setHex(0xf0d78c);
+        mat.opacity = 0.75;
       } else if (i === benim) {
         mat.color.setHex(0x5fb3e6);
+        mat.opacity = 0.75;
       } else {
         mat.color.setHex(0xf3e6c4);
+        mat.opacity = dolu ? 0.75 : 0.3;
       }
-      mat.opacity = dolu ? 0.75 : 0.3;
     }
   }
 

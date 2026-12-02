@@ -20,7 +20,6 @@ import {
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createTargetHighlight, pickCrosshairTarget, pickProximitySeat } from './hedef.js';
 import {
-  CAM_CEILING_Y,
   CAM_LINTEL_MAX_Y,
   clampCameraXZToRoom,
   constrainCameraToRoom,
@@ -315,6 +314,8 @@ const tableYanciOccupied = OKEY_TABLES.map(() => null); // masa başına en fazl
 const loungeOccupied = LOUNGE_SEATS.map(() => null);
 // Blackjack tabureleri (0..4): dizin -> oyuncu id
 const blackjackOccupied = BLACKJACK_SEAT_SPOTS.map(() => null);
+// El ortasında kalktığı için el bitene kadar boşalmayan blackjack koltukları (`ayrildi: true`)
+const blackjackLeaving = BLACKJACK_SEAT_SPOTS.map(() => false);
 // world-salon.js blackjack masası: flatX = zn.x - zn.halfW + 0.3 (-19.5), z = zn.z (1.5), feltTop = 0.85
 const BJ_TABLE_FLAT_X = GAME_ZONES.blackjack.x - GAME_ZONES.blackjack.halfW + 0.3;
 const BJ_TABLE_Z = GAME_ZONES.blackjack.z;
@@ -510,7 +511,6 @@ const keys = new Set();
 let camYaw = 0;
 let camPitch = 0.48;
 let camDistance = 8.4;
-const CEILING_DECOR_HIDE_Y = 3.8; // vantilatör kanatları y≈3.98; kamera bunun üstündeyken sarkan tavan öğeleri gizlenir (tavan kısıtı kamerayı 4.25 altında tutar)
 let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
@@ -884,6 +884,7 @@ function clearAllPlayers() {
   for (let t = 0; t < tavlaSeatsOccupied.length; t++) {
     tavlaSeatsOccupied[t].fill(null);
   }
+  blackjackLeaving.fill(false);
   seatedCount = 0;
 }
 
@@ -1892,6 +1893,12 @@ function handleServerMessage(msg) {
       table3d: bjTable3D,
       ui: blackjackUI,
       showToast: (message, variant) => ui.showToast(message, variant),
+      onGorunum: (gorunum) => {
+        const list = Array.isArray(gorunum?.koltuklar) ? gorunum.koltuklar : [];
+        for (let i = 0; i < blackjackLeaving.length; i++) {
+          blackjackLeaving[i] = Boolean(list[i] && list[i].ayrildi);
+        }
+      },
     })
   ) {
     return;
@@ -2423,6 +2430,9 @@ function updateInteractions(me) {
   const settingsOpen = Boolean(settingsPanel && settingsPanel.isOpen());
   const tvOpen = Boolean(tvController && tvController.isOpen());
   if (standing && !settingsOpen && !tvOpen) {
+    const effectiveBlackjackOccupied = blackjackOccupied.map((occ, i) =>
+      occ ?? (blackjackLeaving[i] ? '__leaving__' : null)
+    );
     camera.getWorldDirection(aimRayDir);
     aimedTarget = pickCrosshairTarget({
       rayOrigin: camera.position,
@@ -2435,7 +2445,7 @@ function updateInteractions(me) {
       loungeSeats: LOUNGE_SEATS,
       loungeOccupied,
       blackjackSeats: BLACKJACK_SEAT_SPOTS,
-      blackjackOccupied,
+      blackjackOccupied: effectiveBlackjackOccupied,
       tavlaTables: TAVLA_TABLES,
       tavlaSeatsOccupied,
       hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
@@ -2450,7 +2460,7 @@ function updateInteractions(me) {
         loungeSeats: LOUNGE_SEATS,
         loungeOccupied,
         blackjackSeats: BLACKJACK_SEAT_SPOTS,
-        blackjackOccupied,
+        blackjackOccupied: effectiveBlackjackOccupied,
         tavlaTables: TAVLA_TABLES,
         tavlaSeatsOccupied,
       });
@@ -2850,8 +2860,8 @@ function animate(now) {
 
   updateCamera(me, dt);
   camera.updateMatrixWorld();
-  // Kamera tavana yaklaşınca/üstüne çıkınca vantilatör, avize ve hoparlör gizlenir; görünürken vantilatörler döner
-  world.setCeilingVisible(camera.position.y < CEILING_DECOR_HIDE_Y);
+  // Kamera bir vantilatör/avize/hoparlörün hemen yanına/üstüne gelince sarkan tavan öğeleri gizlenir; görünürken vantilatörler döner
+  world.updateCeilingForCamera(camera.position);
   world.update(dt);
   updateLocalAvatarVisibility(me);
   updateInteractions(me);

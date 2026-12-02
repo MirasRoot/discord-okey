@@ -237,6 +237,7 @@ function addCamekanliDolap(B, C, cx, w, h, d, z0) {
 // Kahvehane bölümü (doğu kanat, x -4.8..21): okey masaları, çay ocağı, TV, kanepeler, tavla, temel dekor
 export function buildKahvehane(ctx) {
   const { scene, wallGroup, ceilingGroup, mats, C, fans } = ctx;
+  const hanging = ctx.hanging || [];
   const B = new StaticBatch();
   const WB = new StaticBatch();
   const CB = new StaticBatch();
@@ -324,6 +325,7 @@ export function buildKahvehane(ctx) {
     CB.add('glow', sphereGeo(0.125, 12, 8), 0xe39a45, s.x, y, s.z); // amber cam küre
     CB.add('metal', torusGeo(0.128, 0.01, 4, 16), C.brass, s.x, y, s.z, Math.PI / 2, 0, 0);
     CB.add('metal', sphereGeo(0.02, 6, 4), C.brass, s.x, y - 0.13, s.z);
+    hanging.push({ x: s.x, z: s.z, r: 0.14, yMin: y - 0.15 });
   }
 
   // Kahvehane tavan vantilatörü (okey yuvalarının ortası)
@@ -350,6 +352,7 @@ export function buildKahvehane(ctx) {
     }
     F.build(fanGroup, { matte: { material: mats.matte } });
     fans.push(fanGroup);
+    hanging.push({ x: fanGroup.position.x, z: fanGroup.position.z, r: 0.72, yMin: 3.9 });
   }
 
   // --- 3) Çay ocağı: kuzey duvarına yaslı semaver tezgâhı + bakır semaver + çay bardakları ---

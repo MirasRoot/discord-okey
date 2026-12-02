@@ -257,6 +257,7 @@ function makeBandolierCartridges(EX) {
 // KD "Emmi köşesi" (x 13..21, z -12..-5): mevcut öğeler +3.5 m kayma ve constants EMMI_* ile
 export function buildEmmi(ctx) {
   const { scene, wallGroup, ceilingGroup, mats, C, fans } = ctx;
+  const hanging = ctx.hanging || [];
   const B = new StaticBatch();
   const WB = new StaticBatch();
   const CB = new StaticBatch();
@@ -668,6 +669,8 @@ export function buildEmmi(ctx) {
     CB.box('matte', 0.32, 0.42, 0.26, spX, 4.1, -11.7, 0x151515);
     CB.box('matte', 0.26, 0.34, 0.01, spX, 4.1, -11.565, 0x2c2c2c);
     CB.box('metal', 0.05, 0.05, 0.18, spX, 4.1, -11.915, C.iron);
+    hanging.push({ x: ax, z: az, r: 0.36, yMin: 3.3 });
+    hanging.push({ x: spX, z: -11.7, r: 0.25, yMin: 3.88 });
   }
 
   // Emmi tavan vantilatörü (18.5, -9.0)
@@ -688,6 +691,7 @@ export function buildEmmi(ctx) {
     }
     F.build(fanGroup, { matte: { material: mats.matte } });
     fans.push(fanGroup);
+    hanging.push({ x: fanGroup.position.x, z: fanGroup.position.z, r: 0.72, yMin: 3.9 });
   }
 
   B.build(scene, mats.batch);

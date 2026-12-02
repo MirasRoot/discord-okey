@@ -14,6 +14,8 @@ pub enum BjHata {
     GecersizKoltuk(usize),
     /// Belirtilen koltuk zaten dolu.
     KoltukDolu(usize),
+    /// Koltukta el ortasında ayrılan oyuncunun eli sürüyor; el bitince boşalır.
+    KoltukBosaliyor(usize),
     /// Belirtilen koltuk boş (veya oyuncu masadan ayrılmış).
     KoltukBos(usize),
     /// Hamleyi gönderen oyuncunun sırası değil.
@@ -47,6 +49,7 @@ impl fmt::Display for BjHata {
         match self {
             BjHata::GecersizKoltuk(k) => write!(f, "geçersiz koltuk indeksi: {}", k),
             BjHata::KoltukDolu(k) => write!(f, "koltuk {} zaten dolu", k),
+            BjHata::KoltukBosaliyor(k) => write!(f, "koltuk {} el bitince boşalır", k),
             BjHata::KoltukBos(k) => write!(f, "koltuk {} boş", k),
             BjHata::SiraSendeDegil { sira, istenen } => {
                 write!(f, "sıra {:?} konumunda, koltuk {} hamle yapamaz", sira, istenen)
