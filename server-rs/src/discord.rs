@@ -1,5 +1,5 @@
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Mutex as StdMutex;
@@ -14,6 +14,8 @@ pub const INSTANCE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const NEG_TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const NEG_INSTANCE_CACHE_TTL: Duration = Duration::from_secs(5);
 pub const NEG_CODE_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const USER_VERIFY_WINDOW: Duration = Duration::from_secs(10);
+pub const USER_VERIFY_LIMIT: usize = 2;
 pub const MAX_CODE_LEN: usize = 512;
 pub const MAX_TOKEN_LEN: usize = 512;
 pub const MAX_INSTANCE_ID_LEN: usize = 128;
@@ -21,9 +23,13 @@ pub const MAX_INSTANCE_ID_LEN: usize = 128;
 const MAX_DISCORD_ID_LEN: usize = 64;
 const MAX_AVATAR_HASH_LEN: usize = 128;
 const MAX_CACHE_ENTRIES: usize = 4096;
+const USER_VERIFY_MAX_ENTRIES: usize = 4096;
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 const TOKEN_BUCKET_RATE_PER_SEC: f64 = 10.0;
 const TOKEN_BUCKET_BURST: f64 = 20.0;
+const VERIFY_MAX_CONCURRENT_REQUESTS: usize = 4;
+const VERIFY_BUCKET_RATE_PER_SEC: f64 = 3.0;
+const VERIFY_BUCKET_BURST: f64 = 6.0;
 const PARTICIPANT_MAX_CONCURRENT_REQUESTS: usize = 2;
 const PARTICIPANT_BUCKET_RATE_PER_SEC: f64 = 3.0;
 const PARTICIPANT_BUCKET_BURST: f64 = 6.0;
@@ -94,6 +100,13 @@ pub enum DiscordError {
     Upstream,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyInstanceOutcome {
+    Verified,
+    NotInInstanceFresh,
+    NotInInstanceCached,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParticipantsFetch {
     Users(Vec<String>),
@@ -154,6 +167,8 @@ pub struct DiscordClient {
     http: reqwest::Client,
     semaphore: Semaphore,
     guard_state: StdMutex<GuardState>,
+    verify_semaphore: Semaphore,
+    verify_guard_state: StdMutex<GuardState>,
     participant_semaphore: Semaphore,
     participant_guard_state: StdMutex<GuardState>,
     neg_instance_cache_ttl: Duration,
@@ -163,6 +178,85 @@ pub struct DiscordClient {
     neg_instance_missing_cache: StdMutex<HashMap<String, Instant>>,
     neg_token_cache: StdMutex<HashMap<u64, Instant>>,
     neg_code_cache: StdMutex<HashMap<u64, Instant>>,
+    user_verify_limiter: StdMutex<UserVerifyLimiter>,
+}
+
+/// Discord kullanıcı kimliği (`user.id`) başına taze `verify_instance` çağrılarını sınırlar.
+/// Tablo boyutu sınırlıdır; dolunca süresi dolanlar temizlenir, yine doluysa limit dışı en eski kayıt çıkarılır.
+pub(crate) struct UserVerifyLimiter {
+    entries: HashMap<String, VecDeque<Instant>>,
+    limit: usize,
+    window: Duration,
+    max_entries: usize,
+}
+
+impl UserVerifyLimiter {
+    pub(crate) fn new(limit: usize, window: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            limit,
+            window,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(crate) fn check_and_record(&mut self, user_id: &str, now: Instant) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        if let Some(times) = self.entries.get_mut(user_id) {
+            prune_verify_window(times, now, self.window);
+            if times.len() >= self.limit {
+                return false;
+            }
+            times.push_back(now);
+            return true;
+        }
+
+        if self.entries.len() >= self.max_entries {
+            self.prune_expired(now);
+            while self.entries.len() >= self.max_entries {
+                let oldest_key = self
+                    .entries
+                    .iter()
+                    .filter(|(_, times)| times.len() < self.limit)
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .min_by_key(|(_, times)| times.back().copied())
+                    })
+                    .map(|(k, _)| k.clone());
+                let Some(evict) = oldest_key else {
+                    break;
+                };
+                self.entries.remove(&evict);
+            }
+        }
+
+        let mut times = VecDeque::with_capacity(self.limit.min(4));
+        times.push_back(now);
+        self.entries.insert(user_id.to_owned(), times);
+        true
+    }
+
+    pub(crate) fn prune_expired(&mut self, now: Instant) {
+        let window = self.window;
+        self.entries.retain(|_, times| {
+            prune_verify_window(times, now, window);
+            !times.is_empty()
+        });
+    }
+}
+
+fn prune_verify_window(times: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while let Some(&front) = times.front() {
+        if now.saturating_duration_since(front) >= window {
+            times.pop_front();
+        } else {
+            break;
+        }
+    }
 }
 
 impl fmt::Debug for DiscordClient {
@@ -176,6 +270,24 @@ impl fmt::Debug for DiscordClient {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+}
+
+#[derive(Deserialize)]
+struct OAuth2ErrorResponse {
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OAuth2Application {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct OAuth2MeResponse {
+    application: OAuth2Application,
+    #[serde(default)]
+    user: Option<MeResponse>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +345,37 @@ fn sanitize_avatar_hash(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(s.to_owned())
+}
+
+fn parse_oauth2_me_response(
+    json: &str,
+    expected_client_id: &str,
+) -> Result<DiscordUser, DiscordError> {
+    let oauth: OAuth2MeResponse = serde_json::from_str(json).map_err(|_| DiscordError::Upstream)?;
+    if oauth.application.id != expected_client_id {
+        return Err(DiscordError::Unauthorized);
+    }
+    let Some(me) = oauth.user else {
+        return Err(DiscordError::Unauthorized);
+    };
+    if !validate_discord_id(&me.id) {
+        return Err(DiscordError::Upstream);
+    }
+
+    let display_name = me
+        .global_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(me.username.as_str())
+        .to_owned();
+    let avatar = sanitize_avatar_hash(me.avatar.as_deref());
+
+    Ok(DiscordUser {
+        id: me.id,
+        display_name,
+        avatar,
+    })
 }
 
 fn percent_encode(input: &str) -> String {
@@ -358,6 +501,12 @@ impl DiscordClient {
                 TOKEN_BUCKET_RATE_PER_SEC,
                 TOKEN_BUCKET_BURST,
             )),
+            verify_semaphore: Semaphore::new(VERIFY_MAX_CONCURRENT_REQUESTS),
+            verify_guard_state: StdMutex::new(GuardState::new(
+                now,
+                VERIFY_BUCKET_RATE_PER_SEC,
+                VERIFY_BUCKET_BURST,
+            )),
             participant_semaphore: Semaphore::new(PARTICIPANT_MAX_CONCURRENT_REQUESTS),
             participant_guard_state: StdMutex::new(GuardState::new(
                 now,
@@ -371,6 +520,11 @@ impl DiscordClient {
             neg_instance_missing_cache: StdMutex::new(HashMap::new()),
             neg_token_cache: StdMutex::new(HashMap::new()),
             neg_code_cache: StdMutex::new(HashMap::new()),
+            user_verify_limiter: StdMutex::new(UserVerifyLimiter::new(
+                USER_VERIFY_LIMIT,
+                USER_VERIFY_WINDOW,
+                USER_VERIFY_MAX_ENTRIES,
+            )),
         }
     }
 
@@ -378,9 +532,26 @@ impl DiscordClient {
         self.neg_instance_cache_ttl
     }
 
+    pub fn prune_user_verify_limiter(&self, now: Instant) {
+        self.user_verify_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_expired(now);
+    }
+
     #[cfg(test)]
     pub fn with_neg_instance_cache_ttl(mut self, ttl: Duration) -> Self {
         self.neg_instance_cache_ttl = ttl;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_user_verify_window(mut self, window: Duration) -> Self {
+        self.user_verify_limiter = StdMutex::new(UserVerifyLimiter::new(
+            USER_VERIFY_LIMIT,
+            window,
+            USER_VERIFY_MAX_ENTRIES,
+        ));
         self
     }
 
@@ -424,7 +595,7 @@ impl DiscordClient {
         }
     }
 
-    /// Join/token/verify_instance için küresel koruyucu:
+    /// Join/token için küresel koruyucu:
     /// devre kesici + token kovası (10/sn, patlama 20) + eşzamanlılık semaforu (≤ 8).
     async fn acquire_outbound_permit(&self) -> Result<SemaphorePermit<'_>, DiscordError> {
         {
@@ -442,6 +613,40 @@ impl DiscordClient {
 
         let permit = self
             .semaphore
+            .acquire()
+            .await
+            .map_err(|_| DiscordError::Busy)?;
+
+        if self.is_circuit_open(Instant::now()) {
+            return Err(DiscordError::Busy);
+        }
+
+        Ok(permit)
+    }
+
+    /// `verify_instance` için küresel kovadan yalıtılmış pay:
+    /// kendi token kovası (3/sn, patlama 6) + kendi semaforu (≤ 4).
+    /// Küresel devre açıksa yine Busy döner, fakat geçersiz jeton selinin tükettiği
+    /// küresel kovadan etkilenmez.
+    async fn acquire_verify_permit(&self) -> Result<SemaphorePermit<'_>, DiscordError> {
+        let now = Instant::now();
+        if self.is_circuit_open(now) {
+            return Err(DiscordError::Busy);
+        }
+        {
+            let mut guard = self
+                .verify_guard_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.refill(now);
+            if guard.tokens < 1.0 {
+                return Err(DiscordError::Busy);
+            }
+            guard.tokens -= 1.0;
+        }
+
+        let permit = self
+            .verify_semaphore
             .acquire()
             .await
             .map_err(|_| DiscordError::Busy)?;
@@ -503,7 +708,7 @@ impl DiscordClient {
 
         let code_hash = self.hash_value(code);
         if cache_contains_valid(&self.neg_code_cache, &code_hash, NEG_CODE_CACHE_TTL, now) {
-            return Err(DiscordError::Upstream);
+            return Err(DiscordError::Unauthorized);
         }
 
         let _permit = self.acquire_outbound_permit().await?;
@@ -533,41 +738,49 @@ impl DiscordClient {
             self.handle_rate_limit(resp.headers(), true);
             return Err(DiscordError::Busy);
         }
-        if !status.is_success() {
-            cache_insert(
-                &self.neg_code_cache,
-                code_hash,
-                NEG_CODE_CACHE_TTL,
-                Instant::now(),
-            );
-            return Err(DiscordError::Upstream);
-        }
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let is_invalid_grant = resp
+                .text()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_str::<OAuth2ErrorResponse>(&body).ok())
+                .and_then(|parsed| parsed.error)
+                .is_some_and(|err| err == "invalid_grant");
 
-        let parsed: TokenResponse = match resp.json().await {
-            Ok(p) => p,
-            Err(_) => {
+            if is_invalid_grant {
                 cache_insert(
                     &self.neg_code_cache,
                     code_hash,
                     NEG_CODE_CACHE_TTL,
                     Instant::now(),
                 );
-                return Err(DiscordError::Upstream);
+                return Err(DiscordError::Unauthorized);
             }
-        };
-        if !validate_access_token(&parsed.access_token) {
-            cache_insert(
-                &self.neg_code_cache,
-                code_hash,
-                NEG_CODE_CACHE_TTL,
-                Instant::now(),
+
+            eprintln!(
+                "[discord] /oauth2/token HTTP 400 (invalid_grant dışı); sunucu yapılandırması kontrol edilmeli"
             );
+            return Err(DiscordError::Upstream);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            eprintln!(
+                "[discord] /oauth2/token HTTP {}; sunucu yapılandırması kontrol edilmeli",
+                status.as_u16()
+            );
+            return Err(DiscordError::Upstream);
+        }
+        if !status.is_success() {
+            return Err(DiscordError::Upstream);
+        }
+
+        let parsed: TokenResponse = resp.json().await.map_err(|_| DiscordError::Upstream)?;
+        if !validate_access_token(&parsed.access_token) {
             return Err(DiscordError::Upstream);
         }
         Ok(parsed.access_token)
     }
 
-    /// Bearer access_token ile /users/@me bilgisini getirir.
+    /// Bearer access_token ile /oauth2/@me üzerinden uygulama kimliğini ve kullanıcı bilgisini getirir.
     pub async fn fetch_me(&self, access_token: &str) -> Result<DiscordUser, DiscordError> {
         if !validate_access_token(access_token) {
             return Err(DiscordError::InvalidInput);
@@ -585,7 +798,7 @@ impl DiscordClient {
 
         let _permit = self.acquire_outbound_permit().await?;
 
-        let url = format!("{}/users/@me", self.config.api_base);
+        let url = format!("{}/oauth2/@me", self.config.api_base);
         let resp = self
             .http
             .get(&url)
@@ -599,7 +812,12 @@ impl DiscordClient {
             self.handle_rate_limit(resp.headers(), false);
             return Err(DiscordError::Busy);
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+        ) {
             cache_insert(
                 &self.neg_token_cache,
                 token_hash,
@@ -612,34 +830,30 @@ impl DiscordClient {
             return Err(DiscordError::Upstream);
         }
 
-        let me: MeResponse = resp.json().await.map_err(|_| DiscordError::Upstream)?;
-        if !validate_discord_id(&me.id) {
-            return Err(DiscordError::Upstream);
+        let body = resp.text().await.map_err(|_| DiscordError::Upstream)?;
+        match parse_oauth2_me_response(&body, &self.config.client_id) {
+            Ok(user) => Ok(user),
+            Err(DiscordError::Unauthorized) => {
+                cache_insert(
+                    &self.neg_token_cache,
+                    token_hash,
+                    NEG_TOKEN_CACHE_TTL,
+                    Instant::now(),
+                );
+                Err(DiscordError::Unauthorized)
+            }
+            Err(err) => Err(err),
         }
-
-        let display_name = me
-            .global_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(me.username.as_str())
-            .to_owned();
-        let avatar = sanitize_avatar_hash(me.avatar.as_deref());
-
-        Ok(DiscordUser {
-            id: me.id,
-            display_name,
-            avatar,
-        })
     }
 
     /// Kullanıcının belirtilen Discord Activity instance katılımcısı olduğunu Bot token ile doğrular.
     /// Başarılı sonuçlar (instance_id, discord_id) anahtarıyla 60 sn, başarısızlar 5 sn önbelleğe alınır.
-    pub async fn verify_instance(
+    /// Taze `NotInInstance` ile negatif önbellek isabetini ayırt eder.
+    pub async fn verify_instance_detailed(
         &self,
         instance_id: &str,
         discord_id: &str,
-    ) -> Result<(), DiscordError> {
+    ) -> Result<VerifyInstanceOutcome, DiscordError> {
         if !validate_instance_id(instance_id) || !validate_discord_id(discord_id) {
             return Err(DiscordError::InvalidInput);
         }
@@ -651,18 +865,28 @@ impl DiscordClient {
 
         let cache_key = (instance_id.to_owned(), discord_id.to_owned());
         if cache_contains_valid(&self.instance_cache, &cache_key, INSTANCE_CACHE_TTL, now) {
-            return Ok(());
+            return Ok(VerifyInstanceOutcome::Verified);
         }
         if cache_contains_valid(
             &self.neg_instance_cache,
             &cache_key,
-            NEG_INSTANCE_CACHE_TTL,
+            self.neg_instance_cache_ttl,
             now,
         ) {
-            return Err(DiscordError::NotInInstance);
+            return Ok(VerifyInstanceOutcome::NotInInstanceCached);
         }
 
-        let _permit = self.acquire_outbound_permit().await?;
+        {
+            let mut limiter = self
+                .user_verify_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !limiter.check_and_record(discord_id, now) {
+                return Err(DiscordError::Busy);
+            }
+        }
+
+        let _permit = self.acquire_verify_permit().await?;
 
         let url = format!(
             "{}/applications/{}/activity-instances/{}",
@@ -690,10 +914,10 @@ impl DiscordClient {
             cache_insert(
                 &self.neg_instance_cache,
                 cache_key,
-                NEG_INSTANCE_CACHE_TTL,
+                self.neg_instance_cache_ttl,
                 Instant::now(),
             );
-            return Err(DiscordError::NotInInstance);
+            return Ok(VerifyInstanceOutcome::NotInInstanceFresh);
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(DiscordError::Unauthorized);
@@ -708,10 +932,10 @@ impl DiscordClient {
             cache_insert(
                 &self.neg_instance_cache,
                 cache_key,
-                NEG_INSTANCE_CACHE_TTL,
+                self.neg_instance_cache_ttl,
                 Instant::now(),
             );
-            return Err(DiscordError::NotInInstance);
+            return Ok(VerifyInstanceOutcome::NotInInstanceFresh);
         }
 
         cache_insert(
@@ -721,7 +945,21 @@ impl DiscordClient {
             Instant::now(),
         );
 
-        Ok(())
+        Ok(VerifyInstanceOutcome::Verified)
+    }
+
+    /// `verify_instance_detailed` için geriye uyumlu kısa arayüz.
+    #[allow(dead_code)]
+    pub async fn verify_instance(
+        &self,
+        instance_id: &str,
+        discord_id: &str,
+    ) -> Result<(), DiscordError> {
+        match self.verify_instance_detailed(instance_id, discord_id).await? {
+            VerifyInstanceOutcome::Verified => Ok(()),
+            VerifyInstanceOutcome::NotInInstanceFresh
+            | VerifyInstanceOutcome::NotInInstanceCached => Err(DiscordError::NotInInstance),
+        }
     }
 
     /// Belirtilen Discord Activity instance'ının güncel katılımcı kimlik listesini Bot token ile çeker.
@@ -951,6 +1189,25 @@ pub(crate) mod test_helpers {
         if code == Some("rate_limit_plain_code") {
             return too_many_requests(None, false, None);
         }
+        if code == Some("server_err_code") {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if code == Some("invalid_client_code") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid_client" })),
+            )
+                .into_response();
+        }
+        if code == Some("bad_json_400_code") {
+            return (StatusCode::BAD_REQUEST, "not-json").into_response();
+        }
+        if code == Some("unauth_client_code") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if code == Some("forbidden_client_code") {
+            return StatusCode::FORBIDDEN.into_response();
+        }
 
         if client_id == Some("test_app")
             && client_secret == Some("test_secret")
@@ -973,7 +1230,7 @@ pub(crate) mod test_helpers {
             .into_response()
     }
 
-    async fn mock_users_me(
+    async fn mock_oauth2_me(
         State(state): State<MockDiscordState>,
         headers: HeaderMap,
     ) -> impl IntoResponse {
@@ -989,83 +1246,128 @@ pub(crate) mod test_helpers {
             Some("Bearer tok_429_scope_shared") => {
                 too_many_requests(Some("60"), false, Some("shared"))
             }
+            Some("Bearer tok_other_app") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "application": { "id": "other_app" },
+                    "user": {
+                        "id": "111222333",
+                        "username": "mirac_user",
+                        "global_name": "Miraç",
+                        "avatar": null
+                    }
+                })),
+            )
+                .into_response(),
+            Some("Bearer tok_no_user") => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "application": { "id": "test_app" },
+                    "scopes": ["guilds"]
+                })),
+            )
+                .into_response(),
             Some("Bearer tok_ok") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "111222333",
-                    "username": "mirac_user",
-                    "global_name": "Miraç",
-                    "avatar": "a_deadbeef1234"
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "111222333",
+                        "username": "mirac_user",
+                        "global_name": "Miraç",
+                        "avatar": "a_deadbeef1234"
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_no_global") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "444555666",
-                    "username": "fallback_nick",
-                    "global_name": null,
-                    "avatar": null
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "444555666",
+                        "username": "fallback_nick",
+                        "global_name": null,
+                        "avatar": null
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_url_avatar") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "777888999",
-                    "username": "url_tester",
-                    "global_name": "UrlTest",
-                    "avatar": "https://evil.example/a.png"
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "777888999",
+                        "username": "url_tester",
+                        "global_name": "UrlTest",
+                        "avatar": "https://evil.example/a.png"
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_u1") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "10001",
-                    "username": "u1",
-                    "global_name": "Oyuncu1",
-                    "avatar": null
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "10001",
+                        "username": "u1",
+                        "global_name": "Oyuncu1",
+                        "avatar": null
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_u2") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "10002",
-                    "username": "u2",
-                    "global_name": "Oyuncu2",
-                    "avatar": null
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "10002",
+                        "username": "u2",
+                        "global_name": "Oyuncu2",
+                        "avatar": null
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_u3") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "10003",
-                    "username": "u3",
-                    "global_name": "Oyuncu3",
-                    "avatar": null
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "10003",
+                        "username": "u3",
+                        "global_name": "Oyuncu3",
+                        "avatar": null
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_u4") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "10004",
-                    "username": "u4",
-                    "global_name": "Oyuncu4",
-                    "avatar": null
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "10004",
+                        "username": "u4",
+                        "global_name": "Oyuncu4",
+                        "avatar": null
+                    }
                 })),
             )
                 .into_response(),
             Some("Bearer tok_u5") => (
                 StatusCode::OK,
                 Json(serde_json::json!({
-                    "id": "10005",
-                    "username": "u5",
-                    "global_name": "Saloncu",
-                    "avatar": null
+                    "application": { "id": "test_app" },
+                    "user": {
+                        "id": "10005",
+                        "username": "u5",
+                        "global_name": "Saloncu",
+                        "avatar": null
+                    }
                 })),
             )
                 .into_response(),
@@ -1133,7 +1435,7 @@ pub(crate) mod test_helpers {
         let ret_state = state.clone();
         let app = Router::new()
             .route("/oauth2/token", post(mock_oauth_token))
-            .route("/users/@me", get(mock_users_me))
+            .route("/oauth2/@me", get(mock_oauth2_me))
             .route(
                 "/applications/{app_id}/activity-instances/{instance_id}",
                 get(mock_activity_instance),
@@ -1211,7 +1513,13 @@ mod tests {
             .exchange_code("bad_code")
             .await
             .expect_err("geçersiz kod hata vermeli");
-        assert_eq!(err, DiscordError::Upstream);
+        assert_eq!(err, DiscordError::Unauthorized);
+
+        let err500 = client
+            .exchange_code("server_err_code")
+            .await
+            .expect_err("500 sunucu hatası Upstream dönmeli");
+        assert_eq!(err500, DiscordError::Upstream);
     }
 
     #[tokio::test]
@@ -1445,15 +1753,15 @@ mod tests {
         );
         assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
 
-        // exchange_code başarısız -> 60 sn negatif önbellek
+        // exchange_code 400 -> 60 sn negatif önbellek
         assert_eq!(
             client.exchange_code("bad_code_neg").await,
-            Err(DiscordError::Upstream)
+            Err(DiscordError::Unauthorized)
         );
         assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.exchange_code("bad_code_neg").await,
-            Err(DiscordError::Upstream)
+            Err(DiscordError::Unauthorized)
         );
         assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
     }
@@ -1828,5 +2136,343 @@ mod tests {
             Ok(ParticipantsFetch::NotInInstanceCached { retry_after }) if !retry_after.is_zero()
         ));
         assert_eq!(state_404.verify_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn parse_oauth2_me_response_ayristirma() {
+        // Doğru application.id ve tam user alanı
+        let ok_json = r#"{
+            "application": { "id": "app_123" },
+            "scopes": ["identify"],
+            "user": {
+                "id": "111222333",
+                "username": "mirac_user",
+                "global_name": "Miraç",
+                "avatar": "a_deadbeef1234"
+            }
+        }"#;
+        assert_eq!(
+            parse_oauth2_me_response(ok_json, "app_123"),
+            Ok(DiscordUser {
+                id: "111222333".to_owned(),
+                display_name: "Miraç".to_owned(),
+                avatar: Some("a_deadbeef1234".to_owned()),
+            })
+        );
+
+        // Yanlış application.id -> Unauthorized
+        assert_eq!(
+            parse_oauth2_me_response(ok_json, "baska_app"),
+            Err(DiscordError::Unauthorized)
+        );
+
+        // user alanı eksik (scope eksik) -> Unauthorized
+        let missing_user = r#"{
+            "application": { "id": "app_123" },
+            "scopes": ["guilds"]
+        }"#;
+        assert_eq!(
+            parse_oauth2_me_response(missing_user, "app_123"),
+            Err(DiscordError::Unauthorized)
+        );
+
+        // user: null -> Unauthorized
+        let null_user = r#"{
+            "application": { "id": "app_123" },
+            "user": null
+        }"#;
+        assert_eq!(
+            parse_oauth2_me_response(null_user, "app_123"),
+            Err(DiscordError::Unauthorized)
+        );
+
+        // global_name yok + geçersiz URL avatar -> username yedeği ve avatar None
+        let fallback_json = r#"{
+            "application": { "id": "app_123" },
+            "user": {
+                "id": "444555666",
+                "username": "yedek_ad",
+                "global_name": "   ",
+                "avatar": "https://evil.example/a.png"
+            }
+        }"#;
+        assert_eq!(
+            parse_oauth2_me_response(fallback_json, "app_123"),
+            Ok(DiscordUser {
+                id: "444555666".to_owned(),
+                display_name: "yedek_ad".to_owned(),
+                avatar: None,
+            })
+        );
+
+        // Bozuk JSON ve geçersiz user.id -> Upstream
+        assert_eq!(
+            parse_oauth2_me_response("{bozuk", "app_123"),
+            Err(DiscordError::Upstream)
+        );
+        let bad_id = r#"{
+            "application": { "id": "app_123" },
+            "user": { "id": "../bad", "username": "u" }
+        }"#;
+        assert_eq!(
+            parse_oauth2_me_response(bad_id, "app_123"),
+            Err(DiscordError::Upstream)
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_me_yanlis_uygulama_ve_eksik_user_reddedilir_ve_onbellenir() {
+        let (client, state) = client_from_mock_full().await;
+
+        // Farklı application.id -> Unauthorized + negatif önbellek
+        assert_eq!(
+            client.fetch_me("tok_other_app").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.fetch_me("tok_other_app").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
+
+        // user alanı yok -> Unauthorized + negatif önbellek
+        assert_eq!(
+            client.fetch_me("tok_no_user").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(state.me_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client.fetch_me("tok_no_user").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(state.me_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn verify_instance_kovasi_kuresel_kova_bosalsa_da_calisir() {
+        let (client, state) = client_from_mock_full().await;
+
+        // Geçersiz jeton seli ile küresel kovayı (patlama 20) boşalt
+        let futs: Vec<_> = (0..30)
+            .map(|i| {
+                let tok = format!("tok_flood_{i}");
+                let c = &client;
+                async move { c.fetch_me(&tok).await }
+            })
+            .collect();
+        let results = futures_util::future::join_all(futs).await;
+        assert!(
+            results.iter().any(|r| matches!(r, Err(DiscordError::Busy))),
+            "küresel kova boşalmış olmalıydı"
+        );
+
+        // Küresel kova boşken bile verify_instance kendi kovasından geçebilmeli
+        assert_eq!(
+            client.verify_instance("inst-1:abc", "111222333").await,
+            Ok(())
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn exchange_code_yalniz_invalid_grant_unauthorized_ve_onbellenir() {
+        let (client, state) = client_from_mock_full().await;
+
+        // 400 + error=="invalid_grant" -> Unauthorized ve negatif önbelleğe girer
+        assert_eq!(
+            client.exchange_code("bad_code_ig").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.exchange_code("bad_code_ig").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(
+            state.token_calls.load(Ordering::SeqCst),
+            1,
+            "invalid_grant negatif önbellekten dönmeli"
+        );
+
+        // 400 + error=="invalid_client" -> Upstream ve negatif önbelleğe girmez
+        assert_eq!(
+            client.exchange_code("invalid_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client.exchange_code("invalid_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(
+            state.token_calls.load(Ordering::SeqCst),
+            3,
+            "invalid_client negatif önbelleğe girmemeli"
+        );
+
+        // 400 JSON dışı gövde -> Upstream ve negatif önbelleğe girmez
+        assert_eq!(
+            client.exchange_code("bad_json_400_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            client.exchange_code("bad_json_400_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 5);
+
+        // 401 ve 403 -> Upstream ve negatif önbelleğe girmez
+        assert_eq!(
+            client.exchange_code("unauth_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            client.exchange_code("unauth_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 7);
+
+        assert_eq!(
+            client.exchange_code("forbidden_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            client.exchange_code("forbidden_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    async fn verify_instance_detailed_taze_ve_onbellek_ayrimi() {
+        let (client, state) = client_from_mock_full().await;
+
+        // 404: ilk çağrı taze, ikinci çağrı önbellek isabeti
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceCached)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // Listede olmayan kullanıcı: ilk çağrı taze, ikinci çağrı önbellek isabeti
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "555000111")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "555000111")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceCached)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // Listedeki kullanıcı: Verified
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::Verified)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn user_verify_siniri_iki_taze_ucuncu_red_ve_sure_dolunca_acilir() {
+        assert_eq!(USER_VERIFY_LIMIT, 2);
+        assert_eq!(USER_VERIFY_WINDOW, Duration::from_secs(10));
+
+        // 1) Birim: 10 sn içinde kullanıcı başına en çok 2 taze çağrı, sınırlı tablo ve süre aşımı temizliği
+        let t0 = Instant::now();
+        let mut lim = UserVerifyLimiter::new(USER_VERIFY_LIMIT, USER_VERIFY_WINDOW, 3);
+        assert!(lim.check_and_record("u1", t0));
+        assert!(lim.check_and_record("u1", t0 + Duration::from_secs(1)));
+        assert!(!lim.check_and_record("u1", t0 + Duration::from_secs(2)));
+        // Farklı kullanıcı etkilenmez
+        assert!(lim.check_and_record("u2", t0 + Duration::from_secs(2)));
+        // Tablo kapasitesi (3) dolunca sınırda olmayan en eski kayıt düşer, u1 korunur
+        assert!(lim.check_and_record("u3", t0 + Duration::from_secs(3)));
+        assert!(lim.check_and_record("u4", t0 + Duration::from_secs(4)));
+        assert_eq!(lim.entries.len(), 3);
+        assert!(lim.entries.contains_key("u1"));
+        assert!(!lim.check_and_record("u1", t0 + Duration::from_secs(9)));
+        // 10 sn dolunca ilk kayıt düşer ve u1 yeniden kabul edilir
+        assert!(lim.check_and_record("u1", t0 + USER_VERIFY_WINDOW));
+        lim.prune_expired(t0 + Duration::from_secs(30));
+        assert!(lim.entries.is_empty());
+
+        // 2) İstemci: önbellek isabeti sayılmaz, 3. taze çağrı Discord'a gitmeden Busy döner, süre dolunca açılır
+        let (raw_client, state) = client_from_mock_full().await;
+        let client = raw_client.with_user_verify_window(Duration::from_millis(250));
+
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing-1", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // Negatif önbellek isabeti taze çağrı sayılmaz
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing-1", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceCached)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // 2. taze çağrı geçer
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing-2", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // 3. taze çağrı pencere içinde Discord'a gitmeden reddedilir
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "111222333")
+                .await,
+            Err(DiscordError::Busy)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // Başka kullanıcı etkilenmez
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "999888777")
+                .await,
+            Ok(VerifyInstanceOutcome::Verified)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 3);
+
+        // Süre dolunca 111222333 yeniden doğrulanabilir
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::Verified)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 4);
     }
 }
