@@ -21,7 +21,13 @@ use crate::protocol::{
     PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg, ISTAKA_YUVA_SAYISI,
 };
 
-pub const MAP_LIMIT: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_LIMIT)
+pub const MAP_LIMIT_X: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_LIMIT_X)
+pub const MAP_LIMIT_Z: f64 = 11.5; // iç duvar yüzü ±12.0 (constants.js MAP_LIMIT_Z)
+#[allow(dead_code)]
+pub const MAP_LIMIT: f64 = MAP_LIMIT_X; // geriye uyum takma adı
+const SPAWN_X_HALF: f64 = 2.5; // doğma alanı X ∈ [-2.5, 2.5]
+const SPAWN_Z_MIN: f64 = 8.5; // doğma alanı Z ∈ [8.5, 10.0], kuzeye bakış
+const SPAWN_Z_MAX: f64 = 10.0;
 pub const TICK_MS: u64 = 40; // 1000 / 25 = 25 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
@@ -113,15 +119,15 @@ const fn lseat(x: f64, z: f64, ry: f64, stand_x: f64, stand_z: f64) -> SeatDef {
 }
 
 // Salon oturma yerleri (okey dışı) — constants.js LOUNGE_SEATS ile eşleşir (tek kaynak dizisi).
-// 0-2: lounge divanı (doğuya bakar); 3-6: TV karşısındaki iki kanepe (TV'ye bakar).
+// 0-1: KD Emmi köşesi sedir kuzey kolu; 2: sedir doğu kolu; 3-6: TV karşısındaki iki kanepe (TV'ye bakar).
 const LOUNGE_SEATS: [SeatDef; 7] = [
-    lseat(-16.75, 7.55, FRAC_PI_2, -15.5, 7.55),
-    lseat(-16.75, 8.65, FRAC_PI_2, -15.5, 8.65),
-    lseat(-16.75, 9.75, FRAC_PI_2, -15.5, 9.75),
-    lseat(4.583, -13.589, 2.79, 4.927, -14.528),
-    lseat(5.617, -13.211, 2.79, 5.96, -14.15),
-    lseat(7.583, -13.211, -2.79, 7.24, -14.15),
-    lseat(8.617, -13.589, -2.79, 8.273, -14.528),
+    lseat(11.2, -11.4, 0.0, 11.2, -10.1),
+    lseat(14.15, -11.4, 0.0, 14.15, -10.1),
+    lseat(17.0, -9.0, -FRAC_PI_2, 15.9, -9.0),
+    lseat(4.583, -8.089, 2.79, 4.927, -9.028),
+    lseat(5.617, -7.711, 2.79, 5.96, -8.65),
+    lseat(7.583, -7.711, -2.79, 7.24, -8.65),
+    lseat(8.617, -8.089, -2.79, 8.273, -9.028),
 ];
 
 #[derive(Clone, Copy)]
@@ -131,10 +137,10 @@ struct TableDef {
 }
 
 // Okey masaları — constants.js ile eşleşir (3. masa eklemek tek satır)
-// Salonda 4 yuva hazır: (-3.6,-2.5) (3.6,-2.5) (-3.6,-9.5) (3.6,-9.5) — constants.js OKEY_TABLE_SLOTS
+// Salonda 4 yuva hazır: (-3.6,-2.0) (3.6,-2.0) (-3.6,5.0) (3.6,5.0) — constants.js OKEY_TABLE_SLOTS
 const TABLE_DEFS: [TableDef; 2] = [
-    TableDef { x: -3.6, z: -2.5 },
-    TableDef { x: 3.6, z: -2.5 },
+    TableDef { x: -3.6, z: -2.0 },
+    TableDef { x: 3.6, z: -2.0 },
 ];
 
 // Yancı sandalyesi yön sapması: atan2(0.95, 2.05) — constants.js YANCI_YAW_OFFSET ile eşleşir
@@ -254,18 +260,17 @@ const fn sbox(x: f64, z: f64, half_w: f64, half_d: f64) -> StaticBox {
     }
 }
 
-const OTHER_STATIC_BOXES: [StaticBox; 11] = [
-    sbox(0.0, -16.8, 2.4, 0.75),      // semaver tezgâhı (kuzey duvarı)
-    sbox(-13.5, -10.5, 0.85, 1.45),   // bilardo yuvası
-    sbox(13.5, -12.0, 1.15, 1.15),    // poker yuvası
-    sbox(13.8, -3.0, 0.8, 1.3),       // blackjack yuvası
-    sbox(13.5, 6.0, 0.8, 1.4),        // rulet yuvası
-    sbox(-9.5, -15.875, 0.25, 1.625), // korkuluklar (x = ±9.5)
-    sbox(-9.5, -2.5, 0.25, 5.25),
-    sbox(-9.5, 13.375, 0.25, 4.125),
-    sbox(9.5, -15.875, 0.25, 1.625),
-    sbox(9.5, -2.5, 0.25, 5.25),
-    sbox(9.5, 13.375, 0.25, 4.125),
+const OTHER_STATIC_BOXES: [StaticBox; 10] = [
+    sbox(0.0, -11.3, 2.4, 0.75),    // semaver tezgâhı (kuzey duvarı)
+    sbox(-13.5, -7.0, 0.85, 1.45),  // bilardo yuvası
+    sbox(-13.5, 6.0, 1.15, 1.15),   // poker yuvası
+    sbox(13.8, 1.0, 0.8, 1.3),      // blackjack yuvası
+    sbox(13.5, 8.0, 0.8, 1.4),      // rulet yuvası
+    sbox(-9.5, -9.25, 0.25, 2.75),  // batı korkulukları (x = -9.5)
+    sbox(-9.5, 1.0, 0.25, 2.0),
+    sbox(-9.5, 10.0, 0.25, 2.0),
+    sbox(9.5, 1.0, 0.25, 2.0),      // doğu korkulukları (x = +9.5; kuzey parçası yok)
+    sbox(9.5, 10.0, 0.25, 2.0),
 ];
 
 /// Kilit dışında gönderilecek hazır mesaj ve alıcı kanalları
@@ -1067,8 +1072,7 @@ impl World {
             .min(0.25); // uzun beklemeden sonra tek mesajla ışınlanmayı önler
         let max_dist = MAX_SPEED * dt * 1.5 + 0.3;
 
-        let target_x = x.clamp(-MAP_LIMIT, MAP_LIMIT);
-        let target_z = z.clamp(-MAP_LIMIT, MAP_LIMIT);
+        let (target_x, target_z) = clamp_map(x, z);
         let dx = target_x - player.x;
         let dz = target_z - player.z;
         let dist = dx.hypot(dz);
@@ -1425,8 +1429,9 @@ impl World {
             return false;
         };
         player.salon = None;
-        player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-        player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+        let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+        player.x = sx;
+        player.z = sz;
         player.anim = "idle";
         player.last_move_at = now;
         true
@@ -1572,8 +1577,9 @@ impl World {
         }
         if let Some(player) = self.players.get_mut(player_id) {
             player.yanci = None;
-            player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-            player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+            let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+            player.x = sx;
+            player.z = sz;
             player.anim = "idle";
             player.last_move_at = now;
         }
@@ -1603,8 +1609,9 @@ impl World {
         let player = self.players.get_mut(&yanci_pid)?;
         if player.yanci == Some((masa, koltuk)) {
             player.yanci = None;
-            player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-            player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+            let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+            player.x = sx;
+            player.z = sz;
             player.anim = "idle";
             player.last_move_at = now;
         }
@@ -1679,8 +1686,9 @@ impl World {
         if let Some(player) = self.players.get_mut(player_id) {
             player.seat = None;
             player.discord_missing_since = None;
-            player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-            player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+            let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+            player.x = sx;
+            player.z = sz;
             player.anim = "idle";
             player.last_move_at = now;
         }
@@ -3086,8 +3094,9 @@ impl World {
             } else if let Some(player) = self.players.get_mut(hedef_id) {
                 player.seat = None;
                 player.discord_missing_since = None;
-                player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-                player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+                let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+                player.x = sx;
+                player.z = sz;
                 player.anim = "idle";
                 player.last_move_at = now;
             }
@@ -3290,8 +3299,9 @@ impl World {
                 if old_player.seat == Some((masa, koltuk)) {
                     old_player.seat = None;
                     old_player.discord_missing_since = None;
-                    old_player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-                    old_player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+                    let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+                    old_player.x = sx;
+                    old_player.z = sz;
                     old_player.anim = "idle";
                     old_player.last_move_at = now;
                 }
@@ -3553,8 +3563,9 @@ impl World {
                 if player.seat == Some((masa, seat_idx)) {
                     let seat_def = seats_copy[seat_idx];
                     player.seat = None;
-                    player.x = seat_def.stand_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-                    player.z = seat_def.stand_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+                    let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+                    player.x = sx;
+                    player.z = sz;
                     player.anim = "idle";
                     player.last_move_at = now;
                 }
@@ -4476,10 +4487,23 @@ fn segment_expanded_box_hit_t(
     best
 }
 
+#[inline]
+fn clamp_map(x: f64, z: f64) -> (f64, f64) {
+    (
+        x.clamp(-MAP_LIMIT_X, MAP_LIMIT_X),
+        z.clamp(-MAP_LIMIT_Z, MAP_LIMIT_Z),
+    )
+}
+
+#[inline]
+fn in_map_bounds(x: f64, z: f64) -> bool {
+    (-MAP_LIMIT_X..=MAP_LIMIT_X).contains(&x) && (-MAP_LIMIT_Z..=MAP_LIMIT_Z).contains(&z)
+}
+
 /// Konum yuvarlatılmış kutunun (PLAYER_RADIUS dahil) içindeyse dışarı iter:
 /// çekirdek kutunun dışındaysa `closest` noktasından uzaklaşma yönünde tam `PLAYER_RADIUS`'a
 /// (harita sınırı içinde kalıyorsa), içerideyse veya radyal itme sınırı aşıyorsa
-/// harita sınırları (`[-MAP_LIMIT, MAP_LIMIT]`) içinde kalan en yakın dış kenara çıkarır.
+/// harita sınırları (`[-MAP_LIMIT_X, MAP_LIMIT_X] × [-MAP_LIMIT_Z, MAP_LIMIT_Z]`) içinde kalan en yakın dış kenara çıkarır.
 fn eject_from_expanded_box(rx: &mut f64, rz: &mut f64, b: StaticBox) -> bool {
     const EPS: f64 = 1e-9;
     let x_min = b.x - b.half_w;
@@ -4503,7 +4527,7 @@ fn eject_from_expanded_box(rx: &mut f64, rz: &mut f64, b: StaticBox) -> bool {
         let dist = dist_sq.sqrt();
         let nx = closest_x + (dx / dist) * PLAYER_RADIUS;
         let nz = closest_z + (dz / dist) * PLAYER_RADIUS;
-        if (-MAP_LIMIT..=MAP_LIMIT).contains(&nx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&nz) {
+        if in_map_bounds(nx, nz) {
             *rx = nx;
             *rz = nz;
             return true;
@@ -4516,25 +4540,25 @@ fn eject_from_expanded_box(rx: &mut f64, rz: &mut f64, b: StaticBox) -> bool {
             (*rx - min_x).abs(),
             min_x,
             *rz,
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&min_x),
+            (-MAP_LIMIT_X..=MAP_LIMIT_X).contains(&min_x),
         ),
         (
             (max_x - *rx).abs(),
             max_x,
             *rz,
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&max_x),
+            (-MAP_LIMIT_X..=MAP_LIMIT_X).contains(&max_x),
         ),
         (
             (*rz - min_z).abs(),
             *rx,
             min_z,
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&min_z),
+            (-MAP_LIMIT_Z..=MAP_LIMIT_Z).contains(&min_z),
         ),
         (
             (max_z - *rz).abs(),
             *rx,
             max_z,
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&max_z),
+            (-MAP_LIMIT_Z..=MAP_LIMIT_Z).contains(&max_z),
         ),
     ];
 
@@ -4543,8 +4567,9 @@ fn eject_from_expanded_box(rx: &mut f64, rz: &mut f64, b: StaticBox) -> bool {
         .filter(|c| c.3)
         .min_by(|a, other| a.0.total_cmp(&other.0))
     {
-        *rx = nx.clamp(-MAP_LIMIT, MAP_LIMIT);
-        *rz = nz.clamp(-MAP_LIMIT, MAP_LIMIT);
+        let (cx, cz) = clamp_map(nx, nz);
+        *rx = cx;
+        *rz = cz;
         return true;
     }
 
@@ -4552,8 +4577,9 @@ fn eject_from_expanded_box(rx: &mut f64, rz: &mut f64, b: StaticBox) -> bool {
         .iter()
         .min_by(|a, other| a.0.total_cmp(&other.0))
     {
-        *rx = nx.clamp(-MAP_LIMIT, MAP_LIMIT);
-        *rz = nz.clamp(-MAP_LIMIT, MAP_LIMIT);
+        let (cx, cz) = clamp_map(nx, nz);
+        *rx = cx;
+        *rz = cz;
         return true;
     }
 
@@ -4561,8 +4587,9 @@ fn eject_from_expanded_box(rx: &mut f64, rz: &mut f64, b: StaticBox) -> bool {
 }
 
 fn eject_from_all_expanded_boxes(tables: &[OkeyTable], rx: &mut f64, rz: &mut f64) {
-    *rx = (*rx).clamp(-MAP_LIMIT, MAP_LIMIT);
-    *rz = (*rz).clamp(-MAP_LIMIT, MAP_LIMIT);
+    let (cx, cz) = clamp_map(*rx, *rz);
+    *rx = cx;
+    *rz = cz;
 
     for _ in 0..4 {
         let mut moved = false;
@@ -4571,8 +4598,9 @@ fn eject_from_all_expanded_boxes(tables: &[OkeyTable], rx: &mut f64, rz: &mut f6
                 moved = true;
             }
         });
-        *rx = (*rx).clamp(-MAP_LIMIT, MAP_LIMIT);
-        *rz = (*rz).clamp(-MAP_LIMIT, MAP_LIMIT);
+        let (cx, cz) = clamp_map(*rx, *rz);
+        *rx = cx;
+        *rz = cz;
         if !moved {
             break;
         }
@@ -4589,8 +4617,7 @@ fn resolve_punch_push(
     raw_end_x: f64,
     raw_end_z: f64,
 ) -> (f64, f64) {
-    let sx = start_x.clamp(-MAP_LIMIT, MAP_LIMIT);
-    let sz = start_z.clamp(-MAP_LIMIT, MAP_LIMIT);
+    let (sx, sz) = clamp_map(start_x, start_z);
     let ex = raw_end_x;
     let ez = raw_end_z;
 
@@ -4603,8 +4630,7 @@ fn resolve_punch_push(
         }
     });
 
-    let mut rx = (sx + (ex - sx) * best_t).clamp(-MAP_LIMIT, MAP_LIMIT);
-    let mut rz = (sz + (ez - sz) * best_t).clamp(-MAP_LIMIT, MAP_LIMIT);
+    let (mut rx, mut rz) = clamp_map(sx + (ex - sx) * best_t, sz + (ez - sz) * best_t);
 
     eject_from_all_expanded_boxes(tables, &mut rx, &mut rz);
 
@@ -4612,21 +4638,21 @@ fn resolve_punch_push(
 }
 
 fn resolve_box(rx: &mut f64, rz: &mut f64, b: StaticBox) {
-    // İstemcideki ejectFromExpandedBox ile tutarlı: radyal itme MAP_LIMIT'i aşacaksa
+    // İstemcideki ejectFromExpandedBox ile tutarlı: radyal itme harita sınırını aşacaksa
     // harita sınırları içinde kalan en yakın dış kenara çıkar.
     eject_from_expanded_box(rx, rz, b);
 }
 
 fn resolve_boxes_and_clamp(tables: &[OkeyTable], x: f64, z: f64) -> (f64, f64) {
-    let mut rx = x.clamp(-MAP_LIMIT, MAP_LIMIT);
-    let mut rz = z.clamp(-MAP_LIMIT, MAP_LIMIT);
+    let (mut rx, mut rz) = clamp_map(x, z);
 
     for_each_static_box(tables, |b| {
         resolve_box(&mut rx, &mut rz, b);
     });
 
-    rx = rx.clamp(-MAP_LIMIT, MAP_LIMIT);
-    rz = rz.clamp(-MAP_LIMIT, MAP_LIMIT);
+    let (cx, cz) = clamp_map(rx, rz);
+    rx = cx;
+    rz = cz;
 
     // Harita sınırı kırpması konumu duvar dibindeki bir kutunun içine geri soktuysa dış kenara çıkar
     for _ in 0..4 {
@@ -4647,17 +4673,14 @@ fn resolve_boxes_and_clamp(tables: &[OkeyTable], x: f64, z: f64) -> (f64, f64) {
         }
     }
 
-    (
-        rx.clamp(-MAP_LIMIT, MAP_LIMIT),
-        rz.clamp(-MAP_LIMIT, MAP_LIMIT),
-    )
+    clamp_map(rx, rz)
 }
 
 fn pick_spawn_position() -> (f64, f64, f64) {
     // Salonun güneyinde, giriş ile okey masaları arasındaki açık alan (kuzeye dönük)
     let mut rng = rand::thread_rng();
-    let x = (rng.gen::<f64>() - 0.5) * 5.0;
-    let z = 4.0 + rng.gen::<f64>() * 2.5;
+    let x = (rng.gen::<f64>() - 0.5) * (SPAWN_X_HALF * 2.0);
+    let z = SPAWN_Z_MIN + rng.gen::<f64>() * (SPAWN_Z_MAX - SPAWN_Z_MIN);
     (round3(x), round3(z), PI)
 }
 
@@ -4789,7 +4812,12 @@ mod tests {
             }
         }
         // Spawn alanının köşeleri de açık olmalı
-        for (x, z) in [(-2.5, 4.0), (2.5, 4.0), (-2.5, 6.5), (2.5, 6.5)] {
+        for (x, z) in [
+            (-SPAWN_X_HALF, SPAWN_Z_MIN),
+            (SPAWN_X_HALF, SPAWN_Z_MIN),
+            (-SPAWN_X_HALF, SPAWN_Z_MAX),
+            (SPAWN_X_HALF, SPAWN_Z_MAX),
+        ] {
             let (rx, rz) = resolve_boxes_and_clamp(&world.tables, x, z);
             assert!((rx - x).abs() < 1e-9 && (rz - z).abs() < 1e-9);
         }
@@ -8144,7 +8172,7 @@ mod tests {
     fn assert_outside_all_boxes_and_in_bounds(world: &World, x: f64, z: f64, ctx: &str) {
         assert!(x.is_finite() && z.is_finite(), "{ctx}: konum sonlu olmalı");
         assert!(
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&x) && (-MAP_LIMIT..=MAP_LIMIT).contains(&z),
+            in_map_bounds(x, z),
             "{ctx}: konum harita sınırında olmalı, gelen=({x}, {z})"
         );
         for_each_static_box(&world.tables, |b| {
@@ -8167,6 +8195,88 @@ mod tests {
     }
 
     #[test]
+    fn mekan3_koltuklar_kalkislar_ve_dogma_alani_gecerli() {
+        let world = World::new();
+
+        // Her salon koltuğu ve kalkış noktası harita içinde, statik kutu dışında ve erişilebilir
+        for (i, s) in LOUNGE_SEATS.iter().enumerate() {
+            assert_outside_all_boxes_and_in_bounds(
+                &world,
+                s.x,
+                s.z,
+                &format!("LOUNGE_SEATS[{i}] koltuk"),
+            );
+            assert_outside_all_boxes_and_in_bounds(
+                &world,
+                s.stand_x,
+                s.stand_z,
+                &format!("LOUNGE_SEATS[{i}] kalkış"),
+            );
+            assert!(
+                (s.x - s.stand_x).hypot(s.z - s.stand_z) <= SIT_RANGE,
+                "LOUNGE_SEATS[{i}] kalkış noktası SIT_RANGE dışında"
+            );
+        }
+
+        // Her okey masası koltuğu, yancı koltuğu ve kalkış noktası harita içinde ve statik kutu dışında
+        for t in &world.tables {
+            for (i, s) in t.seats.iter().enumerate() {
+                assert_outside_all_boxes_and_in_bounds(
+                    &world,
+                    s.x,
+                    s.z,
+                    &format!("masa {} koltuk {i}", t.id),
+                );
+                assert_outside_all_boxes_and_in_bounds(
+                    &world,
+                    s.stand_x,
+                    s.stand_z,
+                    &format!("masa {} koltuk {i} kalkış", t.id),
+                );
+            }
+            for (i, ys) in t.yanci_seats.iter().enumerate() {
+                assert_outside_all_boxes_and_in_bounds(
+                    &world,
+                    ys.x,
+                    ys.z,
+                    &format!("masa {} yancı {i}", t.id),
+                );
+                assert_outside_all_boxes_and_in_bounds(
+                    &world,
+                    ys.stand_x,
+                    ys.stand_z,
+                    &format!("masa {} yancı {i} kalkış", t.id),
+                );
+            }
+        }
+
+        // Doğma noktası köşeleri ve rastgele örnekleri harita içinde, statik kutu dışında ve kuzeye dönük
+        for (x, z) in [
+            (-SPAWN_X_HALF, SPAWN_Z_MIN),
+            (SPAWN_X_HALF, SPAWN_Z_MIN),
+            (-SPAWN_X_HALF, SPAWN_Z_MAX),
+            (SPAWN_X_HALF, SPAWN_Z_MAX),
+            (0.0, (SPAWN_Z_MIN + SPAWN_Z_MAX) * 0.5),
+        ] {
+            assert_outside_all_boxes_and_in_bounds(&world, x, z, "doğma alanı köşesi");
+        }
+        for _ in 0..200 {
+            let (sx, sz, ry) = pick_spawn_position();
+            assert!(
+                (-SPAWN_X_HALF..=SPAWN_X_HALF).contains(&sx)
+                    && (SPAWN_Z_MIN..=SPAWN_Z_MAX).contains(&sz),
+                "pick_spawn_position beklenen aralıkta değil: ({sx}, {sz})"
+            );
+            assert!((ry - PI).abs() < 1e-12, "doğma yönü kuzey (PI) olmalı");
+            assert_outside_all_boxes_and_in_bounds(&world, sx, sz, "pick_spawn_position");
+        }
+
+        // Eski haritadan kalan sınır dışı konum clamp_map ile yeni sınıra çekilir
+        assert_eq!(clamp_map(0.0, -16.8), (0.0, -MAP_LIMIT_Z));
+        assert_eq!(clamp_map(-18.5, 15.0), (-MAP_LIMIT_X, MAP_LIMIT_Z));
+    }
+
+    #[test]
     fn yumruk_semaver_tezgahi_onunde_kutu_disinda_kalir() {
         let mut world = World::new();
         let t0 = Instant::now();
@@ -8174,13 +8284,13 @@ mod tests {
         let (victim, _rxv) = join_plain(&mut world, "Hedef", t0);
         let (bystander, _rxb) = join_plain(&mut world, "Izleyen", t0);
 
-        // Semaver tezgâhı: OTHER_STATIC_BOXES[0] = (0.0, -16.8), half=(2.4, 0.75) -> ön yüz z = -15.63
+        // Semaver tezgâhı: OTHER_STATIC_BOXES[0] = (0.0, -11.3), half=(2.4, 0.75) -> ön yüz z = -10.13
         let semaver_front_z = OTHER_STATIC_BOXES[0].z + OTHER_STATIC_BOXES[0].half_d + PLAYER_RADIUS;
 
         // 1) Tezgâhın tam önünde duran oyuncuya kuzeye doğru yumruk
-        place(&mut world, &attacker, 0.0, -14.5);
-        place(&mut world, &victim, 0.0, -15.5);
-        place(&mut world, &bystander, 4.0, -14.0);
+        place(&mut world, &attacker, 0.0, -9.0);
+        place(&mut world, &victim, 0.0, -10.0);
+        place(&mut world, &bystander, 4.0, -8.5);
 
         let d = world
             .handle_punch(&attacker, &victim, t0)
@@ -8202,8 +8312,8 @@ mod tests {
         assert_eq!(v_msg["z"].as_f64().unwrap(), round3(vz));
 
         // Diğer oyuncular (saldırgan ve üçüncü oyuncu) etkilenmemeli
-        assert_eq!((world.players[&attacker].x, world.players[&attacker].z), (0.0, -14.5));
-        assert_eq!((world.players[&bystander].x, world.players[&bystander].z), (4.0, -14.0));
+        assert_eq!((world.players[&attacker].x, world.players[&attacker].z), (0.0, -9.0));
+        assert_eq!((world.players[&bystander].x, world.players[&bystander].z), (4.0, -8.5));
 
         // 2) Tezgâh ön yüzüne tam dayalıyken tekrar yumruk -> yine kutu dışında
         let t1 = t0 + PUNCH_COOLDOWN;
@@ -8216,14 +8326,14 @@ mod tests {
 
         // 3) Tezgâha çapraz açıyla itme -> kutu dışında ve sınır içinde
         let t2 = t1 + PUNCH_COOLDOWN;
-        place(&mut world, &attacker, -1.2, -14.3);
-        place(&mut world, &victim, -0.5, -15.2);
+        place(&mut world, &attacker, -1.2, -8.8);
+        place(&mut world, &victim, -0.5, -9.7);
         assert!(world.handle_punch(&attacker, &victim, t2).is_some());
         let (vx3, vz3) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, vx3, vz3, "semaver çapraz itme");
 
         // 4) Tezgâh içine düşmüş bir konum bile en yakın geçerli dış kenara (ön yüze) çıkarılır
-        let (ex, ez) = resolve_punch_push(&world.tables, 0.0, -16.9, 0.0, -17.0);
+        let (ex, ez) = resolve_punch_push(&world.tables, 0.0, -11.4, 0.0, -11.5);
         assert_outside_all_boxes_and_in_bounds(&world, ex, ez, "semaver içi tahliye");
         assert!((ex - 0.0).abs() < 1e-9);
         assert!((ez - semaver_front_z).abs() < 1e-9);
@@ -8236,37 +8346,37 @@ mod tests {
         let (attacker, _rxa) = join_plain(&mut world, "Vuran", t);
         let (victim, _rxv) = join_plain(&mut world, "Hedef", t);
 
-        // 1) Açık doğu duvarı dibinde itme -> MAP_LIMIT'te durur
+        // 1) Açık doğu duvarı dibinde itme -> MAP_LIMIT_X'te durur
         place(&mut world, &attacker, 15.5, 0.0);
         place(&mut world, &victim, 16.5, 0.0);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x1, z1) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x1, z1, "doğu duvarı dibi");
-        assert!((x1 - MAP_LIMIT).abs() < 1e-9);
+        assert!((x1 - MAP_LIMIT_X).abs() < 1e-9);
         assert!((z1 - 0.0).abs() < 1e-9);
 
         // 2) Harita kuzey-batı köşesinde itme -> köşe sınırında kalır
         t += PUNCH_COOLDOWN;
-        place(&mut world, &attacker, -15.5, -15.5);
-        place(&mut world, &victim, -16.5, -16.5);
+        place(&mut world, &attacker, -15.5, -10.0);
+        place(&mut world, &victim, -16.5, -11.0);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x2, z2) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x2, z2, "harita KB köşesi");
-        assert!((x2 - (-MAP_LIMIT)).abs() < 1e-9);
-        assert!((z2 - (-MAP_LIMIT)).abs() < 1e-9);
+        assert!((x2 - (-MAP_LIMIT_X)).abs() < 1e-9);
+        assert!((z2 - (-MAP_LIMIT_Z)).abs() < 1e-9);
 
         // 3) Kuzey duvarı + semaver batı kenarı köşesinde itme -> kutu dışında, sınır içinde
         t += PUNCH_COOLDOWN;
-        place(&mut world, &attacker, -4.1, -15.5);
-        place(&mut world, &victim, -3.1, -16.5);
+        place(&mut world, &attacker, -4.1, -10.0);
+        place(&mut world, &victim, -3.1, -11.0);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x3, z3) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x3, z3, "kuzey duvarı + semaver köşesi");
 
         // 4) Kuzey duvarı + kuzey-batı korkuluk köşesinde itme -> kutu dışında, sınır içinde
         t += PUNCH_COOLDOWN;
-        place(&mut world, &attacker, -11.4, -15.5);
-        place(&mut world, &victim, -10.4, -16.5);
+        place(&mut world, &attacker, -11.4, -10.0);
+        place(&mut world, &victim, -10.4, -11.0);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x4, z4) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x4, z4, "kuzey duvarı + korkuluk köşesi");
@@ -8275,8 +8385,8 @@ mod tests {
         // 5) İnce korkuluk (genişletilmiş kalınlık 1.34 < PUNCH_PUSH_DIST=1.5) içinden tünel geçemez
         t += PUNCH_COOLDOWN;
         let rail_east_x = -9.5 + 0.25 + PLAYER_RADIUS; // -8.83
-        place(&mut world, &attacker, -7.7, -2.5);
-        place(&mut world, &victim, -8.7, -2.5);
+        place(&mut world, &attacker, -7.7, 1.0);
+        place(&mut world, &victim, -8.7, 1.0);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x5, z5) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x5, z5, "ince korkuluk segment kesimi");
@@ -8325,10 +8435,10 @@ mod tests {
         let (attacker, _rxa) = join_plain(&mut world, "Vuran", t);
         let (victim, _rxv) = join_plain(&mut world, "Hedef", t);
 
-        // 1) İnce korkuluk (OTHER_STATIC_BOXES[6]: x=-9.5, z=-2.5, half_w=0.25, half_d=5.25)
+        // 1) İnce korkuluk (OTHER_STATIC_BOXES[6]: x=-9.5, z=1.0, half_w=0.25, half_d=2.0 -> KD köşe (-9.25, -1.0))
         // kuzeydoğu yuvarlatılmış köşesinden batı-güneybatı yönüne itme -> tünel geçişi olmamalı
-        place(&mut world, &attacker, -7.99, -8.33);
-        place(&mut world, &victim, -8.95, -8.05);
+        place(&mut world, &attacker, -7.99, -1.58);
+        place(&mut world, &victim, -8.95, -1.30);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x1, z1) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x1, z1, "ince korkuluk köşe itmesi");
@@ -8337,36 +8447,36 @@ mod tests {
             "ince korkuluk yuvarlatılmış köşesinden karşı tarafa geçmemeli: x={x1}"
         );
 
-        // 2) Masa 0 kuzeydoğu yuvarlatılmış köşesinden masa içine itme -> girişte kesilir
+        // 2) Masa 0 (-3.6, -2.0) kuzeydoğu yuvarlatılmış köşesinden (-2.1, -3.5) masa içine itme -> girişte kesilir
         t += PUNCH_COOLDOWN;
-        place(&mut world, &attacker, -1.10, -5.00);
-        place(&mut world, &victim, -1.80, -4.30);
+        place(&mut world, &attacker, -1.10, -4.50);
+        place(&mut world, &victim, -1.80, -3.80);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x2, z2) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x2, z2, "masa köşe itmesi");
         assert!(
-            x2 >= -2.1 && z2 <= -4.0,
+            x2 >= -2.1 && z2 <= -3.5,
             "köşeden masa içine dalmamalı: ({x2}, {z2})"
         );
         assert!(
-            (x2 - (-1.80)).hypot(z2 - (-4.30)) < 0.3,
+            (x2 - (-1.80)).hypot(z2 - (-3.80)) < 0.3,
             "köşe itmesi girişte kesilmeli, yana fırlatılmamalı: ({x2}, {z2})"
         );
 
         // 3) Köşe bölgesinden kutudan uzağa (kuzeydoğuya) itme -> tam itme mesafesi korunur
-        let (x3, z3) = resolve_punch_push(&world.tables, -8.95, -8.05, -8.05, -9.25);
+        let (x3, z3) = resolve_punch_push(&world.tables, -8.95, -1.30, -8.05, -2.50);
         assert_outside_all_boxes_and_in_bounds(&world, x3, z3, "köşeden dışa itme");
         assert!((x3 - (-8.05)).abs() < 1e-9);
-        assert!((z3 - (-9.25)).abs() < 1e-9);
+        assert!((z3 - (-2.50)).abs() < 1e-9);
 
         // 4) Harita sınırını aşan çapraz itmede hedef kırpması kesişimden sonra yapılır:
-        // (2.90, -16.0) -> (2.70, -18.0) ışını semaver doğu yüzü x=2.82'ye z=-16.8'de çarpar
-        let (x4, z4) = resolve_punch_push(&world.tables, 2.90, -16.0, 2.70, -18.0);
+        // (2.90, -10.5) -> (2.70, -12.5) ışını semaver doğu yüzü x=2.82'ye z=-11.3'te çarpar
+        let (x4, z4) = resolve_punch_push(&world.tables, 2.90, -10.5, 2.70, -12.5);
         assert_outside_all_boxes_and_in_bounds(&world, x4, z4, "sınır aşan çapraz itme");
         assert!((x4 - 2.82).abs() < 1e-9, "beklenen x=2.82, gelen={x4}");
         assert!(
-            (z4 - (-16.8)).abs() < 1e-9,
-            "ışın yönü bükülmemeli: beklenen z=-16.8, gelen={z4}"
+            (z4 - (-11.3)).abs() < 1e-9,
+            "ışın yönü bükülmemeli: beklenen z=-11.3, gelen={z4}"
         );
     }
 
@@ -8375,7 +8485,7 @@ mod tests {
         let world = World::new();
 
         // 1) Yuvarlatılmış köşe yayındaki geçerli konum (kutuya uzaklık == PLAYER_RADIUS)
-        // yerinde kalmalı, yana sıçramamalı (masa 0 kuzeydoğu köşesi: (-2.1, -4.0))
+        // yerinde kalmalı, yana sıçramamalı (masa 0 kuzeydoğu köşesi: (-2.1, -3.5))
         let table0_box = StaticBox {
             x: world.tables[0].x,
             z: world.tables[0].z,
@@ -8416,25 +8526,25 @@ mod tests {
         assert!((bz - table0_box.z).abs() < 1e-9);
         assert_outside_all_boxes_and_in_bounds(&world, bx, bz, "kutu içi nokta tahliyesi");
 
-        // 4) Semaver tezgâhı (x=0, z=-16.8, half_w=2.4, half_d=0.75) arkasına ve köşesine itme:
-        // kuzey duvarına (-MAP_LIMIT) clamp edildikten sonra kutu içinde kalmaz
+        // 4) Semaver tezgâhı (x=0, z=-11.3, half_w=2.4, half_d=0.75) arkasına ve köşesine itme:
+        // kuzey duvarına (-MAP_LIMIT_Z) clamp edildikten sonra kutu içinde kalmaz
         let semaver = OTHER_STATIC_BOXES[0];
         let semaver_front_z = semaver.z + semaver.half_d + PLAYER_RADIUS;
         let semaver_east_x = semaver.x + semaver.half_w + PLAYER_RADIUS;
 
-        let (sx1, sz1) = resolve_punch_push(&world.tables, 0.0, -16.9, 0.0, -18.5);
+        let (sx1, sz1) = resolve_punch_push(&world.tables, 0.0, -11.4, 0.0, -13.0);
         assert_outside_all_boxes_and_in_bounds(&world, sx1, sz1, "semaver arkası itme");
         assert!((sz1 - semaver_front_z).abs() < 1e-9);
 
-        let (mx1, mz1) = resolve_boxes_and_clamp(&world.tables, 0.0, -17.4);
+        let (mx1, mz1) = resolve_boxes_and_clamp(&world.tables, 0.0, -11.9);
         assert_outside_all_boxes_and_in_bounds(&world, mx1, mz1, "semaver arkası clamp");
         assert!((mz1 - semaver_front_z).abs() < 1e-9);
 
-        let (sx2, sz2) = resolve_punch_push(&world.tables, 2.5, -16.95, 2.2, -18.2);
+        let (sx2, sz2) = resolve_punch_push(&world.tables, 2.5, -11.45, 2.2, -12.7);
         assert_outside_all_boxes_and_in_bounds(&world, sx2, sz2, "semaver köşesi itme");
         assert!(sx2 >= semaver_east_x - 1e-9);
 
-        let (mx2, mz2) = resolve_boxes_and_clamp(&world.tables, 2.35, -17.3);
+        let (mx2, mz2) = resolve_boxes_and_clamp(&world.tables, 2.35, -11.8);
         assert_outside_all_boxes_and_in_bounds(&world, mx2, mz2, "semaver köşesi clamp");
         assert!(mx2 >= semaver_east_x - 1e-9);
     }
@@ -8442,7 +8552,7 @@ mod tests {
     #[test]
     fn resolve_box_duvar_dibindeki_sentetik_kutuda_sinir_disina_cikmaz() {
         // Doğu duvarı dibine yakın sentetik kutu: x ∈ [16.2, 16.8], z ∈ [-1.0, 1.0].
-        // Genişletilmiş doğu yüzü 16.8 + PLAYER_RADIUS (17.22) > MAP_LIMIT (17.0).
+        // Genişletilmiş doğu yüzü 16.8 + PLAYER_RADIUS (17.22) > MAP_LIMIT_X (17.0).
         let east_wall_box = StaticBox {
             x: 16.5,
             z: 0.0,
@@ -8450,14 +8560,14 @@ mod tests {
             half_d: 1.0,
         };
 
-        // 1) Kutu çekirdeği dışında ama doğu yüzüne yakın nokta: radyal itme MAP_LIMIT'i
+        // 1) Kutu çekirdeği dışında ama doğu yüzüne yakın nokta: radyal itme MAP_LIMIT_X'i
         // aşacağı için sınır içindeki en yakın dış kenara (batı yüzü: 16.2 - PLAYER_RADIUS) çıkar.
         let mut rx = 16.9;
         let mut rz = 0.0;
         resolve_box(&mut rx, &mut rz, east_wall_box);
         assert!(
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&rx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&rz),
-            "radyal itme MAP_LIMIT dışına çıkmamalı: ({rx}, {rz})"
+            in_map_bounds(rx, rz),
+            "radyal itme harita sınırı dışına çıkmamalı: ({rx}, {rz})"
         );
         assert!(
             !is_inside_expanded_box(rx, rz, east_wall_box),
@@ -8467,14 +8577,14 @@ mod tests {
         assert!((rx - expected_west_x).abs() < 1e-9);
         assert!((rz - 0.0).abs() < 1e-9);
 
-        // 2) Aynı kutunun duvar tarafındaki köşesi: çapraz radyal itme de MAP_LIMIT'i aşar;
+        // 2) Aynı kutunun duvar tarafındaki köşesi: çapraz radyal itme de MAP_LIMIT_X'i aşar;
         // en yakın geçerli dış kenar (güney yüzü: 1.0 + PLAYER_RADIUS) seçilir.
         let mut cx = 16.9;
         let mut cz = 1.1;
         resolve_box(&mut cx, &mut cz, east_wall_box);
         assert!(
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&cx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&cz),
-            "köşe itmesi MAP_LIMIT dışına çıkmamalı: ({cx}, {cz})"
+            in_map_bounds(cx, cz),
+            "köşe itmesi harita sınırı dışına çıkmamalı: ({cx}, {cz})"
         );
         assert!(
             !is_inside_expanded_box(cx, cz, east_wall_box),
@@ -8484,19 +8594,19 @@ mod tests {
         assert!((cx - 16.9).abs() < 1e-9);
         assert!((cz - expected_south_z).abs() < 1e-9);
 
-        // 3) Negatif sınır (-MAP_LIMIT) dibine yakın sentetik kutu: z ∈ [-16.9, -16.3]
+        // 3) Negatif Z sınırı (-MAP_LIMIT_Z) dibine yakın sentetik kutu: z ∈ [-11.4, -10.8]
         let north_wall_box = StaticBox {
             x: 0.0,
-            z: -16.6,
+            z: -11.1,
             half_w: 1.0,
             half_d: 0.3,
         };
         let mut nx = 0.0;
-        let mut nz = -16.95;
+        let mut nz = -11.45;
         resolve_box(&mut nx, &mut nz, north_wall_box);
         assert!(
-            (-MAP_LIMIT..=MAP_LIMIT).contains(&nx) && (-MAP_LIMIT..=MAP_LIMIT).contains(&nz),
-            "kuzey duvarı dibinde itme -MAP_LIMIT dışına çıkmamalı: ({nx}, {nz})"
+            in_map_bounds(nx, nz),
+            "kuzey duvarı dibinde itme -MAP_LIMIT_Z dışına çıkmamalı: ({nx}, {nz})"
         );
         assert!(
             !is_inside_expanded_box(nx, nz, north_wall_box),

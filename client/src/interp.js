@@ -33,14 +33,28 @@ export function createRemoteInterp({
   maxExtrapMs = DEFAULT_MAX_EXTRAP_MS,
   jumpDist = DEFAULT_JUMP_DIST,
   mapLimit = Infinity,
+  mapLimitX = null,
+  mapLimitZ = null,
 } = {}) {
+  const limitX =
+    mapLimitX !== null
+      ? mapLimitX
+      : mapLimit && typeof mapLimit === 'object'
+        ? mapLimit.x
+        : mapLimit;
+  const limitZ =
+    mapLimitZ !== null
+      ? mapLimitZ
+      : mapLimit && typeof mapLimit === 'object'
+        ? mapLimit.z
+        : mapLimit;
   const samples = [{ t, x, z, ry, anim }];
   let vx = 0;
   let vz = 0;
 
-  function clampPos(val) {
-    if (!Number.isFinite(mapLimit)) return val;
-    return clamp(val, -mapLimit, mapLimit);
+  function clampAxis(val, limit) {
+    if (!Number.isFinite(limit)) return val;
+    return clamp(val, -limit, limit);
   }
 
   function updateVelocity(prev, curr) {
@@ -178,8 +192,8 @@ export function createRemoteInterp({
     const extrapMs = renderTime - latest.t;
     const clampedMs = Math.min(extrapMs, maxExtrapMs);
     const clampedSec = clampedMs / 1000;
-    const x = clampPos(latest.x + vx * clampedSec);
-    const z = clampPos(latest.z + vz * clampedSec);
+    const x = clampAxis(latest.x + vx * clampedSec, limitX);
+    const z = clampAxis(latest.z + vz * clampedSec, limitZ);
     const stopped = extrapMs >= maxExtrapMs;
     const speed = stopped ? 0 : Math.hypot(vx, vz);
     const anim =

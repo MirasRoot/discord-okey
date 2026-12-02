@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import {
+  ATARI_SPOT,
   BOX_COLLIDERS,
   CIRCLE_COLLIDERS,
-  DECOR_CIRCLES,
   GAME_ZONES,
-  MAP_LIMIT,
+  MAP_LIMIT_X,
+  MAP_LIMIT_Z,
   OKEY_TABLE_SLOTS,
   OKEY_TABLES,
+  PLANTER_SPOTS,
   PLAYER_RADIUS,
   RAIL_SEGMENTS_Z,
   BLUE_RUG_SPOTS,
@@ -16,8 +18,10 @@ import {
   SIDE_TABLES,
   TV_SOFAS,
   TV_SPOT,
+  TV_TABLE,
   WALL_HEIGHT,
-  WALL_INNER,
+  WALL_X,
+  WALL_Z,
   ZONE_EDGE_X,
 } from './constants.js';
 import { createTeaGlassMesh } from './tea.js';
@@ -60,7 +64,7 @@ function ejectFromExpandedBox(state, box) {
     const dist = Math.sqrt(distSq);
     const nx = cx + (dx / dist) * PLAYER_RADIUS;
     const nz = cz + (dz / dist) * PLAYER_RADIUS;
-    if (nx >= -MAP_LIMIT && nx <= MAP_LIMIT && nz >= -MAP_LIMIT && nz <= MAP_LIMIT) {
+    if (nx >= -MAP_LIMIT_X && nx <= MAP_LIMIT_X && nz >= -MAP_LIMIT_Z && nz <= MAP_LIMIT_Z) {
       state.x = nx;
       state.z = nz;
       return true;
@@ -73,10 +77,10 @@ function ejectFromExpandedBox(state, box) {
   const maxZ = zMax + PLAYER_RADIUS;
 
   const candidates = [
-    [Math.abs(state.x - minX), minX, state.z, minX >= -MAP_LIMIT && minX <= MAP_LIMIT],
-    [Math.abs(maxX - state.x), maxX, state.z, maxX >= -MAP_LIMIT && maxX <= MAP_LIMIT],
-    [Math.abs(state.z - minZ), state.x, minZ, minZ >= -MAP_LIMIT && minZ <= MAP_LIMIT],
-    [Math.abs(maxZ - state.z), state.x, maxZ, maxZ >= -MAP_LIMIT && maxZ <= MAP_LIMIT],
+    [Math.abs(state.x - minX), minX, state.z, minX >= -MAP_LIMIT_X && minX <= MAP_LIMIT_X],
+    [Math.abs(maxX - state.x), maxX, state.z, maxX >= -MAP_LIMIT_X && maxX <= MAP_LIMIT_X],
+    [Math.abs(state.z - minZ), state.x, minZ, minZ >= -MAP_LIMIT_Z && minZ <= MAP_LIMIT_Z],
+    [Math.abs(maxZ - state.z), state.x, maxZ, maxZ >= -MAP_LIMIT_Z && maxZ <= MAP_LIMIT_Z],
   ];
 
   let best = null;
@@ -95,8 +99,8 @@ function ejectFromExpandedBox(state, box) {
     }
   }
   if (best) {
-    state.x = clamp(best[1], -MAP_LIMIT, MAP_LIMIT);
-    state.z = clamp(best[2], -MAP_LIMIT, MAP_LIMIT);
+    state.x = clamp(best[1], -MAP_LIMIT_X, MAP_LIMIT_X);
+    state.z = clamp(best[2], -MAP_LIMIT_Z, MAP_LIMIT_Z);
     return true;
   }
   return false;
@@ -104,8 +108,8 @@ function ejectFromExpandedBox(state, box) {
 
 // Duvar, masalar, tezgâh, korkuluklar ve dekor için çarpışma çözümü (sunucuyla uyumlu yuvarlatılmış kutu)
 export function resolvePlayerCollisions(pos) {
-  _collisionState.x = clamp(pos.x, -MAP_LIMIT, MAP_LIMIT);
-  _collisionState.z = clamp(pos.z, -MAP_LIMIT, MAP_LIMIT);
+  _collisionState.x = clamp(pos.x, -MAP_LIMIT_X, MAP_LIMIT_X);
+  _collisionState.z = clamp(pos.z, -MAP_LIMIT_Z, MAP_LIMIT_Z);
 
   // Yuvarlatılmış kutu itme
   for (let i = 0; i < BOX_COLLIDERS.length; i++) {
@@ -131,8 +135,8 @@ export function resolvePlayerCollisions(pos) {
     }
   }
 
-  _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT, MAP_LIMIT);
-  _collisionState.z = clamp(_collisionState.z, -MAP_LIMIT, MAP_LIMIT);
+  _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT_X, MAP_LIMIT_X);
+  _collisionState.z = clamp(_collisionState.z, -MAP_LIMIT_Z, MAP_LIMIT_Z);
 
   // Harita sınırı kırpması veya dairesel itme konumu bir kutunun içine soktuysa dış kenara çıkar (en fazla 4 tur)
   for (let round = 0; round < 4; round++) {
@@ -142,8 +146,8 @@ export function resolvePlayerCollisions(pos) {
         moved = true;
       }
     }
-    _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT, MAP_LIMIT);
-    _collisionState.z = clamp(_collisionState.z, -MAP_LIMIT, MAP_LIMIT);
+    _collisionState.x = clamp(_collisionState.x, -MAP_LIMIT_X, MAP_LIMIT_X);
+    _collisionState.z = clamp(_collisionState.z, -MAP_LIMIT_Z, MAP_LIMIT_Z);
     if (!moved) {
       break;
     }
@@ -310,10 +314,10 @@ export function buildWorld(scene) {
   scene.add(keyLight);
 
   const pointDefs = [
-    { x: 0, y: 3.3, z: -6.0, color: 0xffc27a, intensity: 22, distance: 15 }, // okey salonu
-    { x: 0, y: 2.9, z: -14.6, color: 0xffb066, intensity: 12, distance: 9 }, // çay ocağı
-    { x: -13.5, y: 2.5, z: -10.5, color: 0xffe0a0, intensity: 10, distance: 9 }, // bilardo
-    { x: 13.6, y: 3.0, z: -3.5, color: 0xff9f6a, intensity: 16, distance: 13 }, // kumarhane kanadı
+    { x: 0, y: 3.3, z: -1.5, color: 0xffc27a, intensity: 22, distance: 15 }, // okey salonu
+    { x: 0, y: 2.9, z: SEMAVER_COUNTER.z + 2.2, color: 0xffb066, intensity: 12, distance: 9 }, // çay ocağı
+    { x: GAME_ZONES.bilardo.x, y: 2.5, z: GAME_ZONES.bilardo.z, color: 0xffe0a0, intensity: 10, distance: 9 }, // bilardo
+    { x: 13.6, y: 3.0, z: 3.5, color: 0xff9f6a, intensity: 16, distance: 13 }, // kumarhane kanadı
   ];
   // Kalite profili kaç tanesinin yanacağını seçer (setPointLightCount); düşük donanım varsayılanı ilk 2'si, gölgesizdir
   const pointLights = pointDefs.map((d, i) => {
@@ -372,7 +376,8 @@ export function buildWorld(scene) {
   };
 
   const B = new StaticBatch(); // her zaman görünen statik dekor
-  const W = WALL_INNER;
+  const WX = WALL_X; // 17.5 -> 35 m oda eni
+  const WZ = WALL_Z; // 12.0 -> 24 m oda boyu
   const H = WALL_HEIGHT;
   const WAINSCOT = 1.1;
 
@@ -385,9 +390,10 @@ export function buildWorld(scene) {
   outerGround.position.y = -0.03;
   scene.add(outerGround);
 
-  const wingW = W - ZONE_EDGE_X; // 8 m
+  const wingW = WX - ZONE_EDGE_X; // 8 m
   const centerW = ZONE_EDGE_X * 2; // 19 m
-  const depth = W * 2;
+  const depth = WZ * 2; // 24 m
+  const parkeRepY = Math.round((19 * WZ) / WX);
 
   function addFloor(width, x, map, color, roughness) {
     const mesh = new THREE.Mesh(
@@ -406,7 +412,7 @@ export function buildWorld(scene) {
       wrapS: THREE.RepeatWrapping,
       wrapT: THREE.RepeatWrapping,
       repeatX: 6,
-      repeatY: 19,
+      repeatY: parkeRepY,
       fallbackColor: '#7c5334',
     }),
     0xffffff,
@@ -419,7 +425,7 @@ export function buildWorld(scene) {
       wrapS: THREE.RepeatWrapping,
       wrapT: THREE.RepeatWrapping,
       repeatX: 2.5,
-      repeatY: 19,
+      repeatY: parkeRepY,
       fallbackColor: '#7c5334',
     }),
     0xcfb29e,
@@ -473,43 +479,47 @@ export function buildWorld(scene) {
   const wallBatch = { north: wallBatchAll, south: wallBatchAll, west: wallBatchAll, east: wallBatchAll };
 
   const upperH = H - WAINSCOT;
-  const span = W * 2 + 0.8;
-  wallBatch.north.box('matte', span, upperH, 0.4, 0, WAINSCOT + upperH / 2, -W - 0.2, C.plaster);
-  wallBatch.south.box('matte', span, upperH, 0.4, 0, WAINSCOT + upperH / 2, W + 0.2, C.plaster);
-  wallBatch.west.box('matte', 0.4, upperH, W * 2, -W - 0.2, WAINSCOT + upperH / 2, 0, C.wallWest);
-  wallBatch.east.box('matte', 0.4, upperH, W * 2, W + 0.2, WAINSCOT + upperH / 2, 0, C.wallEast);
+  const spanX = WX * 2 + 0.8;
+  const depthZ = WZ * 2;
+  wallBatch.north.box('matte', spanX, upperH, 0.4, 0, WAINSCOT + upperH / 2, -WZ - 0.2, C.plaster);
+  wallBatch.south.box('matte', spanX, upperH, 0.4, 0, WAINSCOT + upperH / 2, WZ + 0.2, C.plaster);
+  wallBatch.west.box('matte', 0.4, upperH, depthZ, -WX - 0.2, WAINSCOT + upperH / 2, 0, C.wallWest);
+  wallBatch.east.box('matte', 0.4, upperH, depthZ, WX + 0.2, WAINSCOT + upperH / 2, 0, C.wallEast);
   // Tepe kornişi
-  wallBatch.north.box('matte', span, 0.16, 0.56, 0, H + 0.02, -W - 0.2, C.woodDark);
-  wallBatch.south.box('matte', span, 0.16, 0.56, 0, H + 0.02, W + 0.2, C.woodDark);
-  wallBatch.west.box('matte', 0.56, 0.16, W * 2, -W - 0.2, H + 0.02, 0, C.woodDark);
-  wallBatch.east.box('matte', 0.56, 0.16, W * 2, W + 0.2, H + 0.02, 0, C.woodDark);
+  wallBatch.north.box('matte', spanX, 0.16, 0.56, 0, H + 0.02, -WZ - 0.2, C.woodDark);
+  wallBatch.south.box('matte', spanX, 0.16, 0.56, 0, H + 0.02, WZ + 0.2, C.woodDark);
+  wallBatch.west.box('matte', 0.56, 0.16, depthZ, -WX - 0.2, H + 0.02, 0, C.woodDark);
+  wallBatch.east.box('matte', 0.56, 0.16, depthZ, WX + 0.2, H + 0.02, 0, C.woodDark);
 
   // Lambri (alçak duvar gibi hep görünür) + üst pervaz
-  B.box('matte', span, WAINSCOT, 0.44, 0, WAINSCOT / 2, -W - 0.18, C.woodMed);
-  B.box('matte', span, WAINSCOT, 0.44, 0, WAINSCOT / 2, W + 0.18, C.woodMed);
-  B.box('matte', 0.44, WAINSCOT, W * 2, -W - 0.18, WAINSCOT / 2, 0, C.woodMed);
-  B.box('matte', 0.44, WAINSCOT, W * 2, W + 0.18, WAINSCOT / 2, 0, C.woodMed);
-  B.box('gloss', span, 0.08, 0.52, 0, WAINSCOT, -W - 0.18, C.woodDark);
-  B.box('gloss', span, 0.08, 0.52, 0, WAINSCOT, W + 0.18, C.woodDark);
-  B.box('gloss', 0.52, 0.08, W * 2, -W - 0.18, WAINSCOT, 0, C.woodDark);
-  B.box('gloss', 0.52, 0.08, W * 2, W + 0.18, WAINSCOT, 0, C.woodDark);
+  B.box('matte', spanX, WAINSCOT, 0.44, 0, WAINSCOT / 2, -WZ - 0.18, C.woodMed);
+  B.box('matte', spanX, WAINSCOT, 0.44, 0, WAINSCOT / 2, WZ + 0.18, C.woodMed);
+  B.box('matte', 0.44, WAINSCOT, depthZ, -WX - 0.18, WAINSCOT / 2, 0, C.woodMed);
+  B.box('matte', 0.44, WAINSCOT, depthZ, WX + 0.18, WAINSCOT / 2, 0, C.woodMed);
+  B.box('gloss', spanX, 0.08, 0.52, 0, WAINSCOT, -WZ - 0.18, C.woodDark);
+  B.box('gloss', spanX, 0.08, 0.52, 0, WAINSCOT, WZ + 0.18, C.woodDark);
+  B.box('gloss', 0.52, 0.08, depthZ, -WX - 0.18, WAINSCOT, 0, C.woodDark);
+  B.box('gloss', 0.52, 0.08, depthZ, WX + 0.18, WAINSCOT, 0, C.woodDark);
   // Lambri panel çıtaları (dikey, her 1.5 m)
-  for (let t = -W + 0.75; t < W; t += 1.5) {
-    B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, t, WAINSCOT / 2, -W + 0.06, C.woodDark);
-    B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, t, WAINSCOT / 2, W - 0.06, C.woodDark);
-    B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, -W + 0.06, WAINSCOT / 2, t, C.woodDark);
-    B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, W - 0.06, WAINSCOT / 2, t, C.woodDark);
+  for (let x = -WX + 0.75; x < WX; x += 1.5) {
+    B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, x, WAINSCOT / 2, -WZ + 0.06, C.woodDark);
+    B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, x, WAINSCOT / 2, WZ - 0.06, C.woodDark);
+  }
+  for (let z = -WZ + 0.75; z < WZ; z += 1.5) {
+    B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, -WX + 0.06, WAINSCOT / 2, z, C.woodDark);
+    B.box('matte', 0.04, WAINSCOT - 0.2, 0.06, WX - 0.06, WAINSCOT / 2, z, C.woodDark);
   }
 
   // Ahşap lambri üstü yatay çini kuşak (4 duvar tek birleşik mesh = 1 çizim çağrısı)
   {
     const bandH = 0.42;
     const bandY = WAINSCOT + 0.04 + bandH / 2;
-    const bandRepU = 21;
-    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, 0, bandY, -W + 0.012, 0xffffff, 0, 0, 0, bandRepU, 1);
-    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, 0, bandY, W - 0.012, 0xffffff, 0, Math.PI, 0, bandRepU, 1);
-    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, -W + 0.012, bandY, 0, 0xffffff, 0, Math.PI / 2, 0, bandRepU, 1);
-    wallBatchAll.planeUV('ciniKusak', W * 2, bandH, W - 0.012, bandY, 0, 0xffffff, 0, -Math.PI / 2, 0, bandRepU, 1);
+    const bandRepUX = 21;
+    const bandRepUZ = Math.round((21 * WZ) / WX);
+    wallBatchAll.planeUV('ciniKusak', WX * 2, bandH, 0, bandY, -WZ + 0.012, 0xffffff, 0, 0, 0, bandRepUX, 1);
+    wallBatchAll.planeUV('ciniKusak', WX * 2, bandH, 0, bandY, WZ - 0.012, 0xffffff, 0, Math.PI, 0, bandRepUX, 1);
+    wallBatchAll.planeUV('ciniKusak', WZ * 2, bandH, -WX + 0.012, bandY, 0, 0xffffff, 0, Math.PI / 2, 0, bandRepUZ, 1);
+    wallBatchAll.planeUV('ciniKusak', WZ * 2, bandH, WX - 0.012, bandY, 0, 0xffffff, 0, -Math.PI / 2, 0, bandRepUZ, 1);
   }
 
   // Duvar aplikleri (pirinç kol + sıcak küre); ışık maliyeti yok, yalnız emissive
@@ -519,29 +529,32 @@ export function buildWorld(scene) {
     batch.add('metal', cylGeo(0.02, 0.02, 0.24, 6), C.brass, x + nx * 0.12, y, z + nz * 0.12, nz ? Math.PI / 2 : 0, 0, nx ? Math.PI / 2 : 0);
     batch.add('glow', sphereGeo(0.11, 10, 8), C.lampGlow, x + nx * 0.26, y + 0.06, z + nz * 0.26);
   }
-  for (const x of [-14, -9.5, 9.5, 14]) sconce(wallBatch.north, x, -W + 0.04, 0, 1);
-  for (const x of [-13, -7, 7, 13]) sconce(wallBatch.south, x, W - 0.04, 0, -1);
-  for (const z of [-15, -6, 4, 14]) sconce(wallBatch.west, -W + 0.04, z, 1, 0);
-  for (const z of [-15.5, -7.5, 1.5, 10.5]) sconce(wallBatch.east, W - 0.04, z, -1, 0);
+  for (const x of [-14, -9.5, 9.5, 14]) sconce(wallBatch.north, x, -WZ + 0.04, 0, 1);
+  for (const x of [-13, -7, 7, 13]) sconce(wallBatch.south, x, WZ - 0.04, 0, -1);
+  for (const z of [-10.8, -3.6, 3.6, 10.8]) sconce(wallBatch.west, -WX + 0.04, z, 1, 0);
+  for (const z of [-10.5, -3.5, 4.5, 10.5]) sconce(wallBatch.east, WX - 0.04, z, -1, 0);
 
-  // --- Bölge sınırı: kolon + lento + alçak korkuluk (kamerayı kapatmaz) ---
-  const colZ = [];
-  for (const [z1, z2] of RAIL_SEGMENTS_Z) {
-    if (z1 > -W) colZ.push(z1 + 0.25);
-    if (z2 < W) colZ.push(z2 - 0.25);
-  }
-  for (const sx of [-ZONE_EDGE_X, ZONE_EDGE_X]) {
+  // --- Bölge sınırı: kolon + lento + alçak korkuluk (kamerayı kapatmaz; taraf başına ayrı) ---
+  for (const [sx, segments] of [
+    [-ZONE_EDGE_X, RAIL_SEGMENTS_Z.west],
+    [ZONE_EDGE_X, RAIL_SEGMENTS_Z.east],
+  ]) {
+    const colZ = [];
+    for (const [z1, z2] of segments) {
+      if (z1 > -WZ) colZ.push(z1 + 0.25);
+      if (z2 < WZ) colZ.push(z2 - 0.25);
+    }
     for (const z of colZ) {
       B.box('matte', 0.62, 0.22, 0.62, sx, 0.11, z, C.woodDark);
       B.box('matte', 0.44, 3.4, 0.44, sx, 1.9, z, C.woodMed);
       B.box('matte', 0.6, 0.2, 0.6, sx, 3.6, z, C.woodDark);
     }
-    // Açıklıkların üstünde lento + köşe destekleri ("kemer")
-    for (const [za, zb] of [
-      [-14.25, -7.75],
-      [2.75, 9.25],
-    ]) {
+    // Ardışık korkuluk parçaları arasındaki açıklıkların üstünde lento + köşe destekleri ("kemer")
+    for (let si = 0; si + 1 < segments.length; si++) {
+      const za = segments[si][1];
+      const zb = segments[si + 1][0];
       const len = zb - za;
+      if (len <= 0.5) continue;
       B.box('matte', 0.4, 0.34, len, sx, 3.55, (za + zb) / 2, C.woodDark);
       B.add('matte', boxGeo(0.18, 0.9, 0.18), C.woodDark, sx, 3.12, za + 0.62, -0.75, 0, 0);
       B.add('matte', boxGeo(0.18, 0.9, 0.18), C.woodDark, sx, 3.12, zb - 0.62, 0.75, 0, 0);
@@ -553,7 +566,7 @@ export function buildWorld(scene) {
       }
     }
     // Korkuluk: üst/alt küpeşte + babalar
-    for (const [z1, z2] of RAIL_SEGMENTS_Z) {
+    for (const [z1, z2] of segments) {
       const len = z2 - z1;
       const zc = (z1 + z2) / 2;
       B.box('gloss', 0.18, 0.08, len, sx, 0.95, zc, C.woodDark);
@@ -680,7 +693,7 @@ export function buildWorld(scene) {
       roughness: 0.35,
     })
   );
-  ciniMesh.position.set(ctr.x, WAINSCOT + 0.04 + 0.51, -W + 0.022);
+  ciniMesh.position.set(ctr.x, WAINSCOT + 0.04 + 0.51, -WZ + 0.022);
   ciniMesh.receiveShadow = true;
   wallGroups.north.add(ciniMesh);
   addCounterPortrait(wallGroups.north);
@@ -689,38 +702,38 @@ export function buildWorld(scene) {
   for (const side of [-1, 1]) {
     const sx = ctr.x + side * 1.75;
     for (const y of [2.45, 3.15]) {
-      NB.box('matte', 0.9, 0.05, 0.28, sx, y, -W + 0.14, C.woodDark);
-      NB.box('metal', 0.03, 0.14, 0.2, sx - 0.38, y - 0.08, -W + 0.1, C.brass);
-      NB.box('metal', 0.03, 0.14, 0.2, sx + 0.38, y - 0.08, -W + 0.1, C.brass);
+      NB.box('matte', 0.9, 0.05, 0.28, sx, y, -WZ + 0.14, C.woodDark);
+      NB.box('metal', 0.03, 0.14, 0.2, sx - 0.38, y - 0.08, -WZ + 0.1, C.brass);
+      NB.box('metal', 0.03, 0.14, 0.2, sx + 0.38, y - 0.08, -WZ + 0.1, C.brass);
       for (let k = -1; k <= 1; k++) {
         const color = [0xb5402a, 0xd9a441, 0x6c8f3a][(k + 1 + (y > 3 ? 1 : 0)) % 3];
-        NB.cyl('gloss', 0.07, 0.07, 0.2, 8, sx + k * 0.26, y + 0.125, -W + 0.15, color);
-        NB.cyl('gloss', 0.075, 0.075, 0.03, 8, sx + k * 0.26, y + 0.24, -W + 0.15, C.woodLight);
+        NB.cyl('gloss', 0.07, 0.07, 0.2, 8, sx + k * 0.26, y + 0.125, -WZ + 0.15, color);
+        NB.cyl('gloss', 0.075, 0.075, 0.03, 8, sx + k * 0.26, y + 0.24, -WZ + 0.15, C.woodLight);
       }
     }
   }
 
   // TV yeri: çerçeve + boş ekran + ses çubuğu (ileride ortak YouTube TV'si)
-  NB.box('gloss', TV_SPOT.width + 0.16, TV_SPOT.height + 0.16, 0.1, TV_SPOT.x, TV_SPOT.y, -W + 0.05, C.black);
-  NB.box('gloss', TV_SPOT.width * 0.55, 0.1, 0.12, TV_SPOT.x, TV_SPOT.y - TV_SPOT.height / 2 - 0.16, -W + 0.07, C.iron);
+  NB.box('gloss', TV_SPOT.width + 0.16, TV_SPOT.height + 0.16, 0.1, TV_SPOT.x, TV_SPOT.y, -WZ + 0.05, C.black);
+  NB.box('gloss', TV_SPOT.width * 0.55, 0.1, 0.12, TV_SPOT.x, TV_SPOT.y - TV_SPOT.height / 2 - 0.16, -WZ + 0.07, C.iron);
   const tvScreen = makeTvScreen(TV_SPOT.width, TV_SPOT.height);
-  tvScreen.position.set(TV_SPOT.x, TV_SPOT.y, -W + 0.105);
+  tvScreen.position.set(TV_SPOT.x, TV_SPOT.y, -WZ + 0.105);
   wallGroups.north.add(tvScreen);
 
   // TV'nin simetriği: duvar saati + Boğaz/Galata çerçeveli tabloları + çay ocağı yanında dikey afiş
-  NB.add('gloss', cylGeo(0.36, 0.36, 0.06, 20), C.woodDark, -6.6, 3.55, -W + 0.04, Math.PI / 2, 0, 0);
-  NB.add('matte', cylGeo(0.31, 0.31, 0.02, 20), C.cream, -6.6, 3.55, -W + 0.08, Math.PI / 2, 0, 0);
-  NB.box('matte', 0.03, 0.22, 0.01, -6.6, 3.63, -W + 0.095, C.black);
-  NB.add('matte', boxGeo(0.03, 0.16, 0.01), C.black, -6.55, 3.52, -W + 0.095, 0, 0, 1.0);
+  NB.add('gloss', cylGeo(0.36, 0.36, 0.06, 20), C.woodDark, -6.6, 3.55, -WZ + 0.04, Math.PI / 2, 0, 0);
+  NB.add('matte', cylGeo(0.31, 0.31, 0.02, 20), C.cream, -6.6, 3.55, -WZ + 0.08, Math.PI / 2, 0, 0);
+  NB.box('matte', 0.03, 0.22, 0.01, -6.6, 3.63, -WZ + 0.095, C.black);
+  NB.add('matte', boxGeo(0.03, 0.16, 0.01), C.black, -6.55, 3.52, -WZ + 0.095, 0, 0, 1.0);
   for (const [assetName, fx, fy, fw, fh, fallbackColor, brassTrim] of [
     ['tablo_bogaz', -7.65, 2.35, 1.6, 0.9, 0x6d7b5a, true],
     ['tablo_galata', -5.55, 2.35, 1.6, 0.9, 0x45607a, true],
     ['afis_cay', -3.45, 2.45, 0.9, 1.35, 0xd8bd97, false],
   ]) {
     const pad = brassTrim ? 0.14 : 0.08;
-    NB.box('gloss', fw + pad, fh + pad, 0.045, fx, fy, -W + 0.03, C.woodDark);
+    NB.box('gloss', fw + pad, fh + pad, 0.045, fx, fy, -WZ + 0.03, C.woodDark);
     if (brassTrim) {
-      NB.box('metal', fw + 0.04, fh + 0.04, 0.05, fx, fy, -W + 0.034, C.brass);
+      NB.box('metal', fw + 0.04, fh + 0.04, 0.05, fx, fy, -WZ + 0.034, C.brass);
     }
     const tex = sceneTexture(assetName, {
       wrapS: THREE.ClampToEdgeWrapping,
@@ -737,7 +750,7 @@ export function buildWorld(scene) {
         roughness: brassTrim ? 0.65 : 0.72,
       })
     );
-    artMesh.position.set(fx, fy, -W + 0.062);
+    artMesh.position.set(fx, fy, -WZ + 0.062);
     wallGroups.north.add(artMesh);
   }
 
@@ -766,9 +779,9 @@ export function buildWorld(scene) {
     B.pop();
     // ıstaka askısı (batı duvarı, lambri üstü)
     const WB = wallBatch.west;
-    WB.box('matte', 0.08, 0.12, 1.4, -W + 0.04, 1.35, -14.6, C.woodDark);
-    WB.box('matte', 0.08, 0.12, 1.4, -W + 0.04, 2.65, -14.6, C.woodDark);
-    for (let i = 0; i < 4; i++) WB.cyl('gloss', 0.016, 0.026, 1.45, 6, -W + 0.1, 2.0, -15.1 + i * 0.32, C.woodLight);
+    WB.box('matte', 0.08, 0.12, 1.4, -WX + 0.04, 1.35, -9.0, C.woodDark);
+    WB.box('matte', 0.08, 0.12, 1.4, -WX + 0.04, 2.65, -9.0, C.woodDark);
+    for (let i = 0; i < 4; i++) WB.cyl('gloss', 0.016, 0.026, 1.45, 6, -WX + 0.1, 2.0, -9.5 + i * 0.32, C.woodLight);
   }
 
   // Poker (doğu-kuzey): sekizgen masa
@@ -825,10 +838,10 @@ export function buildWorld(scene) {
 
   // Bölge tabelaları (neon havası)
   for (const [text, group, x, z, ry] of [
-    ['BİLARDO', wallGroups.west, -W + 0.03, -10.5, Math.PI / 2],
-    ['POKER', wallGroups.east, W - 0.03, -12.0, -Math.PI / 2],
-    ['BLACKJACK', wallGroups.east, W - 0.03, -3.0, -Math.PI / 2],
-    ['RULET', wallGroups.east, W - 0.03, 6.0, -Math.PI / 2],
+    ['BİLARDO', wallGroups.west, -WX + 0.03, GAME_ZONES.bilardo.z, Math.PI / 2],
+    ['POKER', wallGroups.west, -WX + 0.03, GAME_ZONES.poker.z, Math.PI / 2],
+    ['BLACKJACK', wallGroups.east, WX - 0.03, GAME_ZONES.blackjack.z, -Math.PI / 2],
+    ['RULET', wallGroups.east, WX - 0.03, GAME_ZONES.rulet.z, -Math.PI / 2],
   ]) {
     const s = makeTextSign(text);
     s.position.set(x, 3.3, z);
@@ -836,7 +849,7 @@ export function buildWorld(scene) {
     group.add(s);
   }
 
-  // --- Lounge (batı-güney): divan, yan masalar, atari dolabı, dart ---
+  // --- Lounge (batı-güney): divan, tavla masaları, atari dolabı, dart ---
   {
     B.push(-16.85, 0, 8.65);
     B.box('matte', 0.8, 0.36, 3.4, 0, 0.18, 0, C.woodDark);
@@ -864,7 +877,7 @@ export function buildWorld(scene) {
     }
 
     // Atari dolabı (doğuya bakar)
-    const ar = DECOR_CIRCLES[4];
+    const ar = ATARI_SPOT;
     B.push(ar.x, 0, ar.z, Math.PI / 2);
     B.box('gloss', 0.8, 1.75, 0.75, 0, 0.875, 0, 0x3a1f5c);
     B.box('gloss', 0.84, 0.08, 0.5, 0, 1.0, 0.45, C.black);
@@ -882,7 +895,7 @@ export function buildWorld(scene) {
       [0.14, 0x2a7a3c, 0.065],
       [0.05, 0xb8322a, 0.08],
     ]) {
-      wallBatch.west.add('matte', cylGeo(r, r, 0.02, 16), col, -W + off, 1.75, 1.0, 0, 0, Math.PI / 2);
+      wallBatch.west.add('matte', cylGeo(r, r, 0.02, 16), col, -WX + off, 1.75, 1.0, 0, 0, Math.PI / 2);
     }
   }
 
@@ -899,14 +912,14 @@ export function buildWorld(scene) {
     for (const lx of [-0.9, 0.9]) for (const lz of [-0.34, 0.34]) B.box('metal', 0.06, 0.06, 0.06, lx, 0.02, lz, C.brass);
     B.pop();
   }
-  B.push(TV_SPOT.x, 0, -15.3);
+  B.push(TV_TABLE.x, 0, TV_TABLE.z);
   B.box('gloss', 1.3, 0.06, 0.6, 0, 0.42, 0, C.woodLight);
   for (const lx of [-0.55, 0.55]) for (const lz of [-0.22, 0.22]) B.box('matte', 0.05, 0.4, 0.05, lx, 0.2, lz, C.woodDark);
   B.cyl('metal', 0.16, 0.16, 0.02, 12, 0.3, 0.46, 0, C.brass); // çay tepsisi
   B.pop();
 
   // Saksılar (köşeler + giriş)
-  for (const p of DECOR_CIRCLES.slice(0, 4)) {
+  for (const p of PLANTER_SPOTS) {
     B.cyl('matte', 0.32, 0.24, 0.55, 10, p.x, 0.275, p.z, C.terracotta);
     B.add('matte', sphereGeo(0.42, 8, 6), C.leaf, p.x, 0.95, p.z, 0, 0, 0, 1, 1.15, 1);
     B.add('matte', coneGeo(0.26, 0.9, 7), C.leaf2, p.x + 0.08, 1.35, p.z - 0.05);
@@ -915,13 +928,13 @@ export function buildWorld(scene) {
   // Güney duvarı: giriş kapısı (çift kanat) + tabela
   {
     const SB = wallBatch.south;
-    SB.box('matte', 2.5, 2.8, 0.06, 0, 1.41, W - 0.03, C.woodDark);
-    SB.box('gloss', 1.0, 2.5, 0.05, -0.52, 1.27, W - 0.08, C.woodRed);
-    SB.box('gloss', 1.0, 2.5, 0.05, 0.52, 1.27, W - 0.08, C.woodRed);
-    SB.add('metal', sphereGeo(0.05, 8, 6), C.brass, -0.12, 1.2, W - 0.13);
-    SB.add('metal', sphereGeo(0.05, 8, 6), C.brass, 0.12, 1.2, W - 0.13);
+    SB.box('matte', 2.5, 2.8, 0.06, 0, 1.41, WZ - 0.03, C.woodDark);
+    SB.box('gloss', 1.0, 2.5, 0.05, -0.52, 1.27, WZ - 0.08, C.woodRed);
+    SB.box('gloss', 1.0, 2.5, 0.05, 0.52, 1.27, WZ - 0.08, C.woodRed);
+    SB.add('metal', sphereGeo(0.05, 8, 6), C.brass, -0.12, 1.2, WZ - 0.13);
+    SB.add('metal', sphereGeo(0.05, 8, 6), C.brass, 0.12, 1.2, WZ - 0.13);
     const s = makeTextSign('KAHVEHANE', { w: 2.4, h: 0.5 });
-    s.position.set(0, 3.25, W - 0.03);
+    s.position.set(0, 3.25, WZ - 0.03);
     s.rotation.y = Math.PI;
     wallGroups.south.add(s);
   }
