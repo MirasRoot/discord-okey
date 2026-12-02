@@ -431,6 +431,7 @@ const keys = new Set();
 let camYaw = 0;
 let camPitch = 0.48;
 let camDistance = 8.4;
+const CEILING_DECOR_HIDE_Y = 4.25; // tavan y=4.4 (WALL_HEIGHT); sarkan tavan öğeleri bu kamera yüksekliğinin üstünde gizli
 let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
@@ -2112,6 +2113,9 @@ function animate(now) {
 
   updateCamera(me, dt);
   camera.updateMatrixWorld();
+  // Kamera tavana yaklaşınca/üstüne çıkınca vantilatör, avize ve hoparlör gizlenir; görünürken vantilatörler döner
+  world.setCeilingVisible(camera.position.y < CEILING_DECOR_HIDE_Y);
+  world.update(dt);
   updateLocalAvatarVisibility(me);
   updateInteractions(me);
 

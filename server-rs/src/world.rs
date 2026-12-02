@@ -260,7 +260,7 @@ const fn sbox(x: f64, z: f64, half_w: f64, half_d: f64) -> StaticBox {
     }
 }
 
-const OTHER_STATIC_BOXES: [StaticBox; 10] = [
+const OTHER_STATIC_BOXES: [StaticBox; 15] = [
     sbox(0.0, -11.3, 2.4, 0.75),    // semaver tezgâhı (kuzey duvarı)
     sbox(-13.5, -7.0, 0.85, 1.45),  // bilardo yuvası
     sbox(-13.5, 6.0, 1.15, 1.15),   // poker yuvası
@@ -271,6 +271,11 @@ const OTHER_STATIC_BOXES: [StaticBox; 10] = [
     sbox(-9.5, 10.0, 0.25, 2.0),
     sbox(9.5, 1.0, 0.25, 2.0),      // doğu korkulukları (x = +9.5; kuzey parçası yok)
     sbox(9.5, 10.0, 0.25, 2.0),
+    sbox(13.0, -10.2, 0.45, 0.45),  // Emmi köşesi yuvarlak masalar (sedir önü)
+    sbox(15.3, -10.2, 0.45, 0.45),
+    sbox(16.0, -6.6, 0.4, 0.7),     // Emmi köşesi siyah cam masa
+    sbox(10.1, -8.6, 0.2, 0.2),     // Emmi köşesi tabureler
+    sbox(10.4, -9.6, 0.2, 0.2),
 ];
 
 /// Kilit dışında gönderilecek hazır mesaj ve alıcı kanalları

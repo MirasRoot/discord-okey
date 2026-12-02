@@ -144,7 +144,7 @@ export const RAILS = [
 ];
 
 // TV yeri (kuzey duvarı, çay ocağının doğusu): ortak YouTube TV'si
-export const TV_SPOT = { x: 6.6, y: 2.6, width: 4.2, height: 2.36 };
+export const TV_SPOT = { x: 6.6, y: 2.65, width: 5.0, height: 2.8125 }; // 16:9, çerçeve x 4.0–9.2
 
 // TV karşısındaki iki kanepe (merkez + yön: TV'ye dönük). Oturma yerleri LOUNGE_SEATS 3-6.
 export const TV_SOFAS = [
@@ -183,6 +183,18 @@ export const PLANTER_SPOTS = [
 ];
 export const ATARI_SPOT = { x: -16.6, z: -1.5, r: 0.55 };
 
+// KD "Emmi köşesi" mobilyası (referans fotoğraf kesiti; sedir LOUNGE_SEATS 0-2 ile hizalı).
+// Sedirin kendisi çarpışma kutusu almaz: koltuk noktaları sedirin üstünde ve kutu dışında kalmalı (world.rs testi).
+export const EMMI_ROUND_TABLES = [
+  { x: 13.0, z: -10.2, r: 0.45 },
+  { x: 15.3, z: -10.2, r: 0.45 },
+];
+export const EMMI_GLASS_TABLE = { x: 16.0, z: -6.6, halfW: 0.4, halfD: 0.7 };
+export const EMMI_STOOLS = [
+  { x: 10.1, z: -8.6, half: 0.2 },
+  { x: 10.4, z: -9.6, half: 0.2 },
+];
+
 // Küçük dekor engelleri (saksılar, atari dolabı, divan, TV sehpası ve kanepeler) — yalnız istemci
 export const DECOR_CIRCLES = [
   ...PLANTER_SPOTS,
@@ -200,6 +212,10 @@ export const BOX_COLLIDERS = [
   { x: SEMAVER_COUNTER.x, z: SEMAVER_COUNTER.z, halfW: 2.4, halfD: 0.75 },
   ...Object.values(GAME_ZONES).map(({ x, z, halfW, halfD }) => ({ x, z, halfW, halfD })),
   ...RAILS,
+  // Emmi köşesi (server-rs/src/world.rs OTHER_STATIC_BOXES sonundaki 5 kutu)
+  ...EMMI_ROUND_TABLES.map(({ x, z, r }) => ({ x, z, halfW: r, halfD: r })),
+  { ...EMMI_GLASS_TABLE },
+  ...EMMI_STOOLS.map(({ x, z, half }) => ({ x, z, halfW: half, halfD: half })),
 ];
 
 // Dairesel çarpışma engelleri (yan masalar + dekor)
