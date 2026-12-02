@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
 use std::time::{Duration, Instant};
 
@@ -110,6 +111,14 @@ pub struct BjTickOutcome {
     pub kaldirilanlar: Vec<(usize, String)>,
 }
 
+/// El ortasında kalkan koltuğun el bitene kadar korunan kimlik ve ad bilgisi.
+#[derive(Debug, Clone)]
+struct AyrilanKoltuk {
+    id: String,
+    ad: String,
+    sunucudan_ayrildi: bool,
+}
+
 /// Tek masa, 5 koltuklu sunucu Blackjack oturumu.
 pub struct BlackjackSession {
     pub masa: Masa,
@@ -128,6 +137,13 @@ pub struct BlackjackSession {
     odeme_ozeti: Option<SonElOzeti>,
     /// Ödeme gösterimindeki sonuçların hangi oyuncuya ait olduğunu eşler.
     odeme_oyuncu_idleri: [Option<String>; KOLTUK_SAYISI],
+    /// El ortasında kalkan (`kalkacak`) koltukların el bitene kadar korunan bilgileri.
+    ayrilan_koltuklar: [Option<AyrilanKoltuk>; KOLTUK_SAYISI],
+    /// Ödeme gösterimi süresince el ortasında kalkmış koltukların bilgileri.
+    odeme_ayrilan_koltuklar: [Option<AyrilanKoltuk>; KOLTUK_SAYISI],
+    /// Oyuncunun bağlantı oturumu boyunca korunan fiş bakiyesi (`player_id -> fiş`).
+    /// Oyuncu sunucudan tamamen ayrılınca (`oyuncu_ayrildi`) silinir.
+    oyuncu_fisleri: HashMap<String, u64>,
 }
 
 impl BlackjackSession {
@@ -153,6 +169,9 @@ impl BlackjackSession {
             odeme_bitis: None,
             odeme_ozeti: None,
             odeme_oyuncu_idleri: std::array::from_fn(|_| None),
+            ayrilan_koltuklar: std::array::from_fn(|_| None),
+            odeme_ayrilan_koltuklar: std::array::from_fn(|_| None),
+            oyuncu_fisleri: HashMap::new(),
         }
     }
 
@@ -175,6 +194,9 @@ impl BlackjackSession {
             odeme_bitis: None,
             odeme_ozeti: None,
             odeme_oyuncu_idleri: std::array::from_fn(|_| None),
+            ayrilan_koltuklar: std::array::from_fn(|_| None),
+            odeme_ayrilan_koltuklar: std::array::from_fn(|_| None),
+            oyuncu_fisleri: HashMap::new(),
         }
     }
 
@@ -218,6 +240,7 @@ impl BlackjackSession {
     }
 
     /// Oyuncuyu belirtilen koltuğa oturtur. El ortasında oturursa bir sonraki bahis aşamasında katılır.
+    /// Oyuncunun bu bağlantı oturumunda kayıtlı fişi varsa onunla, yoksa başlangıç fişiyle (1000) oturur.
     pub fn otur(
         &mut self,
         koltuk: usize,
@@ -230,9 +253,17 @@ impl BlackjackSession {
         if self.oyuncu_idleri[koltuk].is_some() {
             return Err(BjHata::KoltukDolu(koltuk));
         }
-        self.masa.otur(koltuk)?;
+        let fis = self
+            .oyuncu_fisleri
+            .get(&player_id)
+            .copied()
+            .unwrap_or_else(|| self.masa.ayarlar().baslangic_fis);
+        self.masa.otur_fisle(koltuk, fis)?;
+        self.oyuncu_fisleri.insert(player_id.clone(), fis);
         self.oyuncu_idleri[koltuk] = Some(player_id);
         self.oyuncu_adlari[koltuk] = Some(player_name);
+        self.ayrilan_koltuklar[koltuk] = None;
+        self.odeme_ayrilan_koltuklar[koltuk] = None;
         self.kopma_zamani[koltuk] = None;
         self.dusmus[koltuk] = false;
         Ok(())
@@ -254,11 +285,40 @@ impl BlackjackSession {
         let prev_asama = self.masa.asama();
         let prev_sira = self.masa.sira();
 
+        // Bahis aşamasında (dağıtım öncesi) konulan bahis kalkınca iade edilir; aktif elde bahis oyunda kalır.
+        let (kayit_fisi, aktif_elde) = match self.masa.gorunum(None).koltuklar[koltuk].as_ref() {
+            Some(k) => {
+                let fis = if prev_asama == Asama::Bahis && k.eller.is_empty() {
+                    k.fis.saturating_add(k.bahis)
+                } else {
+                    k.fis
+                };
+                (Some(fis), !k.eller.is_empty())
+            }
+            None => (None, false),
+        };
+
         self.masa.kalk(koltuk)?;
-        self.oyuncu_idleri[koltuk] = None;
-        self.oyuncu_adlari[koltuk] = None;
+        let pid = self.oyuncu_idleri[koltuk].take();
+        let ad = self.oyuncu_adlari[koltuk].take();
         self.kopma_zamani[koltuk] = None;
         self.dusmus[koltuk] = false;
+
+        if let (Some(pid_ref), Some(fis)) = (pid.as_ref(), kayit_fisi) {
+            self.oyuncu_fisleri.insert(pid_ref.clone(), fis);
+        }
+
+        if aktif_elde {
+            if let (Some(id), Some(ad)) = (pid, ad) {
+                self.ayrilan_koltuklar[koltuk] = Some(AyrilanKoltuk {
+                    id,
+                    ad,
+                    sunucudan_ayrildi: false,
+                });
+            }
+        } else {
+            self.ayrilan_koltuklar[koltuk] = None;
+        }
 
         if self.odeme_bitis.is_none() {
             if prev_asama == Asama::Bahis && !self.herhangi_bahis_var() {
@@ -267,6 +327,24 @@ impl BlackjackSession {
             self.kopuk_siralari_ilerlet(prev_asama, prev_sira, false, rng, now);
         }
         Ok(())
+    }
+
+    /// Oyuncu sunucudan tamamen ayrıldığında (`World::remove_player`) fiş kaydını siler.
+    pub fn oyuncu_ayrildi(&mut self, player_id: &str) {
+        self.oyuncu_fisleri.remove(player_id);
+        for slot in &mut self.ayrilan_koltuklar {
+            if let Some(ak) = slot.as_mut() {
+                if ak.id == player_id {
+                    ak.sunucudan_ayrildi = true;
+                }
+            }
+        }
+    }
+
+    /// Oyuncunun kayıtlı oturum fişini döndürür (henüz oturmadıysa veya ayrıldıysa `None`).
+    #[allow(dead_code)]
+    pub fn kayitli_fis(&self, player_id: &str) -> Option<u64> {
+        self.oyuncu_fisleri.get(player_id).copied()
     }
 
     /// Oyuncu kimliğine göre masadan kaldırır; koltukta değilse `None` döner.
@@ -340,7 +418,11 @@ impl BlackjackSession {
 
     /// Fişi `min_bahis` altına düşmüş ve aktif eli/bahsi olmayan oyuncunun fişini 1000'e doldurur.
     pub fn yeniden_doldur(&mut self, koltuk: usize) -> Result<u64, BjHata> {
-        self.masa.yeniden_doldur(koltuk)
+        let yeni_fis = self.masa.yeniden_doldur(koltuk)?;
+        if let Some(pid) = self.oyuncu_idleri.get(koltuk).and_then(|s| s.as_ref()) {
+            self.oyuncu_fisleri.insert(pid.clone(), yeni_fis);
+        }
+        Ok(yeni_fis)
     }
 
     /// Oyuncu koptuğunda koltuğunu korur; sırası kendisindeyse otomatik "dur" / sigorta=false uygular.
@@ -417,6 +499,7 @@ impl BlackjackSession {
                 self.odeme_bitis = None;
                 self.odeme_ozeti = None;
                 self.odeme_oyuncu_idleri = std::array::from_fn(|_| None);
+                self.odeme_ayrilan_koltuklar = std::array::from_fn(|_| None);
                 durum_degisti = true;
             }
             return BjTickOutcome {
@@ -496,11 +579,39 @@ impl BlackjackSession {
     }
 
     fn odeme_baslat(&mut self, ozet: SonElOzeti, now: Instant) {
+        // El ödemesi sonrası güncel fiş bakiyelerini oturum haritasına yansıt (sunucudan ayrılmış olanlar hariç).
+        for ks in &ozet.sonuclar {
+            if let Some(pid) = self.oyuncu_idleri[ks.koltuk].clone() {
+                self.oyuncu_fisleri.insert(pid, ks.son_fis);
+            } else if let Some((ak_id, sunucudan_ayrildi)) = self.ayrilan_koltuklar[ks.koltuk]
+                .as_ref()
+                .map(|ak| (ak.id.clone(), ak.sunucudan_ayrildi))
+            {
+                if !sunucudan_ayrildi {
+                    if let Some(yeni_koltuk) = self.seat_of(&ak_id) {
+                        let yeni_fis = self
+                            .masa
+                            .fis_ekle(yeni_koltuk, ks.toplam_odeme)
+                            .unwrap_or(ks.son_fis);
+                        self.oyuncu_fisleri.insert(ak_id, yeni_fis);
+                    } else {
+                        self.oyuncu_fisleri.insert(ak_id, ks.son_fis);
+                    }
+                }
+            }
+        }
+
         self.bahis_bitis = None;
         self.sira_bitis = None;
         self.odeme_bitis = Some(now + self.timing.odeme_bekleme);
+        self.odeme_oyuncu_idleri = std::array::from_fn(|i| {
+            self.oyuncu_idleri[i]
+                .clone()
+                .or_else(|| self.ayrilan_koltuklar[i].as_ref().map(|a| a.id.clone()))
+        });
+        self.odeme_ayrilan_koltuklar =
+            std::mem::replace(&mut self.ayrilan_koltuklar, std::array::from_fn(|_| None));
         self.odeme_ozeti = Some(ozet);
-        self.odeme_oyuncu_idleri = self.oyuncu_idleri.clone();
     }
 
     /// Kopmuş oyuncuların sırasını otomatik ilerletir (`Sigorta` -> `false`, `OyuncuSirasi` -> `Dur`),
@@ -622,16 +733,58 @@ impl BlackjackSession {
                 toplam: Some(ozet.krupiye_deger.toplam),
             };
             let koltuklar = std::array::from_fn(|i| {
-                let id = self.oyuncu_idleri[i].as_ref()?;
-                let ad = self.oyuncu_adlari[i].as_ref()?;
-                let fis = g.koltuklar[i].as_ref().map(|k| k.fis).unwrap_or(0);
-                let eslesen_sonuc = if self.odeme_oyuncu_idleri[i].as_deref() == Some(id.as_str()) {
-                    ozet.sonuclar.iter().find(|s| s.koltuk == i)
-                } else {
-                    None
-                };
+                if let (Some(id), Some(ad)) =
+                    (self.oyuncu_idleri[i].as_ref(), self.oyuncu_adlari[i].as_ref())
+                {
+                    let fis = g.koltuklar[i].as_ref().map(|k| k.fis).unwrap_or(0);
+                    let eslesen_sonuc = if self.odeme_oyuncu_idleri[i].as_deref() == Some(id.as_str()) {
+                        ozet.sonuclar.iter().find(|s| s.koltuk == i)
+                    } else {
+                        None
+                    };
 
-                if let Some(ks) = eslesen_sonuc {
+                    if let Some(ks) = eslesen_sonuc {
+                        let eller = ks
+                            .eller
+                            .iter()
+                            .map(|el_s| BjElDto {
+                                kartlar: el_s.kartlar.clone(),
+                                toplam: el_s.deger.toplam,
+                                yumusak: el_s.deger.yumusak,
+                                durum: el_sonuc_durumu_str(el_s),
+                                bahis: el_s.bahis,
+                            })
+                            .collect();
+                        let bahis = ks.taban_bahis;
+                        let sigorta = if ks.sigorta_bahsi > 0 {
+                            Some(ks.sigorta_bahsi)
+                        } else {
+                            None
+                        };
+                        Some(BjKoltukDto {
+                            id: id.clone(),
+                            ad: ad.clone(),
+                            fis,
+                            bahis,
+                            sigorta,
+                            eller,
+                            son_net: Some(ks.net_kazanc),
+                            ayrildi: false,
+                        })
+                    } else {
+                        Some(BjKoltukDto {
+                            id: id.clone(),
+                            ad: ad.clone(),
+                            fis,
+                            bahis: 0,
+                            sigorta: None,
+                            eller: Vec::new(),
+                            son_net: None,
+                            ayrildi: false,
+                        })
+                    }
+                } else if let Some(ak) = self.odeme_ayrilan_koltuklar[i].as_ref() {
+                    let ks = ozet.sonuclar.iter().find(|s| s.koltuk == i)?;
                     let eller = ks
                         .eller
                         .iter()
@@ -643,31 +796,23 @@ impl BlackjackSession {
                             bahis: el_s.bahis,
                         })
                         .collect();
-                    let bahis = ks.eller.first().map(|e| e.bahis).unwrap_or(0);
                     let sigorta = if ks.sigorta_bahsi > 0 {
                         Some(ks.sigorta_bahsi)
                     } else {
                         None
                     };
                     Some(BjKoltukDto {
-                        id: id.clone(),
-                        ad: ad.clone(),
-                        fis,
-                        bahis,
+                        id: ak.id.clone(),
+                        ad: ak.ad.clone(),
+                        fis: ks.son_fis,
+                        bahis: ks.taban_bahis,
                         sigorta,
                         eller,
                         son_net: Some(ks.net_kazanc),
+                        ayrildi: true,
                     })
                 } else {
-                    Some(BjKoltukDto {
-                        id: id.clone(),
-                        ad: ad.clone(),
-                        fis,
-                        bahis: 0,
-                        sigorta: None,
-                        eller: Vec::new(),
-                        son_net: None,
-                    })
+                    None
                 }
             });
 
@@ -722,8 +867,16 @@ impl BlackjackSession {
 
         let koltuklar = std::array::from_fn(|i| {
             let kg = g.koltuklar[i].as_ref()?;
-            let id = self.oyuncu_idleri[i].as_ref()?;
-            let ad = self.oyuncu_adlari[i].as_ref()?;
+            let (id, ad, ayrildi) = if let (Some(id), Some(ad)) =
+                (self.oyuncu_idleri[i].as_ref(), self.oyuncu_adlari[i].as_ref())
+            {
+                (id, ad, kg.ayrildi)
+            } else if kg.ayrildi {
+                let ak = self.ayrilan_koltuklar[i].as_ref()?;
+                (&ak.id, &ak.ad, true)
+            } else {
+                return None;
+            };
             let sigorta = match kg.sigorta_karari {
                 None => None,
                 Some(false) => Some(0),
@@ -748,6 +901,7 @@ impl BlackjackSession {
                 sigorta,
                 eller,
                 son_net: None,
+                ayrildi,
             })
         });
 
@@ -818,6 +972,7 @@ pub fn bj_hata_kodu_ve_mesaji(err: &BjHata) -> (&'static str, String) {
     match err {
         BjHata::GecersizKoltuk(_) => ("gecersiz_koltuk", "Geçersiz koltuk numarası.".to_owned()),
         BjHata::KoltukDolu(_) => ("koltuk_dolu", "Bu koltuk dolu.".to_owned()),
+        BjHata::KoltukBosaliyor(_) => ("koltuk_bosaliyor", "El bitince boşalır.".to_owned()),
         BjHata::KoltukBos(_) => ("koltuk_bos", "Bu koltukta oturmuyorsun.".to_owned()),
         BjHata::SiraSendeDegil { .. } => ("sira_sende_degil", "Sıra sende değil.".to_owned()),
         BjHata::YanlisAsama { .. } => (
@@ -888,6 +1043,7 @@ pub struct BjKoltukDto {
     pub sigorta: Option<u64>,
     pub eller: Vec<BjElDto>,
     pub son_net: Option<i64>,
+    pub ayrildi: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1334,5 +1490,222 @@ mod tests {
         assert_eq!(session.etkin_asama(), Asama::OyuncuSirasi);
         let (g, _) = session.build_gorunum(Some(0), t_sig_timeout, 30_000);
         assert_eq!(g.koltuklar[0].as_ref().unwrap().sigorta, Some(0));
+    }
+
+    #[test]
+    fn el_ortasinda_kalkan_koltuk_ayrildi_gorunur_ve_oturma_reddedilir() {
+        let t0 = Instant::now();
+        let mut rng = StepRng::new(17, 5);
+        // P0: 10 + 9 = 19, P1: 8 + 8 = 16, D: 7 + 10 = 17
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                k(Renk::Maca, Rutbe::On),
+                k(Renk::Kupa, Rutbe::Sekiz),
+                k(Renk::Karo, Rutbe::Yedi),
+                k(Renk::Sinek, Rutbe::Dokuz),
+                k(Renk::Maca, Rutbe::Sekiz),
+                k(Renk::Kupa, Rutbe::On),
+            ],
+            6,
+        );
+        let mut session =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        session.otur(1, "p2".to_owned(), "Veli".to_owned()).unwrap();
+        session.bahis_koy(0, 100, t0).unwrap();
+        session.bahis_koy(1, 100, t0).unwrap();
+
+        let t_deal = t0 + BJ_BAHIS_SURESI;
+        session.tick(
+            &mut rng,
+            t_deal,
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        );
+        assert_eq!(session.etkin_asama(), Asama::OyuncuSirasi);
+        assert_eq!(session.masa.sira(), Some(Sira { koltuk: 0, el_indeksi: 0 }));
+
+        // p1 el ortasında kalkar -> koltuk 0 ayrildi=true olarak adı ve eliyle görünür; oturma reddedilir
+        session.kalk(0, &mut rng, t_deal).unwrap();
+        assert_eq!(session.seat_of("p1"), None);
+        assert_eq!(session.masa.sira(), Some(Sira { koltuk: 1, el_indeksi: 0 }));
+
+        let (g, _) = session.build_gorunum(Some(1), t_deal, 1000);
+        let k0 = g.koltuklar[0].as_ref().expect("ayrılan koltuk görünümde olmalı");
+        assert!(k0.ayrildi);
+        assert_eq!(k0.id, "p1");
+        assert_eq!(k0.ad, "Ali");
+        assert_eq!(k0.eller.len(), 1);
+        assert_eq!(k0.eller[0].toplam, 19);
+        assert_eq!(k0.eller[0].durum, "Durdu");
+        assert!(!g.koltuklar[1].as_ref().unwrap().ayrildi);
+
+        let raw = serde_json::to_string(&session.durum_mesaji(Some(1), t_deal, 1000)).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["gorunum"]["koltuklar"][0]["ayrildi"], true);
+        assert_eq!(val["gorunum"]["koltuklar"][0]["ad"], "Ali");
+
+        let err = session
+            .otur(0, "p3".to_owned(), "Can".to_owned())
+            .expect_err("kalkacak koltuğa oturma reddedilmeli");
+        assert_eq!(err, BjHata::KoltukBosaliyor(0));
+        assert_eq!(
+            bj_hata_kodu_ve_mesaji(&err),
+            ("koltuk_bosaliyor", "El bitince boşalır.".to_owned())
+        );
+
+        // p2 Dur -> el biter, p1 kazancı oturum fişine yansır ve ödeme görünümünde ayrildi=true görünür
+        let t_end = t_deal + Duration::from_secs(1);
+        session.hamle(1, Hamle::Dur, &mut rng, t_end).unwrap();
+        assert_eq!(session.etkin_asama(), Asama::Odeme);
+        assert_eq!(session.kayitli_fis("p1"), Some(1100));
+
+        let (g_odeme, _) = session.build_gorunum(Some(1), t_end, 2000);
+        let k0_odeme = g_odeme.koltuklar[0]
+            .as_ref()
+            .expect("ödeme ekranında ayrılan koltuk görünmeli");
+        assert!(k0_odeme.ayrildi);
+        assert_eq!(k0_odeme.ad, "Ali");
+        assert_eq!(k0_odeme.son_net, Some(100));
+        assert_eq!(k0_odeme.fis, 1100);
+
+        // Ödeme beklemesi bitince koltuk 0 tamamen boşalır ve yeni oyuncu oturabilir
+        let t_next = t_end + BJ_ODEME_BEKLEME;
+        session.tick(
+            &mut rng,
+            t_next,
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        );
+        let (g_next, _) = session.build_gorunum(Some(1), t_next, 6000);
+        assert!(g_next.koltuklar[0].is_none());
+        session.otur(0, "p3".to_owned(), "Can".to_owned()).unwrap();
+    }
+
+    #[test]
+    fn kalk_otur_fis_korunur_ve_oyuncu_ayrilinca_kayit_silinir() {
+        let t0 = Instant::now();
+        let mut rng = StepRng::new(23, 7);
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                // El 1 (p1 kazanır +100 -> 1100): P1=10+9=19, D=7+10=17
+                k(Renk::Maca, Rutbe::On),
+                k(Renk::Kupa, Rutbe::Yedi),
+                k(Renk::Karo, Rutbe::Dokuz),
+                k(Renk::Sinek, Rutbe::On),
+                // El 2 (p1 kaybeder -200 -> 900): P1=6+9=15, D=10+9=19
+                k(Renk::Maca, Rutbe::Alti),
+                k(Renk::Kupa, Rutbe::On),
+                k(Renk::Karo, Rutbe::Dokuz),
+                k(Renk::Sinek, Rutbe::Dokuz),
+                // El 3 (el ortasında sunucudan ayrılma): P1=10+9=19, P2=10+8=18, D=7+10=17
+                k(Renk::Maca, Rutbe::On),
+                k(Renk::Kupa, Rutbe::On),
+                k(Renk::Karo, Rutbe::Yedi),
+                k(Renk::Sinek, Rutbe::Dokuz),
+                k(Renk::Maca, Rutbe::Sekiz),
+                k(Renk::Kupa, Rutbe::On),
+            ],
+            6,
+        );
+        let mut session =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+
+        // El 1: 1000 -> 1100
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        session.bahis_koy(0, 100, t0).unwrap();
+        let t1 = t0 + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t1, Duration::from_secs(15), Duration::from_secs(30));
+        session.hamle(0, Hamle::Dur, &mut rng, t1).unwrap();
+        let t2 = t1 + BJ_ODEME_BEKLEME;
+        session.tick(&mut rng, t2, Duration::from_secs(15), Duration::from_secs(30));
+        assert_eq!(session.masa.koltuk_fisi(0), Some(1100));
+
+        // Kalkıp başka koltuğa oturunca 1100 fiş korunur
+        session.kalk(0, &mut rng, t2).unwrap();
+        assert_eq!(session.kayitli_fis("p1"), Some(1100));
+        session.otur(2, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        assert_eq!(session.masa.koltuk_fisi(2), Some(1100));
+
+        // El 2: 1100 -> 900; kalk-otur ile 1000'e sıfırlanamaz
+        session.bahis_koy(2, 200, t2).unwrap();
+        let t3 = t2 + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t3, Duration::from_secs(15), Duration::from_secs(30));
+        session.hamle(2, Hamle::Dur, &mut rng, t3).unwrap();
+        let t4 = t3 + BJ_ODEME_BEKLEME;
+        session.tick(&mut rng, t4, Duration::from_secs(15), Duration::from_secs(30));
+        assert_eq!(session.masa.koltuk_fisi(2), Some(900));
+
+        session.kalk(2, &mut rng, t4).unwrap();
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        assert_eq!(session.masa.koltuk_fisi(0), Some(900));
+
+        // Oyuncu sunucudan tamamen ayrılınca kayıt silinir
+        session.kalk(0, &mut rng, t4).unwrap();
+        assert_eq!(session.kayitli_fis("p1"), Some(900));
+        session.oyuncu_ayrildi("p1");
+        assert_eq!(session.kayitli_fis("p1"), None);
+
+        // Yeni bağlantıyla oturan oyuncu başlangıç fişiyle (1000) başlar
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        assert_eq!(session.masa.koltuk_fisi(0), Some(1000));
+
+        // El ortasında sunucudan ayrılan oyuncunun kaydı el bitince geri eklenmez
+        session.otur(1, "p2".to_owned(), "Veli".to_owned()).unwrap();
+        session.bahis_koy(0, 100, t4).unwrap();
+        session.bahis_koy(1, 100, t4).unwrap();
+        let t5 = t4 + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t5, Duration::from_secs(15), Duration::from_secs(30));
+
+        session.kalk_oyuncu("p1", &mut rng, t5);
+        session.oyuncu_ayrildi("p1");
+        assert_eq!(session.kayitli_fis("p1"), None);
+
+        session.hamle(1, Hamle::Dur, &mut rng, t5).unwrap();
+        assert_eq!(session.kayitli_fis("p1"), None);
+        assert_eq!(session.kayitli_fis("p2"), Some(1100));
+    }
+
+    #[test]
+    fn bolunmus_ve_ikiye_katlanmis_elde_odeme_ozeti_bahsi_taban_bahis() {
+        let t0 = Instant::now();
+        let mut rng = StepRng::new(31, 9);
+        // P0: 8 + 8 (bölünür), D: 9 + 8 (17)
+        // Bölme çekişleri: el0 -> 3 (11), el1 -> 10 (18)
+        // el0 ikiye katla -> 10 (21, bahis 200); el1 dur (18, bahis 100)
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                k(Renk::Maca, Rutbe::Sekiz),
+                k(Renk::Kupa, Rutbe::Dokuz),
+                k(Renk::Karo, Rutbe::Sekiz),
+                k(Renk::Sinek, Rutbe::Sekiz),
+                k(Renk::Maca, Rutbe::Uc),
+                k(Renk::Kupa, Rutbe::On),
+                k(Renk::Karo, Rutbe::On),
+            ],
+            6,
+        );
+        let mut session =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        session.bahis_koy(0, 100, t0).unwrap();
+
+        let t_deal = t0 + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t_deal, Duration::from_secs(15), Duration::from_secs(30));
+        assert_eq!(session.etkin_asama(), Asama::OyuncuSirasi);
+
+        session.hamle(0, Hamle::Bol, &mut rng, t_deal).unwrap();
+        session.hamle(0, Hamle::IkiyeKatla, &mut rng, t_deal).unwrap();
+        session.hamle(0, Hamle::Dur, &mut rng, t_deal).unwrap();
+        assert_eq!(session.etkin_asama(), Asama::Odeme);
+
+        let (g, _) = session.build_gorunum(Some(0), t_deal, 5000);
+        let k0 = g.koltuklar[0].as_ref().expect("koltuk 0 ödeme özetinde olmalı");
+        assert_eq!(k0.bahis, 100, "koltuk bahsi taban bahis (100) olmalı");
+        assert_eq!(k0.eller.len(), 2);
+        assert_eq!(k0.eller[0].bahis, 200);
+        assert_eq!(k0.eller[1].bahis, 100);
+        assert_eq!(k0.son_net, Some(300));
+        assert_eq!(k0.fis, 1300);
     }
 }

@@ -338,6 +338,22 @@ function ensureBjStyles() {
       border-color: var(--kh-brass-hi, #f0d78c);
       color: #fffaf0;
     }
+    .bj-hand-pill.leaving {
+      opacity: 0.55;
+      border-style: dashed;
+      border-color: rgba(216, 196, 160, 0.42);
+      color: var(--kh-muted, #d8c4a0);
+    }
+    .bj-leaving-tag {
+      display: inline-block;
+      margin-left: 5px;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: rgba(216, 196, 160, 0.16);
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
     .bj-result-row {
       display: inline-flex;
       align-items: center;
@@ -1035,7 +1051,8 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
 
     const dealerText = formatDealerLabel(gv.krupiye);
     const hasMyHands = Boolean(kol && kol.eller.length > 0);
-    if (dealerText || hasMyHands) {
+    const leavingSeats = gv.koltuklar.filter((k) => Boolean(k && k.ayrildi));
+    if (dealerText || hasMyHands || leavingSeats.length > 0) {
       const handRow = document.createElement('div');
       handRow.className = 'bj-hand-row';
 
@@ -1083,6 +1100,36 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
           pill.textContent = parcalar.join(' · ');
           handRow.appendChild(pill);
         });
+      }
+
+      if (leavingSeats.length > 0) {
+        for (const lk of leavingSeats) {
+          const pill = document.createElement('span');
+          pill.className = 'bj-hand-pill leaving';
+          pill.title = 'El bitince boşalır';
+
+          const info = document.createElement('span');
+          if (lk.eller.length > 0) {
+            const ozetler = lk.eller.map((el) => {
+              const hesap = elDegeri(el.kartlar, { bolunmus: lk.eller.length > 1 });
+              return el.durum === 'Blackjack'
+                ? ETIKET.blackjack
+                : String(Number.isFinite(el.toplam) ? el.toplam : hesap.toplam);
+            });
+            const netEk = Number.isFinite(lk.son_net) ? ` · ${netMetni(lk.son_net)}` : '';
+            info.textContent = `${lk.ad}: ${ozetler.join(' / ')}${netEk}`;
+          } else {
+            info.textContent = lk.ad;
+          }
+          pill.appendChild(info);
+
+          const tag = document.createElement('span');
+          tag.className = 'bj-leaving-tag';
+          tag.textContent = ETIKET.ayrildi;
+          pill.appendChild(tag);
+
+          handRow.appendChild(pill);
+        }
       }
       strip.appendChild(handRow);
     }

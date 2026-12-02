@@ -1063,3 +1063,68 @@ fn chacha_tohumlu_2000_el_simulasyon_ve_toplam_fis_korunumu() {
         "2000 elde ayakkabı defalarca yeniden karıştırılmış olmalı"
     );
 }
+
+#[test]
+fn kalkacak_koltuga_otur_koltuk_bosaliyor_doner() {
+    let mut rng = rng_sabit(21);
+    // P0: 9, P1: 8, D: 7, P0: 9 (18), P1: 9 (17), D: 10 (17)
+    let mut masa = masa_kartlarla(
+        Ayarlar::default(),
+        vec![
+            k(Rutbe::Dokuz),
+            k(Rutbe::Sekiz),
+            k(Rutbe::Yedi),
+            k(Rutbe::Dokuz),
+            k(Rutbe::Dokuz),
+            k(Rutbe::On),
+        ],
+    );
+    masa.otur(0).unwrap();
+    masa.otur(1).unwrap();
+    masa.bahis_koy(0, 100).unwrap();
+    masa.bahis_koy(1, 100).unwrap();
+    assert_eq!(masa.dagit(&mut rng).unwrap(), Asama::OyuncuSirasi);
+
+    // Koltuk 0 el ortasında kalkar; el sürerken koltuk boşalıyor hatası vermeli.
+    masa.kalk(0).unwrap();
+    assert_eq!(masa.asama(), Asama::OyuncuSirasi);
+    let g = masa.gorunum(None);
+    let k0 = g.koltuklar[0].as_ref().expect("ayrılan koltuk görünümde kalmalı");
+    assert!(k0.ayrildi);
+    assert_eq!(k0.eller.len(), 1);
+
+    assert_eq!(masa.otur(0), Err(BjHata::KoltukBosaliyor(0)));
+    assert_eq!(masa.otur_fisle(0, 500), Err(BjHata::KoltukBosaliyor(0)));
+
+    // El bitince koltuk boşalır ve oturulabilir.
+    masa.hamle(1, Hamle::Dur).unwrap();
+    let ozet = masa.krupiye_oyna(&mut rng).unwrap();
+    assert_eq!(ozet.sonuclar[0].koltuk, 0);
+    assert_eq!(ozet.sonuclar[0].taban_bahis, 100);
+    assert_eq!(ozet.sonuclar[0].son_fis, 1100);
+    masa.otur(0).unwrap();
+    assert_eq!(masa.koltuk_fisi(0), Some(1000));
+}
+
+#[test]
+fn otur_fisle_verilen_fisle_oturtur_ve_otur_varsayilan_kalir() {
+    let mut rng = rng_sabit(22);
+    let mut masa = Masa::yeni(Ayarlar::default(), &mut rng);
+
+    masa.otur(0).unwrap();
+    assert_eq!(masa.koltuk_fisi(0), Some(1000));
+
+    masa.otur_fisle(1, 350).unwrap();
+    assert_eq!(masa.koltuk_fisi(1), Some(350));
+
+    masa.otur_fisle(2, 0).unwrap();
+    assert_eq!(masa.koltuk_fisi(2), Some(0));
+    assert_eq!(masa.yeniden_doldur(2).unwrap(), 1000);
+    assert_eq!(masa.koltuk_fisi(2), Some(1000));
+
+    assert_eq!(masa.otur_fisle(1, 500), Err(BjHata::KoltukDolu(1)));
+    assert_eq!(
+        masa.otur_fisle(KOLTUK_SAYISI, 500),
+        Err(BjHata::GecersizKoltuk(KOLTUK_SAYISI))
+    );
+}

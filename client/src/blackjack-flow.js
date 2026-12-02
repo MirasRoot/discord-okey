@@ -26,6 +26,7 @@
  * @property {number|null} sigorta null = karar verilmedi, 0 = almadı, >0 = alınan sigorta
  * @property {BjElHam[]} eller    bölünmemişse 1, bölünmüşse 2 el; el dışındaysa []
  * @property {number|null} son_net son elin net sonucu (+/- fiş), Odeme aşamasında dolu
+ * @property {boolean} [ayrildi]  el ortasında kalktıysa true (el bitene kadar koltuk dolu tutulur)
  *
  * @typedef {Object} BjGorunumHam
  * @property {'Bahis'|'Dagitim'|'Sigorta'|'OyuncuSirasi'|'Krupiye'|'Odeme'} asama
@@ -76,6 +77,7 @@ export const ETIKET = Object.freeze({
   kazandin: 'Kazandın',
   kaybettin: 'Kaybettin',
   krupiye: 'Krupiye',
+  ayrildi: 'Ayrıldı',
 });
 
 // Klavye kısayolları (küçük harf) -> hamle + görünürlük anahtarı
@@ -226,6 +228,7 @@ function normalizeKoltuk(k) {
     sigorta: Number.isFinite(k.sigorta) ? k.sigorta : null,
     eller: ham.map((e) => normalizeEl(e, bolunmus)),
     son_net: Number.isFinite(k.son_net) ? k.son_net : null,
+    ayrildi: Boolean(k.ayrildi),
   };
 }
 
@@ -267,9 +270,15 @@ export function koltukBul(gorunum, oyuncuId) {
   if (!gorunum || oyuncuId == null) return null;
   const list = Array.isArray(gorunum.koltuklar) ? gorunum.koltuklar : [];
   for (let i = 0; i < list.length; i++) {
-    if (list[i] && String(list[i].id) === String(oyuncuId)) return i;
+    if (list[i] && !list[i].ayrildi && String(list[i].id) === String(oyuncuId)) return i;
   }
   return null;
+}
+
+/** Koltuğa yeni oyuncu oturabilir mi? Dolu veya el bitene kadar tutulan (`ayrildi`) koltuk false. */
+export function koltukOturulabilirMi(gorunum, koltuk) {
+  if (!gorunum || !Number.isInteger(koltuk) || koltuk < 0 || koltuk >= KOLTUK_SAYISI) return false;
+  return koltukAl(gorunum, koltuk) === null;
 }
 
 function koltukAl(g, i) {
@@ -310,7 +319,7 @@ export function gorunurDugmeler(g, benimKoltugum) {
     doldur: false,
   };
   const k = koltukAl(g, benimKoltugum);
-  if (!k) return d;
+  if (!k || k.ayrildi) return d;
   const min = sayi(g.ayarlar?.min_bahis, BJ_AYAR.minBahis);
   const elde = g.asama !== 'Bahis' && g.asama !== 'Odeme' && k.eller.length > 0;
 
@@ -558,7 +567,10 @@ export function wrapBlackjackSend(send) {
  * Sunucudan gelen `bj_durum` ve `bj_hata` mesajlarını 3D masa, HUD ve bildirim katmanına dağıtır.
  * Mesaj işlendiyse true, blackjack dışıysa false döner.
  */
-export function handleBlackjackServerMsg(msg, { table3d = null, ui = null, showToast = null } = {}) {
+export function handleBlackjackServerMsg(
+  msg,
+  { table3d = null, ui = null, showToast = null, onGorunum = null } = {}
+) {
   if (!msg || typeof msg !== 'object') return false;
   if (msg.t === 'bj_durum') {
     const benim = Number.isInteger(msg.benim_koltugum) ? msg.benim_koltugum : null;
@@ -573,6 +585,9 @@ export function handleBlackjackServerMsg(msg, { table3d = null, ui = null, showT
           ...(needSunucu ? { sunucu_ms: msg.sunucu_ms } : null),
         };
       }
+    }
+    if (typeof onGorunum === 'function') {
+      onGorunum(gorunum, benim);
     }
     if (table3d && typeof table3d.update === 'function') {
       table3d.update(gorunum, benim);

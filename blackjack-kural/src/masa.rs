@@ -126,6 +126,8 @@ pub struct ElSonucu {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KoltukSonucu {
     pub koltuk: usize,
+    /// Koltuğa başlangıçta konulan taban bahis (bölme veya ikiye katlama öncesi).
+    pub taban_bahis: u64,
     pub eller: Vec<ElSonucu>,
     pub sigorta_bahsi: u64,
     pub sigorta_odeme: u64,
@@ -277,18 +279,29 @@ impl Masa {
         }
     }
 
-    /// Oyuncuyu belirtilen koltuğa oturtur.
+    /// Oyuncuyu belirtilen koltuğa başlangıç fişiyle (`ayarlar.baslangic_fis`) oturtur.
     ///
     /// El ortasında oturursa aktif ele katılmaz, bir sonraki bahis aşamasında oynar.
     pub fn otur(&mut self, koltuk: usize) -> Result<(), BjHata> {
+        self.otur_fisle(koltuk, self.ayarlar.baslangic_fis)
+    }
+
+    /// Oyuncuyu belirtilen koltuğa verilen fiş miktarıyla oturtur.
+    ///
+    /// El ortasında oturursa aktif ele katılmaz, bir sonraki bahis aşamasında oynar.
+    /// El ortasında kalktığı için el bitene kadar dolu tutulan koltukta [`BjHata::KoltukBosaliyor`] döner.
+    pub fn otur_fisle(&mut self, koltuk: usize, fis: u64) -> Result<(), BjHata> {
         if koltuk >= KOLTUK_SAYISI {
             return Err(BjHata::GecersizKoltuk(koltuk));
         }
-        if self.koltuklar[koltuk].is_some() {
+        if let Some(k) = self.koltuklar[koltuk].as_ref() {
+            if k.kalkacak {
+                return Err(BjHata::KoltukBosaliyor(koltuk));
+            }
             return Err(BjHata::KoltukDolu(koltuk));
         }
         self.koltuklar[koltuk] = Some(Koltuk {
-            fis: self.ayarlar.baslangic_fis,
+            fis,
             bahis: 0,
             eller: Vec::new(),
             sigorta_bahsi: 0,
@@ -296,6 +309,16 @@ impl Masa {
             kalkacak: false,
         });
         Ok(())
+    }
+
+    /// Belirtilen aktif koltuğun fişine ekleme yapar (koltuk boş veya ayrıldıysa `None`).
+    pub fn fis_ekle(&mut self, koltuk: usize, miktar: u64) -> Option<u64> {
+        let k = self.koltuklar.get_mut(koltuk)?.as_mut()?;
+        if k.kalkacak {
+            return None;
+        }
+        k.fis = k.fis.saturating_add(miktar);
+        Some(k.fis)
     }
 
     /// Oyuncuyu belirtilen koltuktan kaldırır.
@@ -1140,6 +1163,7 @@ impl Masa {
 
                     sonuclar.push(KoltukSonucu {
                         koltuk: i,
+                        taban_bahis: k.bahis,
                         eller: el_sonuclari,
                         sigorta_bahsi,
                         sigorta_odeme,

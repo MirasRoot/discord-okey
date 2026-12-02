@@ -302,6 +302,8 @@ const tableYanciOccupied = OKEY_TABLES.map(() => null); // masa başına en fazl
 const loungeOccupied = LOUNGE_SEATS.map(() => null);
 // Blackjack tabureleri (0..4): dizin -> oyuncu id
 const blackjackOccupied = BLACKJACK_SEAT_SPOTS.map(() => null);
+// El ortasında kalktığı için el bitene kadar boşalmayan blackjack koltukları (`ayrildi: true`)
+const blackjackLeaving = BLACKJACK_SEAT_SPOTS.map(() => false);
 // world-salon.js blackjack masası: flatX = zn.x - zn.halfW + 0.3 (-19.5), z = zn.z (1.5), feltTop = 0.85
 const BJ_TABLE_FLAT_X = GAME_ZONES.blackjack.x - GAME_ZONES.blackjack.halfW + 0.3;
 const BJ_TABLE_Z = GAME_ZONES.blackjack.z;
@@ -788,6 +790,7 @@ function clearAllPlayers() {
   tableYanciOccupied.fill(null);
   loungeOccupied.fill(null);
   blackjackOccupied.fill(null);
+  blackjackLeaving.fill(false);
   seatedCount = 0;
 }
 
@@ -1482,6 +1485,12 @@ function handleServerMessage(msg) {
       table3d: bjTable3D,
       ui: blackjackUI,
       showToast: (message, variant) => ui.showToast(message, variant),
+      onGorunum: (gorunum) => {
+        const list = Array.isArray(gorunum?.koltuklar) ? gorunum.koltuklar : [];
+        for (let i = 0; i < blackjackLeaving.length; i++) {
+          blackjackLeaving[i] = Boolean(list[i] && list[i].ayrildi);
+        }
+      },
     })
   ) {
     return;
@@ -1877,6 +1886,9 @@ function updateInteractions(me) {
   const settingsOpen = Boolean(settingsPanel && settingsPanel.isOpen());
   const tvOpen = Boolean(tvController && tvController.isOpen());
   if (standing && !settingsOpen && !tvOpen) {
+    const effectiveBlackjackOccupied = blackjackOccupied.map((occ, i) =>
+      occ ?? (blackjackLeaving[i] ? '__leaving__' : null)
+    );
     camera.getWorldDirection(aimRayDir);
     aimedTarget = pickCrosshairTarget({
       rayOrigin: camera.position,
@@ -1889,7 +1901,7 @@ function updateInteractions(me) {
       loungeSeats: LOUNGE_SEATS,
       loungeOccupied,
       blackjackSeats: BLACKJACK_SEAT_SPOTS,
-      blackjackOccupied,
+      blackjackOccupied: effectiveBlackjackOccupied,
       hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
       isGameFinished: (ti) => okeyUI.isGameFinished(ti),
       tvTarget: isAdmin ? TV_SCREEN_TARGET : null,
@@ -1902,7 +1914,7 @@ function updateInteractions(me) {
         loungeSeats: LOUNGE_SEATS,
         loungeOccupied,
         blackjackSeats: BLACKJACK_SEAT_SPOTS,
-        blackjackOccupied,
+        blackjackOccupied: effectiveBlackjackOccupied,
       });
     }
   }

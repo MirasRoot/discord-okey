@@ -2000,6 +2000,7 @@ impl World {
         } else {
             false
         };
+        self.blackjack.oyuncu_ayrildi(player_id);
         let mut yanci_stood = false;
         let mut stood_yanci_tx: Option<mpsc::Sender<String>> = None;
         if let Some((masa, seat_idx)) = removed.seat {
