@@ -82,8 +82,7 @@ import {
   CAM_WALL_X,
   CAM_WALL_Z,
   clampCameraXZToRoom,
-  constrainCameraToRoom,
-} from './client/src/kamera-kisit.js';
+  constrainCameraToRoom, isCameraNearHanging } from './client/src/kamera-kisit.js';
 import { createRemoteInterp } from './client/src/interp.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
@@ -2932,6 +2931,16 @@ test('bj_durum ve bj_hata sahte UI / 3D masa / toast katmanlarına doğru dağı
   assert.equal(tableCalls.length, 2);
   assert.equal(uiCalls.length, 2);
   assert.equal(toastCalls.length, 1);
+});
+
+test('Mekân 4 tavan: sarkan öğe yakınlığı (vantilatör üstü gizler, uzak/alçak kamera gizlemez)', () => {
+  const hanging = [{ x: 6, z: 1.5, r: 0.72, yMin: 3.9 }, { x: 2, z: 0, r: 0.14, yMin: 2.7 }];
+  assert.equal(isCameraNearHanging(hanging, { x: 6.3, y: 4.17, z: 1.5 }), true);
+  assert.equal(isCameraNearHanging(hanging, { x: 9.0, y: 4.17, z: 1.5 }), false);
+  assert.equal(isCameraNearHanging(hanging, { x: 6.0, y: 2.0, z: 1.5 }), false);
+  assert.equal(isCameraNearHanging(hanging, { x: 2.2, y: 2.8, z: 0.1 }), true);
+  assert.equal(isCameraNearHanging(hanging, { x: NaN, y: 4, z: 0 }), false);
+  assert.equal(isCameraNearHanging([], { x: 6, y: 4.2, z: 1.5 }), false);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

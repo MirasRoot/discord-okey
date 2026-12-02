@@ -24,6 +24,7 @@ import { buildKahvehane } from './world-kahvehane.js';
 import { C, createWorldMaterials } from './world-materials.js';
 import { buildSalon } from './world-salon.js';
 import { setSceneTextureQuality } from './world-textures.js';
+import { isCameraNearHanging } from './kamera-kisit.js';
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -510,7 +511,9 @@ export function buildWorld(scene) {
   ceilingBeams.build(ceilingGroup, mats.ceilingBatch);
 
   // --- 4) Bölge modülleri (her biri kendi StaticBatch'iyle) ---
-  const ctx = { scene, wallGroup, ceilingGroup, mats, C, fans };
+  // Sarkan tavan öğeleri: {x, z, r (yatay yarıçap), yMin (en alt nokta)}; kamera yakınındaysa tavan grubu gizlenir
+  const hanging = [];
+  const ctx = { scene, wallGroup, ceilingGroup, mats, C, fans, hanging };
   const { tvScreen, okeyDecorGroups } = buildKahvehane(ctx);
   buildEmmi(ctx);
   buildSalon(ctx);
@@ -526,6 +529,10 @@ export function buildWorld(scene) {
     // Kamera tavan seviyesine yaklaşınca/üstüne çıkınca sarkan öğeler (kirişler, vantilatör, avize, hoparlör) gizlenir
     setCeilingVisible(visible) {
       ceilingGroup.visible = Boolean(visible);
+    },
+    // Kamera bir sarkan öğenin yatay yarıçapı (+pay) içinde ve onun alt ucunun yakınında/üstündeyse tavan öğeleri gizlenir
+    updateCeilingForCamera(pos) {
+      ceilingGroup.visible = !isCameraNearHanging(hanging, pos);
     },
     // Kalite profili: ilk n nokta ışık yanar (ışık sayısı değişince shader'lar bir kez yeniden derlenir)
     setPointLightCount(n) {
