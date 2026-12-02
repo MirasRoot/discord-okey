@@ -34,7 +34,7 @@ export const KRUPIYE_KART_X = -0.36;
 const KRUPIYE_KART_Z0 = -0.12;
 const KRUPIYE_KART_ADIM = 0.05;
 export const AYAKKABI_POS = { x: -0.2, y: 0, z: -0.55 };
-const AYAKKABI_AGZI = { x: -0.27, y: 0.07, z: -0.55 };
+const AYAKKABI_AGZI = { x: -0.295, y: 0.055, z: -0.55 };
 const ISKARTA_POS = { x: -0.2, y: 0.03, z: 0.55 };
 const RAF_POS = { x: -0.16, y: 0, z: 0 };
 const RAF_UST = 0.016;
@@ -109,8 +109,12 @@ function bahisYiginKonumu(i, h, nEller, koltukSayisi) {
 
 function uvAyarla(geo, rect) {
   const uv = geo.attributes.uv;
+  if (!geo.userData.baseUv) {
+    geo.userData.baseUv = new Float32Array(uv.array);
+  }
+  const base = geo.userData.baseUv;
   for (let i = 0; i < uv.count; i++) {
-    uv.setXY(i, lerp(rect.u0, rect.u1, uv.getX(i)), lerp(rect.v0, rect.v1, uv.getY(i)));
+    uv.setXY(i, lerp(rect.u0, rect.u1, base[i * 2]), lerp(rect.v0, rect.v1, base[i * 2 + 1]));
   }
   uv.needsUpdate = true;
 }
@@ -181,6 +185,7 @@ export function createBlackjackTable3D({
     yayGeo.rotateX(-Math.PI / 2);
     const yay = new THREE.Mesh(yayGeo, halkaMat(0xc9a24a, 0.45));
     yay.position.y = 0.0007;
+    yay.name = 'bj-sigorta-yayi';
     isaret.add(yay);
 
     // Krupiye kart alanı çerçevesi
@@ -199,6 +204,7 @@ export function createBlackjackTable3D({
       cerceveGeo,
       m(new THREE.LineBasicMaterial({ color: 0xf3e6c4, transparent: true, opacity: 0.5 }))
     );
+    cerceve.name = 'bj-krupiye-alani';
     isaret.add(cerceve);
   }
 
@@ -207,22 +213,37 @@ export function createBlackjackTable3D({
     const ayakkabi = new THREE.Group();
     ayakkabi.name = 'bj-ayakkabi';
     ayakkabi.position.set(AYAKKABI_POS.x, AYAKKABI_POS.y, AYAKKABI_POS.z);
-    const govde = new THREE.Mesh(
-      g(new THREE.BoxGeometry(0.12, 0.08, 0.18)),
-      m(new THREE.MeshStandardMaterial({ color: 0x5a1712, roughness: 0.55, metalness: 0.05 }))
-    );
-    govde.position.y = 0.04;
+    const govdeMat = m(new THREE.MeshStandardMaterial({ color: 0x5a1712, roughness: 0.55, metalness: 0.05 }));
+    const govde = new THREE.Mesh(g(new THREE.BoxGeometry(0.14, 0.08, 0.11)), govdeMat);
+    govde.position.set(0.01, 0.04, 0);
+    govde.name = 'bj-ayakkabi-govde';
     ayakkabi.add(govde);
     const ust = new THREE.Mesh(
-      g(new THREE.BoxGeometry(0.124, 0.006, 0.184)),
+      g(new THREE.BoxGeometry(0.144, 0.006, 0.114)),
       m(new THREE.MeshStandardMaterial({ color: 0xc9a24a, roughness: 0.35, metalness: 0.6 }))
     );
-    ust.position.y = 0.083;
+    ust.position.set(0.01, 0.083, 0);
+    ust.name = 'bj-ayakkabi-ust';
     ayakkabi.add(ust);
-    // Ağızda görünen eğik kart arkası (-x yüzüne yaslı, yukarı-dışarı bakar)
+    // Eğik ağız yatağı + alt destek: kart gövdeye yaslı, boşluksuz oturur
+    const destek = new THREE.Mesh(g(new THREE.BoxGeometry(0.06, 0.036, 0.106)), govdeMat);
+    destek.position.set(-0.082, 0.018, 0);
+    destek.name = 'bj-ayakkabi-destek';
+    ayakkabi.add(destek);
+    const agizYatak = new THREE.Mesh(
+      g(new THREE.BoxGeometry(0.102, 0.012, 0.096)),
+      m(new THREE.MeshStandardMaterial({ color: 0x1a1412, roughness: 0.65 }))
+    );
+    agizYatak.position.set(-0.0865, 0.0386, 0);
+    agizYatak.rotation.set(0, 0, Math.PI - 2.25);
+    agizYatak.name = 'bj-ayakkabi-yatak';
+    ayakkabi.add(agizYatak);
+    // Ağızda görünen eğik kart arkası: kısa kenar Z boyunca, normal (-0.78, +0.63, 0) oyunculara ve yukarı bakar
     const agiz = new THREE.Mesh(arkaGeo, kartArkaMat);
-    agiz.position.set(-0.075, 0.045, 0);
-    agiz.rotation.set(0, 0, -1.98);
+    agiz.position.set(-0.092, 0.043, 0);
+    agiz.rotation.order = 'ZYX';
+    agiz.rotation.set(0, Math.PI / 2, -2.25);
+    agiz.name = 'bj-ayakkabi-agzi';
     ayakkabi.add(agiz);
     root.add(ayakkabi);
   }
@@ -257,7 +278,10 @@ export function createBlackjackTable3D({
       const mesh = new THREE.InstancedMesh(geo, [yanMat, kapak, kapak], FIS_KAPASITE);
       mesh.name = `bj-fis-${deger}`;
       mesh.count = 0;
-      mesh.frustumCulled = false;
+      // Tüm masa ve toplama alanını kapsayan sabit bounding sphere: frustum culling açık kalır, kenarda kaybolmaz
+      mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(-0.5, 0.1, 0), 1.6);
+      mesh.boundingBox = new THREE.Box3(new THREE.Vector3(-1.4, -0.05, -1.2), new THREE.Vector3(0.1, 0.35, 1.2));
+      mesh.frustumCulled = true;
       root.add(mesh);
       fisMeshleri.set(deger, mesh);
     }
@@ -277,6 +301,7 @@ export function createBlackjackTable3D({
   let benim = null;
   let sonGorunum = null;
   let toplamaSayaci = 0;
+  let disposed = false;
 
   // Raf yığınları (dekor; her zaman durur)
   FIS_DEGERLERI.forEach((deger, idx) => {
@@ -310,7 +335,9 @@ export function createBlackjackTable3D({
     uvAyarla(yuzGeo, (kart && kartUV(kart.rutbe, kart.renk)) || arkaUV());
     yuzGeo.rotateX(-Math.PI / 2);
     const yuz = new THREE.Mesh(yuzGeo, kartYuzMat);
+    yuz.name = 'yuz';
     const arka = new THREE.Mesh(arkaGeo, kartArkaMat);
+    arka.name = 'arka';
     flip.add(yuz);
     flip.add(arka);
     root.add(outer);
@@ -347,7 +374,12 @@ export function createBlackjackTable3D({
 
   function kartHedefi(k) {
     if (k.kuyruk.length) return k.kuyruk[k.kuyruk.length - 1].to;
-    return k.outer.position;
+    return {
+      x: k.outer.position.x,
+      y: k.outer.position.y,
+      z: k.outer.position.z,
+      yaw: k.outer.rotation.y,
+    };
   }
 
   function kartAnimAdim(k) {
@@ -363,7 +395,7 @@ export function createBlackjackTable3D({
         if (a.to.yaw === null) a.to.yaw = a.from.yaw;
       }
       o.visible = true;
-      const t = clamp01((simdi - a.bas) / a.sure);
+      const t = a.sure > 0 ? clamp01((simdi - a.bas) / a.sure) : 1;
       const e = easeInOut(t);
       const lift = a.kaldir * Math.sin(Math.PI * t);
       o.position.set(lerp(a.from.x, a.to.x, e), lerp(a.from.y, a.to.y, e) + lift, lerp(a.from.z, a.to.z, e));
@@ -436,7 +468,11 @@ export function createBlackjackTable3D({
         (k.kart === null) !== (h.kart === null) ||
         (k.kart && h.kart && (k.kart.rutbe !== h.kart.rutbe || k.kart.renk !== h.kart.renk));
       const o = kartHedefi(k);
-      const yerDegisti = Math.hypot(o.x - h.konum.x, o.z - h.konum.z) > 0.001 || Math.abs(o.y - h.konum.y) > 0.0003;
+      const yawFark = o.yaw === null || h.konum.yaw == null ? 0 : Math.abs(lerpAci(o.yaw, h.konum.yaw, 1) - o.yaw);
+      const yerDegisti =
+        Math.hypot(o.x - h.konum.x, o.z - h.konum.z) > 0.001 ||
+        Math.abs(o.y - h.konum.y) > 0.0003 ||
+        yawFark > 0.005;
       if (kartDegisti) kartYuzunuAyarla(k, h.kart);
       if (kartDegisti || yerDegisti || acik !== k.acik) {
         kartAnim(k, h.konum, {
@@ -484,7 +520,7 @@ export function createBlackjackTable3D({
     const a = y.anim;
     if (!a) return false;
     if (simdi < a.bas) return true;
-    const t = clamp01((simdi - a.bas) / a.sure);
+    const t = a.sure > 0 ? clamp01((simdi - a.bas) / a.sure) : 1;
     const e = easeInOut(t);
     y.pos.set(lerp(a.from.x, a.to.x, e), lerp(a.from.y, a.to.y, e) + a.kaldir * Math.sin(Math.PI * t), lerp(a.from.z, a.to.z, e));
     if (t >= 1) {
@@ -524,13 +560,16 @@ export function createBlackjackTable3D({
         const bKey = `b${i}:h${h}`;
         if (sonuc === 'Kazandi' || sonuc === 'Blackjack') {
           const miktar = sonuc === 'Blackjack' ? Math.floor(el.bahis * 1.5) : el.bahis;
-          const pKey = `p${i}:h${h}`;
-          const y = yiginOlustur(pKey, fisAyristir(miktar), rafUst);
-          y.durum = 'odeme';
-          yiginlar.set(pKey, y);
-          const p = koltukNoktasi(i, HALKA_R - 0.05, (kol.eller.length > 1 ? (h === 0 ? 0.045 : -0.045) : 0) + 0.035, N);
-          yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
-          sira += 1;
+          const odemeFisler = fisAyristir(miktar);
+          if (odemeFisler.length > 0) {
+            const pKey = `p${i}:h${h}`;
+            const y = yiginOlustur(pKey, odemeFisler, rafUst);
+            y.durum = 'odeme';
+            yiginlar.set(pKey, y);
+            const p = koltukNoktasi(i, HALKA_R - 0.05, (kol.eller.length > 1 ? (h === 0 ? 0.045 : -0.045) : 0) + 0.035, N);
+            yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
+            sira += 1;
+          }
         } else if (sonuc === 'Kaybetti') {
           const y = yiginlar.get(bKey);
           toplananlar.add(bKey);
@@ -543,17 +582,23 @@ export function createBlackjackTable3D({
       if (kol.sigorta > 0) {
         const insKey = `b${i}:ins`;
         if (krupiyeBJ) {
-          const p = koltukNoktasi(i, SIGORTA_R, 0.04, N);
-          const y = yiginOlustur(`p${i}:ins`, fisAyristir(kol.sigorta * 2), rafUst);
-          y.durum = 'odeme';
-          yiginlar.set(y.key, y);
-          yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
+          const insOdeme = fisAyristir(kol.sigorta * 2);
+          if (insOdeme.length > 0) {
+            const p = koltukNoktasi(i, SIGORTA_R, 0.04, N);
+            const y = yiginOlustur(`p${i}:ins`, insOdeme, rafUst);
+            y.durum = 'odeme';
+            yiginlar.set(y.key, y);
+            yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
+            sira += 1;
+          }
         } else {
           const y = yiginlar.get(insKey);
           toplananlar.add(insKey);
-          if (y) yiginTopla(y, rafUst, { gecikme: sira * 160 });
+          if (y) {
+            yiginTopla(y, rafUst, { gecikme: sira * 160 });
+            sira += 1;
+          }
         }
-        sira += 1;
       }
     }
   }
@@ -586,12 +631,18 @@ export function createBlackjackTable3D({
     }
     for (const key of toplananlar) hedefler.delete(key);
 
-    // Artık istenmeyen bahis / ödeme yığınları: oyuncuya doğru kayıp kaybolur
+    // Artık istenmeyen bahis / ödeme yığınları: oyuncuya (veya el ortasında kaybedilen sigorta krupiyeye) kayıp kaybolur
+    const rafUst = { x: RAF_POS.x, y: RAF_UST, z: RAF_POS.z };
     for (const y of Array.from(yiginlar.values())) {
       if (y.key.startsWith('raf:') || y.durum === 'toplaniyor') continue;
       if (y.durum === 'odeme' && gv.asama === 'Odeme') continue;
       if (hedefler.has(y.key)) continue;
-      const i = Number(y.key.slice(1, y.key.indexOf(':')));
+      if (y.key.endsWith(':ins') && gv.asama !== 'Odeme' && gv.asama !== 'Bahis') {
+        yiginTopla(y, rafUst, { sure: 450, kaldir: 0.03 });
+        continue;
+      }
+      const colonIdx = y.key.indexOf(':');
+      const i = colonIdx > 1 ? Number(y.key.slice(1, colonIdx)) : 0;
       const p = koltukNoktasi(Number.isInteger(i) ? i : 0, 1.2, 0, N);
       yiginTopla(y, { x: p.x, y: 0, z: p.z }, { sure: 450, kaldir: 0.02 });
     }
@@ -661,6 +712,7 @@ export function createBlackjackTable3D({
   }
 
   function update(gorunum, benimKoltugum = null) {
+    if (disposed) return;
     const gv = gorunumuNormalizeEt(gorunum);
     sonGorunum = gv;
     benim = Number.isInteger(benimKoltugum) ? benimKoltugum : null;
@@ -668,11 +720,13 @@ export function createBlackjackTable3D({
     if (gv.asama === 'Bahis' && oncekiAsama !== 'Bahis') sonrakiDagitim = simdi;
     kartlariGuncelle(gv);
     yiginlariGuncelle(gv);
+    if (fisKirli) fisleriCiz();
     halkalariBoya();
     oncekiAsama = gv.asama;
   }
 
   function tick(nowMs) {
+    if (disposed) return;
     if (Number.isFinite(nowMs)) simdi = nowMs;
     for (const k of Array.from(kartlar.values())) kartAnimAdim(k);
     let fisAnim = false;
@@ -689,11 +743,14 @@ export function createBlackjackTable3D({
   }
 
   function dispose() {
+    if (disposed) return;
+    disposed = true;
     if (root.parent) root.parent.remove(root);
     for (const k of kartlar.values()) k.yuzGeo.dispose();
     kartlar.clear();
     yiginlar.clear();
     for (const mesh of fisMeshleri.values()) {
+      mesh.count = 0;
       if (typeof mesh.dispose === 'function') mesh.dispose();
     }
     for (const geo of sahipGeo) geo.dispose();
@@ -706,16 +763,20 @@ export function createBlackjackTable3D({
   function durum() {
     let fis = 0;
     for (const mesh of fisMeshleri.values()) fis += mesh.count;
+    const tumKartlar = Array.from(kartlar.values());
+    const aktifKartlar = tumKartlar.filter((k) => k.durum === 'aktif');
     const animda =
-      Array.from(kartlar.values()).some((k) => k.kuyruk.length > 0) ||
-      Array.from(yiginlar.values()).some((y) => y.anim);
+      tumKartlar.some((k) => k.kuyruk.length > 0) ||
+      Array.from(yiginlar.values()).some((y) => Boolean(y.anim));
     return {
-      kartSayisi: Array.from(kartlar.values()).filter((k) => k.durum === 'aktif').length,
-      acikKartSayisi: Array.from(kartlar.values()).filter((k) => k.durum === 'aktif' && k.acik).length,
+      kartSayisi: aktifKartlar.length,
+      acikKartSayisi: aktifKartlar.filter((k) => k.acik).length,
+      toplananKartSayisi: tumKartlar.length - aktifKartlar.length,
       yiginAnahtarlari: Array.from(yiginlar.keys()),
       fisSayisi: fis,
       halkaSayisi: halkalar.length,
       animda,
+      disposed,
     };
   }
 

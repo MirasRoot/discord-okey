@@ -136,15 +136,15 @@ function koseCiz(ctx, x, y, rutbe, renk, renkCss) {
   ctx.fillStyle = renkCss;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  ctx.font = `800 ${rutbe === 10 ? 34 : 40}px Georgia, "Times New Roman", serif`;
-  ctx.fillText(RUTBE_KISA[rutbe], x + 22, y + 8, 38);
-  takimSimgesiCiz(ctx, renk, x + 22, y + 66, 24, renkCss);
+  ctx.font = `800 ${rutbe === 10 ? 30 : 36}px Georgia, "Times New Roman", serif`;
+  ctx.fillText(RUTBE_KISA[rutbe], x + 19, y + 8, 30);
+  takimSimgesiCiz(ctx, renk, x + 19, y + 60, 22, renkCss);
 }
 
 function resimliKartCiz(ctx, x, y, rutbe, renk, renkCss) {
-  const fx = x + 34;
+  const fx = x + 36;
   const fy = y + 30;
-  const fw = KART_PX_W - 68;
+  const fw = KART_PX_W - 72;
   const fh = KART_PX_H - 60;
   const kirmizi = renkCss === KIRMIZI;
   // İç çerçeve + çapraz çizgi deseni
@@ -231,11 +231,11 @@ function kartYuzuCiz(ctx, rutbe, renkIdx) {
     resimliKartCiz(ctx, x, y, rutbe, renk, renkCss);
   } else if (rutbe === 1) {
     ctx.beginPath();
-    ctx.arc(x + w / 2, y + h / 2, 44, 0, Math.PI * 2);
+    ctx.arc(x + w / 2, y + h / 2, 38, 0, Math.PI * 2);
     ctx.lineWidth = 2;
     ctx.strokeStyle = renkCss;
     ctx.stroke();
-    takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 70, renkCss);
+    takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 62, renkCss);
   } else {
     takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 62, renkCss);
   }

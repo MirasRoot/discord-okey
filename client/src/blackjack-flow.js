@@ -124,7 +124,7 @@ export function normalizeRutbe(r) {
 export function normalizeRenk(c) {
   if (typeof c !== 'string') return null;
   const t = c.trim().toLocaleLowerCase('tr');
-  return RENK_ADLARI[t] ?? RENK_ADLARI[t.replace(/ç/g, 'c')] ?? null;
+  return RENK_ADLARI[t] ?? RENK_ADLARI[t.replace(/ç/g, 'c').replace(/ı/g, 'i')] ?? null;
 }
 
 /** Kartı { rutbe: 1..13, renk } biçimine çevirir; kapalı ya da geçersiz kart null. */
@@ -322,7 +322,7 @@ export function gorunurDugmeler(g, benimKoltugum) {
       d.kartCek = true;
       d.dur = true;
       const iki = el.kartlar.length === 2;
-      const yeter = k.fis >= el.bahis;
+      const yeter = el.bahis > 0 && k.fis >= el.bahis;
       d.ikiyeKatla = iki && yeter;
       const a = normalizeKart(el.kartlar[0]);
       const b = normalizeKart(el.kartlar[1]);
