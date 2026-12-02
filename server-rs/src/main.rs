@@ -2612,19 +2612,19 @@ mod tests {
         walk_to(world, pid, 0.0, 5.0, &mut t);
         match seat {
             0 => {
-                walk_to(world, pid, 0.0, -5.0, &mut t);
-                walk_to(world, pid, -3.6, -5.0, &mut t);
+                walk_to(world, pid, 0.0, -4.5, &mut t);
+                walk_to(world, pid, -3.6, -4.5, &mut t);
             }
             1 => {
-                walk_to(world, pid, 0.0, -5.0, &mut t);
-                walk_to(world, pid, -6.0, -5.0, &mut t);
-                walk_to(world, pid, -6.0, -2.5, &mut t);
+                walk_to(world, pid, 0.0, -4.5, &mut t);
+                walk_to(world, pid, -6.0, -4.5, &mut t);
+                walk_to(world, pid, -6.0, -2.0, &mut t);
             }
             2 => {
-                walk_to(world, pid, -3.6, 0.5, &mut t);
+                walk_to(world, pid, -3.6, 1.0, &mut t);
             }
             3 => {
-                walk_to(world, pid, 0.0, -2.5, &mut t);
+                walk_to(world, pid, 0.0, -2.0, &mut t);
             }
             _ => panic!("geçersiz koltuk: {seat}"),
         }
@@ -2637,8 +2637,8 @@ mod tests {
     fn sit_at_lounge3(world: &mut World, pid: &str) {
         let mut t = Instant::now() + Duration::from_secs(1);
         walk_to(world, pid, 0.0, 5.0, &mut t);
-        walk_to(world, pid, 0.0, -14.0, &mut t);
-        walk_to(world, pid, 4.9, -14.0, &mut t);
+        walk_to(world, pid, 0.0, -9.0, &mut t);
+        walk_to(world, pid, 4.9, -9.0, &mut t);
         assert!(
             world.handle_sit_salon(pid, 3).is_some(),
             "salon koltuk 3 oturma başarısız"

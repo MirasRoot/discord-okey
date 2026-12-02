@@ -12,8 +12,12 @@ const SCENE_ASSET_URLS = {
   tablo_bogaz: new URL('./assets/sahne/tablo_bogaz.webp', import.meta.url).href,
   tablo_galata: new URL('./assets/sahne/tablo_galata.webp', import.meta.url).href,
   afis_cay: new URL('./assets/sahne/afis_cay.webp', import.meta.url).href,
-  tv_bekleme: new URL('./assets/sahne/tv_bekleme.webp', import.meta.url).href,
   tabela_zemin: new URL('./assets/sahne/tabela_zemin.webp', import.meta.url).href,
+  duvar_kilimi: new URL('./assets/sahne/duvar_kilimi.webp', import.meta.url).href,
+  sedir_cicek: new URL('./assets/sahne/sedir_cicek.webp', import.meta.url).href,
+  hat_levha: new URL('./assets/sahne/hat_levha.webp', import.meta.url).href,
+  // Sağ portre yuvası boş (krem paspartu yedeği). Doldurmak için assets/sahne/portre_sag.webp ekleyip
+  // yukarıdaki kalıpla tek satır yaz: portre_sag (anahtar) -> './assets/sahne/portre_sag.webp'
 };
 
 // world.js'de RepeatWrapping ile döşenen sahne dokuları (tek seferlik tablo/afiş/TV/tabela/kilim hariç)

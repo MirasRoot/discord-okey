@@ -1,64 +1,81 @@
 import * as THREE from 'three';
-import { SEMAVER_COUNTER, WALL_INNER } from './constants.js';
 import portreUrl from './assets/ejderha-portre.jpg';
 
-// Çay ocağı duvarında (kuzey) semaver tezgâhının üstünde yaldız çerçeveli absürt portre.
-// Önceki sürüme göre bir tık büyük (0.95x1.42 → 1.2x1.8); duvara asılı, ayrı pano yok.
-// parent: kuzey duvar grubu (kamera duvarın arkasına geçince duvarla birlikte gizlenir).
-export function addCounterPortrait(parent) {
-  const group = new THREE.Group();
-  group.position.set(SEMAVER_COUNTER.x, 0, -WALL_INNER + 0.02);
-  parent.add(group);
+// Emmi köşesindeki portre yuvaları (kuzey duvarı, kilim üstü). Gerçek kişi portresi kullanılmaz:
+// sol yuva ejderha portresi, sağ yuva boş krem paspartu (assets/sahne/portre_sag.webp eklenirse dolar).
 
-  const goldMat = new THREE.MeshStandardMaterial({ color: 0xd4a43c, roughness: 0.34, metalness: 0.78 });
-
-  // Portre: 2:3 oranlı tuval; alt kenarı semaverin tepesinin (~2.09) üstünde
-  const picW = 1.2;
-  const picH = 1.8;
-  const picY = 2.3 + picH / 2;
-  const picZ = 0.06;
-
+export function ejderhaPortreTexture() {
   const tex = new THREE.TextureLoader().load(portreUrl);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
-  // Hafif emissive: loş duvarda da yüz okunur kalsın
-  const canvasMat = new THREE.MeshStandardMaterial({
-    map: tex,
+  return tex;
+}
+
+// Boş yuva yedek tuvali: açık krem paspartu, ince iç pah çizgisi, yazısız
+export function makePassepartoutCanvas(w = 192, h = 288) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d');
+  if (g) {
+    g.fillStyle = '#efe6d2';
+    g.fillRect(0, 0, w, h);
+    const m = Math.round(w * 0.16);
+    g.strokeStyle = 'rgba(150, 128, 96, 0.55)';
+    g.lineWidth = 2;
+    g.strokeRect(m, m, w - m * 2, h - m * 2);
+    g.fillStyle = '#e6dcc5';
+    g.fillRect(m + 2, m + 2, w - m * 2 - 4, h - m * 2 - 4);
+  }
+  return c;
+}
+
+// İnce ahşap-yaldız çerçeveli portre. (x, y, z): resmin merkezi; w x h: resim alanı.
+// frameBatch verilirse çerçeve çıtaları o StaticBatch'e ('gloss' + 'metal') girer (ek çizim çağrısı yok).
+export function addFramedPortrait(parent, { x, y, z, w, h, texture, ry = 0, frameBatch = null }) {
+  const group = new THREE.Group();
+  group.position.set(x, y, z);
+  group.rotation.y = ry;
+  parent.add(group);
+
+  const mat = new THREE.MeshStandardMaterial({
+    map: texture,
     emissive: 0xffffff,
-    emissiveMap: tex,
-    emissiveIntensity: 0.5,
+    emissiveMap: texture,
+    emissiveIntensity: 0.25,
     roughness: 0.7,
   });
-  const canvas = new THREE.Mesh(new THREE.PlaneGeometry(picW, picH), canvasMat);
-  canvas.position.set(0, picY, picZ);
-  group.add(canvas);
+  const pic = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+  pic.position.set(0, 0, 0.02);
+  group.add(pic);
 
-  // Yaldız çerçeve (4 çıta)
-  const t = 0.13;
-  const frameDepth = 0.09;
-  const hBar = new THREE.BoxGeometry(picW + t * 2, t, frameDepth);
-  const vBar = new THREE.BoxGeometry(t, picH, frameDepth);
-  for (const [geo, x, y] of [
-    [hBar, 0, picY + picH / 2 + t / 2],
-    [hBar, 0, picY - picH / 2 - t / 2],
-    [vBar, -picW / 2 - t / 2, picY],
-    [vBar, picW / 2 + t / 2, picY],
-  ]) {
-    const bar = new THREE.Mesh(geo, goldMat);
-    bar.position.set(x, y, picZ);
-    group.add(bar);
+  const t = 0.045; // çıta eni
+  const bars = [
+    [w + t * 2, t, 0, h / 2 + t / 2],
+    [w + t * 2, t, 0, -h / 2 - t / 2],
+    [t, h, -w / 2 - t / 2, 0],
+    [t, h, w / 2 + t / 2, 0],
+  ];
+  if (frameBatch) {
+    frameBatch.push(x, y, z, ry);
+    for (const [bw, bh, bx, by] of bars) {
+      frameBatch.box('gloss', bw, bh, 0.035, bx, by, 0.012, 0x3a2414);
+      // iç kenarda ince yaldız fitil
+      const horiz = bw > bh;
+      const gw = horiz ? bw - t : t * 0.3;
+      const gh = horiz ? t * 0.3 : bh;
+      const gx = horiz ? bx : bx + (bx < 0 ? t * 0.35 : -t * 0.35);
+      const gy = horiz ? by + (by < 0 ? t * 0.35 : -t * 0.35) : by;
+      frameBatch.box('metal', gw, gh, 0.04, gx, gy, 0.014, 0xc99a3c);
+    }
+    frameBatch.pop();
+  } else {
+    const wood = new THREE.MeshStandardMaterial({ color: 0x3a2414, roughness: 0.5 });
+    for (const [bw, bh, bx, by] of bars) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, 0.035), wood);
+      bar.position.set(bx, by, 0.012);
+      group.add(bar);
+    }
   }
-
-  // Çerçevenin üstünde pirinç tablo lambası
-  const lampY = picY + picH / 2 + t + 0.06;
-  const lampArm = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.24, 6), goldMat);
-  lampArm.rotation.x = Math.PI / 2;
-  lampArm.position.set(0, lampY, picZ + 0.12);
-  group.add(lampArm);
-  const lampHood = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.08, 0.6, 10), goldMat);
-  lampHood.rotation.z = Math.PI / 2;
-  lampHood.position.set(0, lampY, picZ + 0.24);
-  group.add(lampHood);
-
   return group;
 }

@@ -4,7 +4,7 @@ import { pathToFileURL } from 'url';
 const ROOT = path.resolve(process.argv[2] || '.');
 const require = createRequire(path.join(ROOT, 'package.json'));
 const WebSocket = require('ws');
-const { OKEY_TABLES, BOX_COLLIDERS, MAP_LIMIT, PLAYER_RADIUS } = await import(
+const { OKEY_TABLES, BOX_COLLIDERS, MAP_LIMIT_X, MAP_LIMIT_Z, PLAYER_RADIUS } = await import(
   pathToFileURL(path.join(ROOT, 'client/src/constants.js')).href
 );
 const URL = process.argv[3] || 'ws://127.0.0.1:3001/ws';
@@ -47,8 +47,12 @@ function segHitsBox(x1, z1, x2, z2, b, pad) {
   return true;
 }
 
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
 function pointBlocked(x, z, pad = BLOCK_PAD) {
-  if (Math.abs(x) > MAP_LIMIT - 0.1 || Math.abs(z) > MAP_LIMIT - 0.1) return true;
+  if (Math.abs(x) > MAP_LIMIT_X - 0.1 || Math.abs(z) > MAP_LIMIT_Z - 0.1) return true;
   return BOX_COLLIDERS.some((b) => Math.abs(x - b.x) < b.halfW + pad && Math.abs(z - b.z) < b.halfD + pad);
 }
 
@@ -59,13 +63,15 @@ function lineClear(a, b, pad = BLOCK_PAD) {
 function planPath(start, goal) {
   if (lineClear(start, goal)) return [goal];
   const nodes = [start, goal];
+  const limX = MAP_LIMIT_X - 0.1;
+  const limZ = MAP_LIMIT_Z - 0.1;
   for (const b of BOX_COLLIDERS) {
     const dx = b.halfW + CORNER_PAD;
     const dz = b.halfD + CORNER_PAD;
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        const px = b.x + sx * dx;
-        const pz = b.z + sz * dz;
+        const px = clamp(b.x + sx * dx, -limX, limX);
+        const pz = clamp(b.z + sz * dz, -limZ, limZ);
         if (!pointBlocked(px, pz)) nodes.push([px, pz]);
       }
     }
@@ -123,7 +129,7 @@ ok('welcome id', a.id != null && b.id != null, `a=${a.id} b=${b.id}`);
 ok('oyuncular state', a.last?.players.length >= 2);
 ok('isim temizleme', b.me()?.name === 'Veli<b>', JSON.stringify(b.me()?.name));
 
-const tp0 = { ...a.me() }; a.send({ t: 'move', x: MAP_LIMIT - 1, z: MAP_LIMIT - 1, ry: 0, anim: 'walk' }); await sleep(250);
+const tp0 = { ...a.me() }; a.send({ t: 'move', x: MAP_LIMIT_X - 1, z: MAP_LIMIT_Z - 1, ry: 0, anim: 'walk' }); await sleep(250);
 ok('ışınlanma kırpıldı', Math.hypot(a.me().x - tp0.x, a.me().z - tp0.z) <= 2.9, `${tp0.x},${tp0.z} -> ${a.me().x},${a.me().z}`);
 await Promise.all([walkTo(a, [5, 5]), walkTo(b, [6, 5])]);
 await sleep(200);
@@ -161,11 +167,11 @@ b.ws.send('{bozuk json');
 b.ws.send('x'.repeat(5000));
 await sleep(300);
 ok('bozuk girdi sonrası bağlantı açık', b.ws.readyState === 1);
-for (let i = 0; i < 100; i++) b.send({ t: 'move', x: -MAP_LIMIT, z: -MAP_LIMIT, ry: 0, anim: 'walk' });
+for (let i = 0; i < 100; i++) b.send({ t: 'move', x: -MAP_LIMIT_X, z: -MAP_LIMIT_Z, ry: 0, anim: 'walk' });
 b.send({ t: 'move', x: 99, z: 0, ry: 0, anim: 'walk' }); await sleep(300);
 ok(
   'sınır clamp',
-  Math.abs(b.me()?.x ?? 0) <= MAP_LIMIT && Math.abs(b.me()?.z ?? 0) <= MAP_LIMIT,
+  Math.abs(b.me()?.x ?? 0) <= MAP_LIMIT_X && Math.abs(b.me()?.z ?? 0) <= MAP_LIMIT_Z,
   `bx=${b.me()?.x},bz=${b.me()?.z}`
 );
 

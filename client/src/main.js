@@ -2,7 +2,16 @@ import * as THREE from 'three';
 import { createAdminPanel } from './admin.js';
 import { createAvatar } from './avatar.js';
 import { createCameraControls } from './camera-controls.js';
-import { INTERACT, LOUNGE_SEATS, MAP_LIMIT, OKEY_TABLE, OKEY_TABLES, WALL_INNER } from './constants.js';
+import {
+  INTERACT,
+  LOUNGE_SEATS,
+  MAP_LIMIT_X,
+  MAP_LIMIT_Z,
+  OKEY_TABLE,
+  OKEY_TABLES,
+  WALL_X,
+  WALL_Z,
+} from './constants.js';
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createTargetHighlight, pickCrosshairTarget, pickProximitySeat } from './hedef.js';
 import { createEfektler } from './efektler.js';
@@ -422,6 +431,7 @@ const keys = new Set();
 let camYaw = 0;
 let camPitch = 0.48;
 let camDistance = 8.4;
+const CEILING_DECOR_HIDE_Y = 4.25; // tavan y=4.4 (WALL_HEIGHT); sarkan tavan öğeleri bu kamera yüksekliğinin üstünde gizli
 let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
@@ -620,7 +630,8 @@ function getPlayerTableId(p) {
 }
 
 // Kamera dış duvarların içinde kalır: origin -> pos doğrusu duvar düzlemini geçiyorsa pos öne çekilir
-const CAM_WALL_LIMIT = WALL_INNER - 0.3;
+const CAM_WALL_X = WALL_X - 0.3;
+const CAM_WALL_Z = WALL_Z - 0.3;
 const CAM_SHOULDER_RIGHT = 0.45;
 const CAM_SHOULDER_UP = 0.25;
 const HEAD_CENTER_STAND = 1.56;
@@ -649,13 +660,12 @@ function tablePeerOpacity(p, viewTable, viewSeat, viewerIsYanci = false) {
 
 function constrainCameraToRoom(origin, pos) {
   let t = 1;
-  const L = CAM_WALL_LIMIT;
   const dx = pos.x - origin.x;
   const dz = pos.z - origin.z;
-  if (pos.x > L && dx > 1e-6) t = Math.min(t, (L - origin.x) / dx);
-  else if (pos.x < -L && dx < -1e-6) t = Math.min(t, (-L - origin.x) / dx);
-  if (pos.z > L && dz > 1e-6) t = Math.min(t, (L - origin.z) / dz);
-  else if (pos.z < -L && dz < -1e-6) t = Math.min(t, (-L - origin.z) / dz);
+  if (pos.x > CAM_WALL_X && dx > 1e-6) t = Math.min(t, (CAM_WALL_X - origin.x) / dx);
+  else if (pos.x < -CAM_WALL_X && dx < -1e-6) t = Math.min(t, (-CAM_WALL_X - origin.x) / dx);
+  if (pos.z > CAM_WALL_Z && dz > 1e-6) t = Math.min(t, (CAM_WALL_Z - origin.z) / dz);
+  else if (pos.z < -CAM_WALL_Z && dz < -1e-6) t = Math.min(t, (-CAM_WALL_Z - origin.z) / dz);
   if (t < 1) {
     t = Math.max(0, t);
     pos.set(origin.x + dx * t, origin.y + (pos.y - origin.y) * t, origin.z + dz * t);
@@ -663,8 +673,8 @@ function constrainCameraToRoom(origin, pos) {
 }
 
 function clampCameraXZToRoom(pos) {
-  pos.x = clamp(pos.x, -CAM_WALL_LIMIT, CAM_WALL_LIMIT);
-  pos.z = clamp(pos.z, -CAM_WALL_LIMIT, CAM_WALL_LIMIT);
+  pos.x = clamp(pos.x, -CAM_WALL_X, CAM_WALL_X);
+  pos.z = clamp(pos.z, -CAM_WALL_Z, CAM_WALL_Z);
 }
 
 function updateLocalAvatarVisibility(me) {
@@ -735,7 +745,7 @@ function addPlayer(data) {
             ry: data.ry || 0,
             anim: data.anim || 'idle',
             t: performance.now(),
-            mapLimit: MAP_LIMIT,
+            mapLimit: { x: MAP_LIMIT_X, z: MAP_LIMIT_Z },
           })
         : null,
     avatar,
@@ -1285,7 +1295,7 @@ function handleServerMessage(msg) {
             ry: remote.ry,
             anim: remote.anim,
             t: recvNow,
-            mapLimit: MAP_LIMIT,
+            mapLimit: { x: MAP_LIMIT_X, z: MAP_LIMIT_Z },
           });
         }
         if (isHidden) {
@@ -2103,6 +2113,9 @@ function animate(now) {
 
   updateCamera(me, dt);
   camera.updateMatrixWorld();
+  // Kamera tavana yaklaşınca/üstüne çıkınca vantilatör, avize ve hoparlör gizlenir; görünürken vantilatörler döner
+  world.setCeilingVisible(camera.position.y < CEILING_DECOR_HIDE_Y);
+  world.update(dt);
   updateLocalAvatarVisibility(me);
   updateInteractions(me);
 
