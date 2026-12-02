@@ -3,6 +3,7 @@ import {
   ATARI_SPOT,
   BOX_COLLIDERS,
   CIRCLE_COLLIDERS,
+  EMMI_GLASS_CHAIRS,
   EMMI_GLASS_TABLE,
   EMMI_ROUND_TABLES,
   EMMI_STOOLS,
@@ -586,7 +587,11 @@ export function buildWorld(scene) {
   B.box('gloss', spanX, 0.08, 0.52, 0, WAINSCOT, -WZ - 0.18, C.woodDark);
   B.box('gloss', spanX, 0.08, 0.52, 0, WAINSCOT, WZ + 0.18, C.woodDark);
   B.box('gloss', 0.52, 0.08, depthZ, -WX - 0.18, WAINSCOT, 0, C.woodDark);
-  B.box('gloss', 0.52, 0.08, depthZ, WX + 0.18, WAINSCOT, 0, C.woodDark);
+  // Doğu pervazı Emmi köşesi ahşap panelini (z -12…-5) kesmez; yalnız panel güneyinde çizilir
+  {
+    const eastTrimLen = WZ - EMMI_PANEL_Z1;
+    B.box('gloss', 0.52, 0.08, eastTrimLen, WX + 0.18, WAINSCOT, (EMMI_PANEL_Z1 + WZ) / 2, C.woodDark);
+  }
   // Lambri panel çıtaları (dikey, her 1.5 m)
   for (let x = -WX + 0.75; x < WX; x += 1.5) {
     B.box('matte', 0.06, WAINSCOT - 0.2, 0.04, x, WAINSCOT / 2, -WZ + 0.06, C.woodDark);
@@ -802,7 +807,12 @@ export function buildWorld(scene) {
 
   // TV yeri: çerçeve + boş ekran + ses çubuğu (ileride ortak YouTube TV'si)
   NB.box('gloss', TV_SPOT.width + 0.16, TV_SPOT.height + 0.16, 0.1, TV_SPOT.x, TV_SPOT.y, -WZ + 0.05, C.black);
-  NB.box('gloss', TV_SPOT.width * 0.55, 0.1, 0.12, TV_SPOT.x, TV_SPOT.y - TV_SPOT.height / 2 - 0.16, -WZ + 0.07, C.iron);
+  {
+    // Ses çubuğu: lambri pervazının (üst yüz y=1.14) üstünde ve ekranın (alt yüz y=1.24375) altında
+    const sbH = 0.07;
+    const sbY = Math.max(WAINSCOT + 0.06 + sbH / 2, TV_SPOT.y - TV_SPOT.height / 2 - sbH / 2 - 0.01);
+    NB.box('gloss', TV_SPOT.width * 0.55, sbH, 0.08, TV_SPOT.x, sbY, -WZ + 0.142, C.iron);
+  }
   const tvScreen = makeTvScreen(TV_SPOT.width, TV_SPOT.height);
   tvScreen.position.set(TV_SPOT.x, TV_SPOT.y, -WZ + 0.105);
   wallGroups.north.add(tvScreen);
@@ -1274,8 +1284,8 @@ export function buildWorld(scene) {
         B.box('metal', 0.03, 0.03, td - 0.06, g.x + lx * (g.halfW - 0.03), 0.06, g.z, 0xd4a43c);
       }
       B.cyl('gloss', 0.07, 0.06, 0.03, 12, g.x + 0.08, ty + 0.03, g.z - 0.35, 0xf0eee8); // kül tablası
-      for (const cz of [-6.25, -6.95]) {
-        B.push(15.1, 0, cz, Math.PI / 2);
+      for (const ch of EMMI_GLASS_CHAIRS) {
+        B.push(ch.x, 0, ch.z, Math.PI / 2);
         B.box('matte', 0.46, 0.09, 0.44, 0, 0.47, 0, 0x71849a);
         B.add('matte', boxGeo(0.46, 0.46, 0.07), 0x71849a, 0, 0.76, -0.22, -0.12, 0, 0);
         B.box('matte', 0.07, 0.3, 0.3, -0.2, 0.62, -0.08, 0x6a7d92);

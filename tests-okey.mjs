@@ -6,7 +6,7 @@ import { pathToFileURL } from 'url';
 const ROOT = path.resolve(process.argv[2] || '.');
 const require = createRequire(path.join(ROOT, 'package.json'));
 const WebSocket = require('ws');
-const { OKEY_TABLES, BOX_COLLIDERS, MAP_LIMIT, PLAYER_RADIUS } = await import(
+const { OKEY_TABLES, BOX_COLLIDERS, MAP_LIMIT_X, MAP_LIMIT_Z, PLAYER_RADIUS } = await import(
   pathToFileURL(path.join(ROOT, 'client/src/constants.js')).href
 );
 const URL = process.argv[3] || 'ws://127.0.0.1:3001/ws';
@@ -50,8 +50,12 @@ function segHitsBox(x1, z1, x2, z2, b, pad) {
   return true;
 }
 
+function clamp(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
 function pointBlocked(x, z, pad = BLOCK_PAD) {
-  if (Math.abs(x) > MAP_LIMIT - 0.1 || Math.abs(z) > MAP_LIMIT - 0.1) return true;
+  if (Math.abs(x) > MAP_LIMIT_X - 0.1 || Math.abs(z) > MAP_LIMIT_Z - 0.1) return true;
   return BOX_COLLIDERS.some((b) => Math.abs(x - b.x) < b.halfW + pad && Math.abs(z - b.z) < b.halfD + pad);
 }
 
@@ -62,13 +66,15 @@ function lineClear(a, b, pad = BLOCK_PAD) {
 function planPath(start, goal) {
   if (lineClear(start, goal)) return [goal];
   const nodes = [start, goal];
+  const limX = MAP_LIMIT_X - 0.1;
+  const limZ = MAP_LIMIT_Z - 0.1;
   for (const b of BOX_COLLIDERS) {
     const dx = b.halfW + CORNER_PAD;
     const dz = b.halfD + CORNER_PAD;
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
-        const px = b.x + sx * dx;
-        const pz = b.z + sz * dz;
+        const px = clamp(b.x + sx * dx, -limX, limX);
+        const pz = clamp(b.z + sz * dz, -limZ, limZ);
         if (!pointBlocked(px, pz)) nodes.push([px, pz]);
       }
     }

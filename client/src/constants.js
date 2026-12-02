@@ -12,12 +12,12 @@ export const MAP_SIZE = 36;
 export const WALL_HEIGHT = 4.4;
 export const PLAYER_RADIUS = 0.42;
 
-// Yeni oyuncu doğma bölgesi (güney-orta, kuzeye bakış) — server-rs/src/world.rs ile eşleşir
+// Yeni oyuncu doğma bölgesi (güney-orta, kuzeye bakış; varsayılan kamera güney duvarına çarpmaz) — server-rs/src/world.rs ile eşleşir
 export const SPAWN_ZONE = {
-  minX: -2.5,
-  maxX: 2.5,
-  minZ: 8.5,
-  maxZ: 10.0,
+  minX: -1.5,
+  maxX: 1.5,
+  minZ: 2.5,
+  maxZ: 4.0,
   ry: Math.PI,
 };
 
@@ -184,18 +184,29 @@ export const PLANTER_SPOTS = [
 export const ATARI_SPOT = { x: -16.6, z: -1.5, r: 0.55 };
 
 // KD "Emmi köşesi" mobilyası (referans fotoğraf kesiti; sedir LOUNGE_SEATS 0-2 ile hizalı).
-// Sedirin kendisi çarpışma kutusu almaz: koltuk noktaları sedirin üstünde ve kutu dışında kalmalı (world.rs testi).
+// Sedir ve cam masa sandalyeleri sunucu çarpışma kutusu almaz (koltuk noktaları sedirin üstünde, world.rs testi);
+// yalnız istemci DECOR_CIRCLES ile dekor çarpışması alır (TV kanepeleriyle aynı yöntem).
 export const EMMI_ROUND_TABLES = [
   { x: 13.0, z: -10.2, r: 0.45 },
   { x: 15.3, z: -10.2, r: 0.45 },
 ];
 export const EMMI_GLASS_TABLE = { x: 16.0, z: -6.6, halfW: 0.4, halfD: 0.7 };
+export const EMMI_GLASS_CHAIRS = [
+  { x: 15.1, z: -6.25, r: 0.26 },
+  { x: 15.1, z: -6.95, r: 0.26 },
+];
 export const EMMI_STOOLS = [
   { x: 10.1, z: -8.6, half: 0.2 },
   { x: 10.4, z: -9.6, half: 0.2 },
 ];
+// L-sedir istemci dekor daireleri: kuzey kolu x 9.8–17.46 / z -11.96…-11.05, doğu kolu x 16.55–17.46 / z -11.05…-6.0
+// (oturma noktaları dairelerin içinde, kalkış noktaları LOUNGE_SEATS 0-2 standX/standZ ve erişim koridoru dışında)
+const EMMI_SEDIR_CIRCLES = [
+  ...[10.25, 11.0, 11.75, 12.5, 13.25, 14.0, 14.75, 15.5, 16.25, 17.0].map((x) => ({ x, z: -11.5, r: 0.45 })),
+  ...[-10.75, -10.0, -9.25, -8.5, -7.75, -7.0, -6.45].map((z) => ({ x: 17.0, z, r: 0.45 })),
+];
 
-// Küçük dekor engelleri (saksılar, atari dolabı, divan, TV sehpası ve kanepeler) — yalnız istemci
+// Küçük dekor engelleri (saksılar, atari dolabı, divan, TV sehpası/kanepeleri, sedir ve cam masa sandalyeleri) — yalnız istemci
 export const DECOR_CIRCLES = [
   ...PLANTER_SPOTS,
   ATARI_SPOT,
@@ -204,6 +215,8 @@ export const DECOR_CIRCLES = [
   TV_TABLE, // TV sehpası
   // TV kanepeleri (her biri iki daire; oturma yerleri dairelerin içinde, kalkış noktaları dışında)
   ...TV_SOFAS.flatMap((s) => [-0.5, 0.5].map((o) => ({ x: s.x + Math.cos(s.ry) * o, z: s.z - Math.sin(s.ry) * o, r: 0.55 }))),
+  ...EMMI_SEDIR_CIRCLES,
+  ...EMMI_GLASS_CHAIRS,
 ];
 
 // AABB çarpışma kutuları — server-rs/src/world.rs ile eşleşir (masalar + OTHER_STATIC_BOXES)

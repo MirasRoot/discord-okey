@@ -25,9 +25,9 @@ pub const MAP_LIMIT_X: f64 = 17.0; // iç duvar yüzü ±17.5 (constants.js MAP_
 pub const MAP_LIMIT_Z: f64 = 11.5; // iç duvar yüzü ±12.0 (constants.js MAP_LIMIT_Z)
 #[allow(dead_code)]
 pub const MAP_LIMIT: f64 = MAP_LIMIT_X; // geriye uyum takma adı
-const SPAWN_X_HALF: f64 = 2.5; // doğma alanı X ∈ [-2.5, 2.5]
-const SPAWN_Z_MIN: f64 = 8.5; // doğma alanı Z ∈ [8.5, 10.0], kuzeye bakış
-const SPAWN_Z_MAX: f64 = 10.0;
+const SPAWN_X_HALF: f64 = 1.5; // doğma alanı X ∈ [-1.5, 1.5]
+const SPAWN_Z_MIN: f64 = 2.5; // doğma alanı Z ∈ [2.5, 4.0], kuzeye bakış (kamera güney duvarına çarpmaz)
+const SPAWN_Z_MAX: f64 = 4.0;
 pub const TICK_MS: u64 = 40; // 1000 / 25 = 25 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
@@ -8256,6 +8256,14 @@ mod tests {
         }
 
         // Doğma noktası köşeleri ve rastgele örnekleri harita içinde, statik kutu dışında ve kuzeye dönük
+        assert!(
+            SPAWN_Z_MAX + 8.4 * 0.48_f64.cos() <= MAP_LIMIT_Z + 0.2,
+            "doğma alanında varsayılan kuzey kamerası güney duvar kısıtına (11.7) çarpmamalı"
+        );
+        assert!(
+            SPAWN_X_HALF < 3.6 - TABLE_HALF_EXTENT - PLAYER_RADIUS,
+            "doğma alanı boş güney okey masa yuvalarının (±3.6, 5.0) dışında kalmalı"
+        );
         for (x, z) in [
             (-SPAWN_X_HALF, SPAWN_Z_MIN),
             (SPAWN_X_HALF, SPAWN_Z_MIN),
