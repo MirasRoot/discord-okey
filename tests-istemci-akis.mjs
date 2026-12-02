@@ -67,6 +67,7 @@ import {
   PLANTER_SPOTS,
   PLAYER_RADIUS,
   SPAWN_ZONE,
+  STATION_ACTIVE,
   TV_SPOT,
   WALL_INNER,
   WALL_X,
@@ -81,7 +82,8 @@ import {
   distanceGain,
   isSeatedPlayer,
 } from './client/src/efektler.js';
-import { makeTileable } from './client/src/world-textures.js';
+import * as worldTextures from './client/src/world-textures.js';
+const { makeTileable } = worldTextures;
 import { buildTableRules } from './client/src/okey-kurallar.js';
 
 let passed = 0;
@@ -2305,6 +2307,77 @@ test('createRemoteInterp: X ve Z harita sınırlarını ayrı ayrı uygular', ()
   interpX.push(100, MAP_LIMIT_X - 0.1, 0, 0, 'walk');
   const poseX = interpX.sample(300);
   assert.ok(Math.abs(poseX.x - MAP_LIMIT_X) < 1e-9, `X sınırı MAP_LIMIT_X'e kırpılmalıydı: ${poseX.x}`);
+});
+
+// --- 19) Mekân 4 M3: silinen doku referansları yok, yeni dokular + STATION_ACTIVE + world dış API'si ---
+test('Mekân 4 M3: silinen dokulara ve carpetTexture fonksiyonuna referans kalmadı, yeni 4 doku tanımlı', () => {
+  assert.equal(typeof worldTextures.carpetTexture, 'undefined');
+
+  const removedTokens = [
+    'cini_duvar',
+    'cini_kusak',
+    'afis_cay',
+    'tabela_zemin',
+    'kilim_kirmizi',
+    'kilim_lacivert',
+    'carpetTexture',
+    'makeTextSign',
+  ];
+  const worldFiles = [
+    './client/src/world.js',
+    './client/src/world-textures.js',
+    './client/src/world-materials.js',
+    './client/src/world-kahvehane.js',
+    './client/src/world-emmi.js',
+    './client/src/world-salon.js',
+  ];
+  const sources = new Map();
+  for (const rel of worldFiles) {
+    const src = fs.readFileSync(new URL(rel, import.meta.url), 'utf8');
+    sources.set(rel, src);
+    for (const tok of removedTokens) {
+      assert.equal(src.includes(tok), false, `${rel} içinde silinen referans bulundu: ${tok}`);
+    }
+  }
+
+  const texturesSrc = sources.get('./client/src/world-textures.js');
+  const materialsSrc = sources.get('./client/src/world-materials.js');
+  for (const key of ['siva_tutun', 'salon_hali', 'salon_duvar', 'tablo_harita']) {
+    assert.ok(texturesSrc.includes(`${key}:`), `world-textures.js içinde ${key} eksik`);
+    assert.ok(materialsSrc.includes(`'${key}'`), `world-materials.js içinde ${key} eksik`);
+  }
+  const tileableMatch = texturesSrc.match(/const\s+TILEABLE_SCENE_ASSETS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(tileableMatch, 'TILEABLE_SCENE_ASSETS bulunamadı');
+  for (const key of ['siva_tutun', 'salon_hali', 'salon_duvar']) {
+    assert.ok(tileableMatch[1].includes(`'${key}'`), `${key} TILEABLE_SCENE_ASSETS içinde olmalı`);
+  }
+  assert.equal(tileableMatch[1].includes("'tablo_harita'"), false, 'tablo_harita döşenebilir olmamalı');
+
+  assert.deepEqual(STATION_ACTIVE, {
+    okey: true,
+    blackjack: false,
+    bilardo: false,
+    rulet: false,
+    poker: false,
+    atari: false,
+    dart: false,
+    tavla: false,
+  });
+
+  const worldSrc = sources.get('./client/src/world.js');
+  for (const symbol of [
+    'export function resolvePlayerCollisions',
+    'export function isLowEnd',
+    'export function buildWorld',
+    'tvScreen',
+    'update(dt)',
+    'setCeilingVisible(visible)',
+    'setPointLightCount(n)',
+    'setTextureQuality(opts)',
+    'setOkeyDecorVisible(',
+  ]) {
+    assert.ok(worldSrc.includes(symbol), `world.js dışa dönük API öğesi eksik: ${symbol}`);
+  }
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
