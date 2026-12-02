@@ -259,3 +259,15 @@ export const INTRO_STORAGE_KEY = 'kahvehane.introSonGosterim';
 export const INTRO_START_TIMEOUT_MS = 1500;
 // Oynatma başladıktan sonra intro'nun en fazla kalacağı süre (takılan akışa karşı emniyet)
 export const INTRO_MAX_PLAY_MS = 15000;
+
+// İstasyonların aktiflik durumu (yalnız istemci; false olanlar "YAKINDA" görsel diliyle örtülür)
+export const STATION_ACTIVE = {
+  okey: true,
+  blackjack: false,
+  bilardo: false,
+  rulet: false,
+  poker: false,
+  atari: false,
+  dart: false,
+  tavla: false,
+};
