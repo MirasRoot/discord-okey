@@ -1,0 +1,14 @@
+[package]
+name = "blackjack-kural"
+version = "0.1.0"
+edition = "2021"
+description = "Blackjack saf Rust kural motoru"
+
+[lib]
+
+[dependencies]
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+rand_chacha = "0.3"
