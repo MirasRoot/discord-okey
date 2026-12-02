@@ -125,12 +125,19 @@ export function createWorldMaterials() {
     roughness: 0.9,
   });
 
+  // Salon duvarı (yalnız oyun salonu): iç duvarın salon yüzü (-X) anahtar ışığı hiç almaz, kuzey/batı
+  // yüzleri de nokta ışık menzilinin kıyısında kalır. Yeni ışık eklemeden okunur olsun diye dokunun
+  // kendisinden hafif öz ışıma (tablo malzemelerindeki yöntem); kahvehane malzemelerine dokunmaz.
+  const salonDuvarTex = sceneTexture('salon_duvar', {
+    wrapS: THREE.RepeatWrapping,
+    wrapT: THREE.RepeatWrapping,
+    fallbackColor: '#18342a',
+  });
   const salonDuvar = new THREE.MeshStandardMaterial({
-    map: sceneTexture('salon_duvar', {
-      wrapS: THREE.RepeatWrapping,
-      wrapT: THREE.RepeatWrapping,
-      fallbackColor: '#18342a',
-    }),
+    map: salonDuvarTex,
+    emissive: 0xffffff,
+    emissiveMap: salonDuvarTex,
+    emissiveIntensity: 0.45,
     roughness: 0.82,
   });
 

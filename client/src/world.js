@@ -434,13 +434,14 @@ export function buildWorld(scene) {
     }
     wallBatch.box('matte', 0.06, 0.1, d, seg.maxX + 0.025, H - 0.055, cz, C.cornice);
 
-    // Oyun salonu yüzü (-X, x = seg.minX = -5.2): maun lambri + pirinç çıta + salon duvarı
+    // Oyun salonu yüzü (-X, x = seg.minX = -5.2): maun lambri + pirinç çıta + salon duvarı.
+    // Bu yüz anahtar ışığı (+X yönünden) hiç almadığından lambri bir ton açık maunla boyanır.
     if (isFullHeight) {
-      wallBatch.box('matte', 0.016, WAINSCOT_SALON, d, seg.minX + 0.002, WAINSCOT_SALON / 2, cz, C.mahogany);
+      wallBatch.box('matte', 0.016, WAINSCOT_SALON, d, seg.minX + 0.002, WAINSCOT_SALON / 2, cz, C.mahoganyLight);
       for (let z = seg.minZ + 0.9; z <= seg.maxZ - 0.85; z += 1.6) {
-        wallBatch.box('gloss', 0.014, 0.64, 1.2, seg.minX - 0.007, 0.5, z, C.mahoganyDark);
+        wallBatch.box('gloss', 0.014, 0.64, 1.2, seg.minX - 0.007, 0.5, z, C.mahogany);
       }
-      wallBatch.box('gloss', 0.034, 0.06, d, seg.minX - 0.007, WAINSCOT_SALON, cz, C.mahoganyDark);
+      wallBatch.box('gloss', 0.034, 0.06, d, seg.minX - 0.007, WAINSCOT_SALON, cz, C.mahogany);
       wallBatch.box('metal', 0.02, 0.024, d, seg.minX - 0.006, WAINSCOT_SALON + 0.045, cz, C.brass);
       const upperH = seg.maxY - WAINSCOT_SALON;
       wallBatch.planeUV(
