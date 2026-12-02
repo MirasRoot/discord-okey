@@ -163,11 +163,31 @@ export const LOUNGE_SEATS = [
   { index: 6, x: 12.117, z: -8.089, ry: -2.79, standX: 11.773, standZ: -9.028, lookAt: TV_LOOK },
 ];
 
-// Güneydoğu tavla masaları
+// Güneydoğu tavla masaları — server-rs/src/world.rs TAVLA_TABLE_DEFS ile eşleşir.
 export const SIDE_TABLES = [
   { x: 14.0, z: 8.0, r: 0.65 },
   { x: 18.0, z: 8.0, r: 0.65 },
 ];
+
+export const TAVLA_TABLE_Y = 0.76; // masa üst yüzeyi (world-kahvehane.js silindir y=0.72, h=0.08)
+
+function buildTavlaSeats(tableId, tx, tz) {
+  // Koltuk 0 (Beyaz): -x taburesi, masaya (+x) bakar; Koltuk 1 (Siyah): +x taburesi, masaya (-x) bakar.
+  // z+1.05 taburesi izleyici/dekor kalır. server-rs/src/world.rs TAVLA_TABLE_DEFS ile eşleşir.
+  return [
+    { tableId, index: 0, x: tx - 1.05, z: tz, ry: Math.PI / 2, standX: tx - 1.65, standZ: tz },
+    { tableId, index: 1, x: tx + 1.05, z: tz, ry: -Math.PI / 2, standX: tx + 1.65, standZ: tz },
+  ];
+}
+
+export const TAVLA_TABLES = SIDE_TABLES.map((st, id) => ({
+  id,
+  x: st.x,
+  z: st.z,
+  r: st.r,
+  y: TAVLA_TABLE_Y,
+  seats: buildTavlaSeats(id, st.x, st.z),
+}));
 
 // Saksı, atari dolabı ve blackjack tabure konumları (adlandırılmış sabitler; indeks bağımlılığı yok)
 export const PLANTER_SPOTS = [
@@ -269,5 +289,5 @@ export const STATION_ACTIVE = {
   poker: false,
   atari: false,
   dart: false,
-  tavla: false,
+  tavla: true,
 };

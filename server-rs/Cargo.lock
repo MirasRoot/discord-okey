@@ -568,6 +568,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tavla-kural",
  "tokio",
 ]
 
@@ -1158,6 +1159,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tavla-kural"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.8",
+ "serde",
 ]
 
 [[package]]

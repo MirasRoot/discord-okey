@@ -66,8 +66,10 @@ import {
   OKEY_TABLES,
   PLANTER_SPOTS,
   PLAYER_RADIUS,
+  SIDE_TABLES,
   SPAWN_ZONE,
   STATION_ACTIVE,
+  TAVLA_TABLES,
   TV_SPOT,
   WALL_HEIGHT,
   WALL_INNER,
@@ -1986,11 +1988,14 @@ test('efektler: mesafe kazancı tam, azalan, 10 m ötesi sessiz', () => {
   assert.equal(distanceGain(-1), 0);
 });
 
-test('efektler: oturma durumu seat/salon/yanci ile', () => {
+test('efektler: oturma durumu seat/salon/yanci/tavla ile', () => {
   assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null }), false);
   assert.equal(isSeatedPlayer({ seat: 0, salon: null, yanci: null }), true);
   assert.equal(isSeatedPlayer({ seat: null, salon: 2, yanci: null }), true);
   assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: 1 }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null, blackjack: 2 }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null, tavla: { masa: 0, koltuk: 1 } }), true);
+  assert.equal(isSeatedPlayer({ seat: null, salon: null, yanci: null, tavlaSeat: 0 }), true);
   assert.equal(isSeatedPlayer(null), false);
 });
 
@@ -2142,6 +2147,47 @@ test('Mekân 4: constants.js ve server-rs/src/world.rs harita/duvar/koltuk/kutu 
       );
     }
   }
+
+  // 8) Tavla masaları (Mekân 4 TAVLA_TABLE_DEFS + server-rs/src/tavla.rs koltuk/kalkış ofsetleri)
+  const tavlaRs = fs.readFileSync(new URL('./server-rs/src/tavla.rs', import.meta.url), 'utf8');
+  const tavlaBlock = worldRs.match(
+    /pub\s+const\s+TAVLA_TABLE_DEFS:\s*\[\(f64,\s*f64\);\s*\d+\]\s*=\s*\[([\s\S]*?)\];/
+  );
+  assert.ok(tavlaBlock, 'world.rs TAVLA_TABLE_DEFS bulunamadı');
+  const serverTavlaTables = [...tavlaBlock[1].matchAll(/\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)/g)].map(
+    (m) => ({ x: Number(m[1]), z: Number(m[2]) })
+  );
+  const tavlaNum = (name) => {
+    const m = tavlaRs.match(new RegExp(`pub\\s+const\\s+${name}:\\s*f64\\s*=\\s*([-\\d.]+);`));
+    assert.ok(m, `tavla.rs içinde ${name} sabiti bulunamadı`);
+    return Number(m[1]);
+  };
+  const seatOffX = tavlaNum('TAVLA_SEAT_OFFSET_X');
+  const standOffX = tavlaNum('TAVLA_STAND_OFFSET_X');
+
+  assert.equal(TAVLA_TABLES.length, serverTavlaTables.length);
+  assert.equal(SIDE_TABLES.length, serverTavlaTables.length);
+  assert.deepEqual(serverTavlaTables, [
+    { x: 14.0, z: 8.0 },
+    { x: 18.0, z: 8.0 },
+  ]);
+  for (let i = 0; i < serverTavlaTables.length; i++) {
+    approx(SIDE_TABLES[i].x, serverTavlaTables[i].x, `SIDE_TABLES[${i}].x`);
+    approx(SIDE_TABLES[i].z, serverTavlaTables[i].z, `SIDE_TABLES[${i}].z`);
+    approx(TAVLA_TABLES[i].x, serverTavlaTables[i].x, `TAVLA_TABLES[${i}].x`);
+    approx(TAVLA_TABLES[i].z, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].z`);
+    assert.equal(TAVLA_TABLES[i].seats.length, 2);
+    approx(TAVLA_TABLES[i].seats[0].x, serverTavlaTables[i].x - seatOffX, `TAVLA_TABLES[${i}].seats[0].x`);
+    approx(TAVLA_TABLES[i].seats[0].z, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[0].z`);
+    approx(TAVLA_TABLES[i].seats[0].ry, Math.PI / 2, `TAVLA_TABLES[${i}].seats[0].ry`);
+    approx(TAVLA_TABLES[i].seats[0].standX, serverTavlaTables[i].x - standOffX, `TAVLA_TABLES[${i}].seats[0].standX`);
+    approx(TAVLA_TABLES[i].seats[0].standZ, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[0].standZ`);
+    approx(TAVLA_TABLES[i].seats[1].x, serverTavlaTables[i].x + seatOffX, `TAVLA_TABLES[${i}].seats[1].x`);
+    approx(TAVLA_TABLES[i].seats[1].z, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[1].z`);
+    approx(TAVLA_TABLES[i].seats[1].ry, -Math.PI / 2, `TAVLA_TABLES[${i}].seats[1].ry`);
+    approx(TAVLA_TABLES[i].seats[1].standX, serverTavlaTables[i].x + standOffX, `TAVLA_TABLES[${i}].seats[1].standX`);
+    approx(TAVLA_TABLES[i].seats[1].standZ, serverTavlaTables[i].z, `TAVLA_TABLES[${i}].seats[1].standZ`);
+  }
 });
 
 test('Mekân 4: crossesDivider istemci-sunucu örnek segment tablosuyla eşleşir', () => {
@@ -2184,7 +2230,7 @@ test('Mekân 4: crossesDivider istemci-sunucu örnek segment tablosuyla eşleşi
   assert.equal(crossesDivider(-4, 0, Infinity, 0), false);
 });
 
-test('Mekân 4: doğmadan her GAME_ZONE yakınına ve LOUNGE kalkışına kapıdan geçen BFS yolu vardır', () => {
+test('Mekân 4: doğmadan her GAME_ZONE yakınına ve LOUNGE/TAVLA kalkışına kapıdan geçen BFS yolu vardır', () => {
   const STEP = 0.2; // <= 0.25 m
   const minX = -MAP_LIMIT_X;
   const minZ = -MAP_LIMIT_Z;
@@ -2262,6 +2308,17 @@ test('Mekân 4: doğmadan her GAME_ZONE yakınına ve LOUNGE kalkışına kapıd
     assert.equal(visited[gid], 1, `doğmadan LOUNGE_SEATS[${i}] kalkışına yol bulunamadı`);
   }
 
+  // 1b) Her TAVLA_TABLES koltuğu kalkış noktasına yol var
+  for (let ti = 0; ti < TAVLA_TABLES.length; ti++) {
+    for (let si = 0; si < TAVLA_TABLES[ti].seats.length; si++) {
+      const s = TAVLA_TABLES[ti].seats[si];
+      const [gx, gz] = snap(s.standX, s.standZ);
+      const gid = idxOf(gx, gz);
+      assert.equal(blocked[gid], 0, `TAVLA_TABLES[${ti}].seats[${si}] kalkış hücresi engelli`);
+      assert.equal(visited[gid], 1, `doğmadan TAVLA_TABLES[${ti}].seats[${si}] kalkışına yol bulunamadı`);
+    }
+  }
+
   // 2) Her GAME_ZONE yakınına kapı açıklığından geçen yol var
   for (const [name, z] of Object.entries(GAME_ZONES)) {
     const nearX = z.x + z.halfW + PLAYER_RADIUS + 0.3;
@@ -2291,6 +2348,149 @@ test('Mekân 4: doğmadan her GAME_ZONE yakınına ve LOUNGE kalkışına kapıd
     }
     assert.equal(passedDoor, true, `GAME_ZONES.${name} yolu kapıdan geçmeliydi`);
   }
+});
+
+test('hedef: tavla taburesi menzil içi/dışı, dolu, duvar arkası ve oturan oyuncuya yumruk engeli', () => {
+  const tbl = TAVLA_TABLES[0];
+  const s0 = tbl.seats[0];
+  const emptyOcc = [
+    [null, null],
+    [null, null],
+  ];
+
+  // 1) Yakınlık seçimi: boş tabure seçilir, doluysa atlanır
+  const me = { id: 'p1', x: s0.standX, z: s0.standZ };
+  const near = pickProximitySeat({
+    me,
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: emptyOcc,
+  });
+  assert.equal(near?.kind, 'tavla_seat');
+  assert.equal(near?.tableId, 0);
+  assert.equal(near?.index, 0);
+  assert.equal(near?.canSit, true);
+
+  const occupied = pickProximitySeat({
+    me,
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: [
+      ['p2', null],
+      [null, null],
+    ],
+  });
+  assert.equal(occupied, null);
+
+  // 2) Crosshair: menzil içi seçilir, menzil dışı ve dolu reddedilir
+  const hitNear = pickCrosshairTarget({
+    rayOrigin: { x: s0.x - 1.4, y: 0.35, z: s0.z },
+    rayDir: { x: 1, y: 0, z: 0 },
+    me: { id: 'p1', x: s0.x - 1.4, z: s0.z },
+    players: [],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: emptyOcc,
+  });
+  assert.equal(hitNear?.kind, 'tavla_seat');
+  assert.equal(hitNear.tableId, 0);
+  assert.equal(hitNear.index, 0);
+  assert.equal(hitNear.canSit, true);
+
+  const hitFar = pickCrosshairTarget({
+    rayOrigin: { x: s0.x - 3.0, y: 0.35, z: s0.z },
+    rayDir: { x: 1, y: 0, z: 0 },
+    me: { id: 'p1', x: s0.x - 3.0, z: s0.z },
+    players: [],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: emptyOcc,
+  });
+  assert.equal(hitFar, null);
+
+  const hitOcc = pickCrosshairTarget({
+    rayOrigin: { x: s0.x - 1.4, y: 0.35, z: s0.z },
+    rayDir: { x: 1, y: 0, z: 0 },
+    me: { id: 'p1', x: s0.x - 1.4, z: s0.z },
+    players: [],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: TAVLA_TABLES,
+    tavlaSeatsOccupied: [
+      ['p2', null],
+      [null, null],
+    ],
+  });
+  assert.equal(hitOcc, null);
+
+  // 3) İç duvar arkasındaki tavla taburesi seçilmez (crosshair ve proximity)
+  const meWall = { id: 'p1', x: -4.2, z: 5.0 };
+  const wallTavlaTables = [
+    {
+      id: 0,
+      x: -6.5,
+      z: 5.0,
+      seats: [{ tableId: 0, index: 0, x: -5.5, z: 5.0, ry: Math.PI / 2 }],
+    },
+  ];
+  const hitBehindWall = pickCrosshairTarget({
+    rayOrigin: { x: meWall.x, y: 0.35, z: meWall.z },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meWall,
+    players: [meWall],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: wallTavlaTables,
+    tavlaSeatsOccupied: [[null]],
+  });
+  assert.equal(hitBehindWall, null);
+
+  const proxBehindWall = pickProximitySeat({
+    me: meWall,
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+    tavlaTables: wallTavlaTables,
+    tavlaSeatsOccupied: [[null]],
+    radius: 1.6,
+  });
+  assert.equal(proxBehindWall, null);
+
+  // 4) Tavlada oturan oyuncuya çay verilebilir ama yumruk atılamaz
+  const meOrigin = { id: 'p1', x: 0, z: 0 };
+  const tavlaSeated = {
+    id: 'p2',
+    x: 0,
+    z: -1.5,
+    seat: null,
+    salon: null,
+    yanci: null,
+    blackjack: null,
+    tavlaSeat: 0,
+    away: false,
+  };
+  const hitSeatedPlayer = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.0, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me: meOrigin,
+    players: [meOrigin, tavlaSeated],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+  });
+  assert.equal(hitSeatedPlayer?.kind, 'player');
+  assert.equal(hitSeatedPlayer.canTea, true);
+  assert.equal(hitSeatedPlayer.canPunch, false);
 });
 
 test('createRemoteInterp: X ve Z harita sınırlarını ayrı ayrı uygular', () => {
@@ -2377,7 +2577,7 @@ test('Mekân 4 M3: silinen dokulara ve carpetTexture fonksiyonuna referans kalma
     poker: false,
     atari: false,
     dart: false,
-    tavla: false,
+    tavla: true,
   });
 
   const worldSrc = sources.get('./client/src/world.js');

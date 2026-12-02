@@ -271,6 +271,13 @@ function formatPlayerLocation(p) {
     parts.push(`Yancı · M${p.yanciTableId + 1}`);
   } else if (p.blackjack !== null && p.blackjack !== undefined) {
     parts.push(`Blackjack · K${p.blackjack + 1}`);
+  } else if (
+    p.tavlaSeat !== null &&
+    p.tavlaSeat !== undefined &&
+    p.tavlaTableId !== null &&
+    p.tavlaTableId !== undefined
+  ) {
+    parts.push(`Tavla M${p.tavlaTableId + 1} · ${p.tavlaSeat === 0 ? 'Beyaz' : 'Siyah'}`);
   } else if (p.salon !== null) {
     parts.push('Salon');
   } else {
@@ -288,6 +295,8 @@ export function createAdminPanel({
   getBlockedIds,
   getTableInfo,
   tableCount = 2,
+  getTavlaTableInfo,
+  tavlaTableCount = 2,
 } = {}) {
   if (typeof document === 'undefined' || !document.body) {
     return {
@@ -396,9 +405,21 @@ export function createAdminPanel({
     const rawPlayers = typeof getPlayers === 'function' ? Array.from(getPlayers()) : [];
     const players = rawPlayers.slice().sort((a, b) => {
       const aScore =
-        a.seat !== null ? 0 : a.yanci !== null || a.blackjack != null ? 1 : a.away ? 3 : 2;
+        a.seat !== null
+          ? 0
+          : a.yanci !== null || a.blackjack != null || a.tavlaSeat != null
+            ? 1
+            : a.away
+              ? 3
+              : 2;
       const bScore =
-        b.seat !== null ? 0 : b.yanci !== null || b.blackjack != null ? 1 : b.away ? 3 : 2;
+        b.seat !== null
+          ? 0
+          : b.yanci !== null || b.blackjack != null || b.tavlaSeat != null
+            ? 1
+            : b.away
+              ? 3
+              : 2;
       if (aScore !== bScore) return aScore - bScore;
       return String(a.name || '').localeCompare(String(b.name || ''), 'tr');
     });
@@ -419,6 +440,19 @@ export function createAdminPanel({
       });
     }
 
+    const tavlaTables = [];
+    for (let m = 0; m < tavlaTableCount; m++) {
+      const info =
+        typeof getTavlaTableInfo === 'function'
+          ? getTavlaTableInfo(m)
+          : { hasSession: false, ongoing: false };
+      tavlaTables.push({
+        id: m,
+        hasSession: Boolean(info && info.hasSession),
+        ongoing: Boolean(info && info.ongoing),
+      });
+    }
+
     const blockedIds =
       typeof getBlockedIds === 'function'
         ? Array.from(getBlockedIds()).filter((id) => typeof id === 'string' && id.length > 0)
@@ -434,10 +468,13 @@ export function createAdminPanel({
       tables
         .map((t) => `${t.id}:${t.hasSession ? 1 : 0}:${t.ongoing ? 1 : 0}:${t.dusmus.map((d) => (d ? 1 : 0)).join('')}`)
         .join('|'),
+      tavlaTables
+        .map((t) => `${t.id}:${t.hasSession ? 1 : 0}:${t.ongoing ? 1 : 0}`)
+        .join('|'),
       players
         .map(
           (p) =>
-            `${p.id}:${p.name}:${p.tableId ?? '-'}:${p.seat ?? '-'}:${p.yanciTableId ?? '-'}:${p.yanci ?? '-'}:${p.blackjack ?? '-'}:${p.salon ?? '-'}:${p.away ? 1 : 0}:${p.bot ? 1 : 0}:${p.discordId || ''}:${p.engelli ? 1 : 0}`
+            `${p.id}:${p.name}:${p.tableId ?? '-'}:${p.seat ?? '-'}:${p.yanciTableId ?? '-'}:${p.yanci ?? '-'}:${p.blackjack ?? '-'}:${p.tavlaTableId ?? '-'}:${p.tavlaSeat ?? '-'}:${p.salon ?? '-'}:${p.away ? 1 : 0}:${p.bot ? 1 : 0}:${p.discordId || ''}:${p.engelli ? 1 : 0}`
         )
         .join('|'),
       offlineBlocked.join(','),
@@ -476,7 +513,13 @@ export function createAdminPanel({
     tablesList.className = 'admin-list';
 
     const eligibleForSeat = players.filter(
-      (p) => !p.away && !p.bot && p.seat === null && p.blackjack == null && !p.engelli
+      (p) =>
+        !p.away &&
+        !p.bot &&
+        p.seat === null &&
+        p.blackjack == null &&
+        p.tavlaSeat == null &&
+        !p.engelli
     );
 
     for (let i = 0; i < tables.length; i++) {
@@ -640,6 +683,60 @@ export function createAdminPanel({
       }
     }
     frag.appendChild(tablesList);
+
+    // 1b) Tavla Masaları
+    if (tavlaTables.length > 0) {
+      const tavlaHeading = document.createElement('div');
+      tavlaHeading.className = 'admin-subtitle';
+      tavlaHeading.textContent = 'Tavla Masaları';
+      frag.appendChild(tavlaHeading);
+
+      const tavlaList = document.createElement('div');
+      tavlaList.className = 'admin-list';
+
+      for (let i = 0; i < tavlaTables.length; i++) {
+        const tbl = tavlaTables[i];
+        const seatedAtTavla = players.filter(
+          (p) => p.tavlaTableId === tbl.id && p.tavlaSeat !== null && p.tavlaSeat !== undefined
+        );
+
+        const row = document.createElement('div');
+        row.className = 'admin-row';
+
+        const info = document.createElement('div');
+        info.className = 'admin-info';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'admin-name';
+        nameEl.textContent = `Tavla Masa ${tbl.id + 1}`;
+        const metaEl = document.createElement('span');
+        metaEl.className = 'admin-meta';
+        metaEl.textContent = tbl.ongoing
+          ? 'Aktif maç'
+          : tbl.hasSession
+            ? 'Maç bitti'
+            : `Açık · ${seatedAtTavla.length}/2`;
+        info.appendChild(nameEl);
+        info.appendChild(metaEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'admin-actions';
+        const bozBtn = document.createElement('button');
+        bozBtn.type = 'button';
+        bozBtn.className = 'okey-btn okey-btn-danger';
+        bozBtn.textContent = 'Tavla masasını boz';
+        bozBtn.disabled = !tbl.hasSession;
+        const masaId = tbl.id;
+        bozBtn.addEventListener('click', () => {
+          send?.({ t: 'admin_tavla_boz', masa: masaId });
+        });
+        actions.appendChild(bozBtn);
+
+        row.appendChild(info);
+        row.appendChild(actions);
+        tavlaList.appendChild(row);
+      }
+      frag.appendChild(tavlaList);
+    }
 
     // 2) Oyuncular
     const playersHeading = document.createElement('div');
