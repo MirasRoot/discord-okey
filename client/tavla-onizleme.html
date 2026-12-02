@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tavla Önizleme</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #140c07; overflow: hidden; }
+      #sahne { position: fixed; inset: 0; }
+      #panel { position: fixed; left: 10px; bottom: 10px; z-index: 30; display: flex; flex-direction: column; gap: 6px;
+        font: 13px system-ui, sans-serif; color: #fbf1dc; background: rgba(20, 12, 7, 0.85);
+        border: 1px solid #c9a24a; border-radius: 10px; padding: 8px; max-width: 360px; }
+      #panel .satir { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+      #panel button { font: inherit; padding: 3px 8px; cursor: pointer; }
+      #log { font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; max-height: 120px; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <div id="sahne"></div>
+    <div id="panel">
+      <strong>Tavla önizleme (sunucusuz, geliştirici)</strong>
+      <div class="satir" id="ornekler"></div>
+      <div class="satir" id="perspektif"></div>
+      <div class="satir"><button id="zarDemo" type="button">Zar animasyonu</button><button id="geleDemo" type="button">Gele</button></div>
+      <div id="log"></div>
+    </div>
+    <script type="module" src="./src/tavla-onizleme.js"></script>
+  </body>
+</html>

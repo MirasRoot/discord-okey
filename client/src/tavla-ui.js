@@ -1,0 +1,386 @@
+// Tavla HUD: 2D DOM katmanı (sıra, zarlar, Zar At, kalan zarlar, maç puanı, süre, gele, oyun/maç sonu).
+// Güvenlik: innerHTML kullanılmaz; bütün kullanıcı metinleri textContent ile yazılır.
+// Mesajlar enjekte edilen send(msg) ile gider. Tipler taslaktır; sunucu entegrasyonunda eşlenecek.
+import { computeRemainingSeconds, createClockAnchor } from './okey-flow.js';
+import { BEYAZ, SIYAH, gorunumuCevir, rakipRenk, zarAdi } from './tavla-flow.js';
+
+export const TAVLA_MSG = Object.freeze({
+  ZAR: 'tavla_zar', // { t }
+  HAMLE: 'tavla_hamle', // { t, hamle: { kaynak, hedef, zar } }
+  HAZIR: 'tavla_hazir', // { t }
+  START: 'tavla_start', // { t, hedef: 3 | 5 | 7 }
+});
+
+export const TAVLA_HEDEFLER = Object.freeze([3, 5, 7]);
+export const TAVLA_VARSAYILAN_HEDEF = 5;
+const GELE_SURE_MS = 2600;
+const ACIL_SANIYE = 10;
+
+export function bitisTuruEtiketi(tur) {
+  if (tur === 'Mars') return 'Mars';
+  if (tur === 'KatmerliMars') return 'Katmerli Mars';
+  return 'Normal';
+}
+
+/** Kullanılmış ve kalan zarlar: [{ deger, kullanildi }] (çiftte 4 adet). */
+export function zarCipleri(zarlar, kalanZarlar) {
+  if (!Array.isArray(zarlar) || zarlar.length !== 2) return [];
+  const hepsi = zarlar[0] === zarlar[1] ? [zarlar[0], zarlar[0], zarlar[0], zarlar[0]] : [...zarlar];
+  const kalan = [...(kalanZarlar || [])];
+  // Kalanları sondan eşle: kullanılanlar başta görünür
+  const sonuc = hepsi.map((d) => ({ deger: d, kullanildi: true }));
+  for (let i = sonuc.length - 1; i >= 0; i--) {
+    const j = kalan.indexOf(sonuc[i].deger);
+    if (j >= 0) {
+      sonuc[i].kullanildi = false;
+      kalan.splice(j, 1);
+    }
+  }
+  return sonuc;
+}
+
+/** Zar At düğmesi gösterilsin mi. */
+export function zarAtilabilir(model) {
+  return !!model && model.benimSiram && !model.zarlar && !model.bitis && !model.macKazanani;
+}
+
+const STYLE_ID = 'tavla-hud-styles';
+
+function stilleriEkle() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById(STYLE_ID)) return;
+  const s = document.createElement('style');
+  s.id = STYLE_ID;
+  s.textContent = `
+    .tavla-hud { position: fixed; inset: 0; pointer-events: none; z-index: 22;
+      font-family: system-ui, 'Segoe UI', sans-serif; color: var(--kh-cream, #fbf1dc); }
+    .tavla-panel {
+      background-color: var(--kh-wood-2, #24150c);
+      background-image: linear-gradient(180deg, rgba(255, 226, 170, 0.08), rgba(0, 0, 0, 0.22)),
+        linear-gradient(180deg, var(--kh-wood-1, #3a2416), var(--kh-wood-2, #24150c));
+      border: 1px solid var(--kh-brass, #c9a24a);
+      box-shadow: inset 0 0 0 1px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,236,190,0.28), 0 8px 22px rgba(0,0,0,0.5);
+    }
+    .tavla-top { position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 10px; padding: 5px 10px 5px 12px; border-radius: 12px;
+      max-width: calc(100vw - 24px); pointer-events: auto; }
+    .tavla-top.my-turn { border-color: var(--kh-brass-hi, #f0d78c);
+      box-shadow: inset 0 0 0 1px rgba(0,0,0,0.55), 0 0 0 2px rgba(95,179,230,0.55), 0 8px 22px rgba(0,0,0,0.5); }
+    .tavla-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; border: 1px solid #c9a24a; }
+    .tavla-dot.Beyaz { background: #e2c294; } .tavla-dot.Siyah { background: #3d2214; }
+    .tavla-turn { font-family: var(--kh-serif, Georgia, serif); font-weight: 700; font-size: 1.02rem;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+    .tavla-sep { width: 1px; align-self: stretch; margin: 3px 0;
+      background: linear-gradient(180deg, transparent, var(--kh-brass-lo, #7a5a22), transparent); }
+    .tavla-dice { display: flex; align-items: center; gap: 4px; }
+    .tavla-die { width: 22px; height: 22px; border-radius: 5px; display: inline-flex; align-items: center;
+      justify-content: center; background: #f4ecdc; color: #1c120a; font-weight: 800; font-size: 0.85rem;
+      box-shadow: inset 0 -2px 0 rgba(0,0,0,0.2); font-variant-numeric: tabular-nums; }
+    .tavla-die.used { opacity: 0.32; }
+    .tavla-zar-adi { font-family: var(--kh-serif, Georgia, serif); font-style: italic; font-size: 0.86rem;
+      color: var(--kh-brass-hi, #f0d78c); white-space: nowrap; }
+    .tavla-score { font-family: var(--kh-serif, Georgia, serif); font-size: 0.82rem; color: var(--kh-muted, #d8c4a0);
+      white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .tavla-timer { width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center;
+      border-radius: 50%; background: radial-gradient(circle at 35% 30%, #2f7d52, #173f29 72%);
+      border: 2px solid var(--kh-brass, #c9a24a); font-weight: 800; font-size: 0.95rem; font-variant-numeric: tabular-nums; }
+    .tavla-timer.urgent { background: radial-gradient(circle at 35% 30%, #c2402f, #7a1d16 72%); }
+    .tavla-bottom { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+      display: flex; gap: 8px; padding: 6px; border-radius: 12px; pointer-events: auto; }
+    .tavla-btn { font: inherit; font-weight: 700; font-size: 0.9rem; padding: 7px 14px; border-radius: 8px;
+      cursor: pointer; color: #2a1a08; border: 1px solid #7a5a22;
+      background: linear-gradient(180deg, var(--kh-brass-hi, #f0d78c), var(--kh-brass, #c9a24a)); }
+    .tavla-btn:disabled { opacity: 0.5; cursor: default; }
+    .tavla-btn:focus-visible { outline: 2px solid var(--kh-cini-hi, #5fb3e6); outline-offset: 2px; }
+    .tavla-btn.secondary { background: rgba(255,255,255,0.08); color: var(--kh-cream, #fbf1dc); border-color: #7a5a22; }
+    .tavla-btn.secili { box-shadow: 0 0 0 2px var(--kh-cini-hi, #5fb3e6); }
+    .tavla-kbd { margin-left: 6px; font-size: 0.72rem; padding: 0 4px; border-radius: 3px;
+      border: 1px solid rgba(42,26,8,0.5); }
+    .tavla-toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); padding: 8px 18px;
+      border-radius: 10px; font-family: var(--kh-serif, Georgia, serif); font-weight: 700; font-size: 1.05rem;
+      color: var(--kh-brass-hi, #f0d78c); }
+    .tavla-card { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      width: min(420px, calc(100vw - 24px)); padding: 16px; border-radius: 14px; display: flex;
+      flex-direction: column; gap: 10px; align-items: center; text-align: center; pointer-events: auto; }
+    .tavla-card-title { font-family: var(--kh-serif, Georgia, serif); font-size: 1.2rem; font-weight: 700;
+      color: var(--kh-brass-hi, #f0d78c); }
+    .tavla-card-sub { font-size: 0.9rem; color: var(--kh-muted, #d8c4a0); }
+    .tavla-card-score { font-family: var(--kh-serif, Georgia, serif); font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+    .tavla-row { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+    .tavla-hidden { display: none !important; }
+  `;
+  document.head.appendChild(s);
+}
+
+function el(tag, cls, metin) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (metin != null) e.textContent = metin;
+  return e;
+}
+
+/**
+ * @param {{ send: (msg: object) => void, root?: HTMLElement, now?: () => number }} opts
+ */
+export function createTavlaUI({ send, root = null, now = () => performance.now() } = {}) {
+  if (typeof send !== 'function') throw new Error('createTavlaUI: send gerekli');
+  stilleriEkle();
+  const kok = el('div', 'tavla-hud');
+  (root || document.body).appendChild(kok);
+
+  let model = null;
+  let ekstra = {};
+  let saatCapasi = null;
+  let zarIstendi = false;
+  let hazirGonderildi = false;
+  let secilenHedef = TAVLA_VARSAYILAN_HEDEF;
+  let geleZaman = null;
+  let geleMetin = '';
+  let zarSecim = null; // { adaylar, resolve }
+  let sayacEl = null;
+
+  const adi = (renk) => {
+    const a = ekstra.adlar && ekstra.adlar[renk];
+    return a ? `${a} (${renk})` : renk;
+  };
+
+  function gonder(msg) {
+    try {
+      send(msg);
+    } catch (err) {
+      console.warn('[tavla-ui] gönderim hatası', err);
+    }
+  }
+
+  function zarAt() {
+    if (!zarAtilabilir(model) || zarIstendi) return;
+    zarIstendi = true;
+    gonder({ t: TAVLA_MSG.ZAR });
+    ciz();
+  }
+
+  function onKey(e) {
+    if (e.code !== 'Space' || e.repeat) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    if (!zarAtilabilir(model) || zarIstendi) return;
+    e.preventDefault();
+    zarAt();
+  }
+  window.addEventListener('keydown', onKey);
+
+  function zarKutusu(d, kullanildi) {
+    return el('span', `tavla-die${kullanildi ? ' used' : ''}`, String(d));
+  }
+
+  function baslatKontrolleri(kap) {
+    const satir = el('div', 'tavla-row');
+    for (const h of TAVLA_HEDEFLER) {
+      const b = el('button', `tavla-btn secondary${h === secilenHedef ? ' secili' : ''}`, `${h} puan`);
+      b.type = 'button';
+      b.addEventListener('click', () => {
+        secilenHedef = h;
+        ciz();
+      });
+      satir.appendChild(b);
+    }
+    kap.appendChild(satir);
+    const bas = el('button', 'tavla-btn', 'Maçı başlat');
+    bas.type = 'button';
+    bas.addEventListener('click', () => gonder({ t: TAVLA_MSG.START, hedef: secilenHedef }));
+    kap.appendChild(bas);
+  }
+
+  function sayaciYaz() {
+    if (!sayacEl) return;
+    const kalan = computeRemainingSeconds(ekstra.siraBitisMs, saatCapasi, now());
+    if (kalan === null) return;
+    sayacEl.textContent = String(Math.max(0, kalan));
+    sayacEl.classList.toggle('urgent', kalan <= ACIL_SANIYE);
+  }
+
+  function ciz() {
+    kok.replaceChildren();
+    sayacEl = null;
+    if (!model) {
+      if (ekstra.oturuyor) {
+        const kart = el('div', 'tavla-card tavla-panel');
+        kart.appendChild(el('div', 'tavla-card-title', 'Tavla'));
+        kart.appendChild(el('div', 'tavla-card-sub', 'Maç kaç puana oynansın?'));
+        baslatKontrolleri(kart);
+        kok.appendChild(kart);
+      }
+      return;
+    }
+
+    // Üst levha
+    const ust = el('div', 'tavla-top tavla-panel');
+    if (model.benimSiram) ust.classList.add('my-turn');
+    ust.appendChild(el('span', `tavla-dot ${model.sira}`));
+    const siraMetni = model.bitis
+      ? 'Oyun bitti'
+      : model.benimSiram
+        ? 'Sıra sende'
+        : `Sıra: ${adi(model.sira)}`;
+    ust.appendChild(el('span', 'tavla-turn', siraMetni));
+
+    const kalan = computeRemainingSeconds(ekstra.siraBitisMs, saatCapasi, now());
+    if (kalan !== null && !model.bitis) {
+      sayacEl = el('span', 'tavla-timer');
+      sayacEl.title = 'Hamle süresi';
+      ust.appendChild(sayacEl);
+      sayaciYaz();
+    }
+
+    if (model.zarlar) {
+      ust.appendChild(el('span', 'tavla-sep'));
+      const zk = el('span', 'tavla-dice');
+      for (const c of zarCipleri(model.zarlar, model.kalanZarlar)) zk.appendChild(zarKutusu(c.deger, c.kullanildi));
+      ust.appendChild(zk);
+      ust.appendChild(el('span', 'tavla-zar-adi', zarAdi(model.zarlar[0], model.zarlar[1])));
+    }
+
+    if (model.hedefPuan) {
+      ust.appendChild(el('span', 'tavla-sep'));
+      ust.appendChild(
+        el(
+          'span',
+          'tavla-score',
+          `${BEYAZ} ${model.macPuani[BEYAZ]} – ${model.macPuani[SIYAH]} ${SIYAH} · ${model.hedefPuan} puana`,
+        ),
+      );
+    }
+    kok.appendChild(ust);
+
+    // Alt: Zar At ya da zar seçimi
+    if (zarSecim) {
+      const alt = el('div', 'tavla-bottom tavla-panel');
+      alt.appendChild(el('span', 'tavla-card-sub', 'Hangi zar?'));
+      for (const z of zarSecim.adaylar) {
+        const b = el('button', 'tavla-btn', String(z));
+        b.type = 'button';
+        b.addEventListener('click', () => zarSecimBitir(z));
+        alt.appendChild(b);
+      }
+      const v = el('button', 'tavla-btn secondary', 'Vazgeç');
+      v.type = 'button';
+      v.addEventListener('click', () => zarSecimBitir(null));
+      alt.appendChild(v);
+      kok.appendChild(alt);
+    } else if (zarAtilabilir(model)) {
+      const alt = el('div', 'tavla-bottom tavla-panel');
+      const b = el('button', 'tavla-btn', 'Zar At');
+      b.type = 'button';
+      b.disabled = zarIstendi;
+      b.appendChild(el('span', 'tavla-kbd', 'Space'));
+      b.addEventListener('click', zarAt);
+      alt.appendChild(b);
+      kok.appendChild(alt);
+    }
+
+    // Gele bildirimi
+    if (geleZaman !== null && now() - geleZaman < GELE_SURE_MS) {
+      kok.appendChild(el('div', 'tavla-toast tavla-panel', geleMetin));
+    }
+
+    // Oyun / maç sonu kartı
+    if (model.bitis) {
+      const b = model.bitis;
+      const kart = el('div', 'tavla-card tavla-panel');
+      const kazandim = model.benimRengim && b.kazanan === model.benimRengim;
+      kart.appendChild(
+        el('div', 'tavla-card-title', model.benimRengim ? (kazandim ? 'Kazandın!' : 'Kaybettin') : `${adi(b.kazanan)} kazandı`),
+      );
+      kart.appendChild(el('div', 'tavla-card-sub', `${bitisTuruEtiketi(b.tur)} · ${b.puan} puan`));
+      if (model.hedefPuan) {
+        kart.appendChild(
+          el('div', 'tavla-card-score', `${BEYAZ} ${model.macPuani[BEYAZ]} – ${model.macPuani[SIYAH]} ${SIYAH}`),
+        );
+      }
+      if (model.macKazanani) {
+        kart.appendChild(el('div', 'tavla-card-sub', `Maç bitti: ${adi(model.macKazanani)} kazandı`));
+        if (model.benimRengim) baslatKontrolleri(kart);
+      } else if (model.benimRengim) {
+        const benHazir = hazirGonderildi || !!(ekstra.hazirlar && ekstra.hazirlar[model.benimRengim]);
+        const rakipHazir = !!(ekstra.hazirlar && ekstra.hazirlar[rakipRenk(model.benimRengim)]);
+        const hb = el('button', 'tavla-btn', benHazir ? 'Hazırsın' : 'Hazırım');
+        hb.type = 'button';
+        hb.disabled = benHazir;
+        hb.addEventListener('click', () => {
+          hazirGonderildi = true;
+          gonder({ t: TAVLA_MSG.HAZIR });
+          ciz();
+        });
+        kart.appendChild(hb);
+        if (benHazir && !rakipHazir) kart.appendChild(el('div', 'tavla-card-sub', 'Rakip bekleniyor…'));
+      }
+      kok.appendChild(kart);
+    }
+  }
+
+  function zarSecimBitir(z) {
+    const s = zarSecim;
+    zarSecim = null;
+    ciz();
+    if (s) s.resolve(z);
+  }
+
+  /**
+   * @param {object|null} gorunum sunucu Gorunum JSON'u (null: masada oyun yok)
+   * @param {'Beyaz'|'Siyah'|null} benimRengim
+   * @param {{ siraBitisMs?: number, sunucuMs?: number, adlar?: {Beyaz?: string, Siyah?: string},
+   *           hazirlar?: {Beyaz?: boolean, Siyah?: boolean}, oturuyor?: boolean }} [ek]
+   */
+  function update(gorunum, benimRengim, ek = {}) {
+    const onceki = model;
+    model = gorunum ? gorunumuCevir(gorunum, benimRengim ?? null) : null;
+    ekstra = ek || {};
+    saatCapasi = Number.isFinite(ekstra.sunucuMs) ? createClockAnchor(ekstra.sunucuMs, now()) : null;
+    if (!model || model.zarlar || !onceki || onceki.sira !== model.sira) zarIstendi = false;
+    if (!model || !model.bitis) hazirGonderildi = false;
+    if (zarSecim && (!model || !model.benimSiram)) zarSecimBitir(null);
+    ciz();
+  }
+
+  /** Gele bildirimi (sunucu ZarAtmaSonucu.gele = true olduğunda çağrılır). */
+  function gele(renk) {
+    geleZaman = now();
+    geleMetin = model && renk === model.benimRengim ? 'Gele! Oynayacak hamlen yok' : `Gele! ${adi(renk)} oynayamadı`;
+    ciz();
+    setTimeout(() => {
+      if (geleZaman !== null && now() - geleZaman >= GELE_SURE_MS - 50) {
+        geleZaman = null;
+        ciz();
+      }
+    }, GELE_SURE_MS);
+  }
+
+  /** Belirsiz niyette zar seçtirir; seçilen zar ya da null (vazgeç). */
+  function zarSec(adaylar) {
+    if (zarSecim) zarSecim.resolve(null);
+    return new Promise((resolve) => {
+      zarSecim = { adaylar: [...adaylar], resolve };
+      ciz();
+    });
+  }
+
+  function hamleGonder(hamle) {
+    if (!hamle) return false;
+    gonder({ t: TAVLA_MSG.HAMLE, hamle });
+    return true;
+  }
+
+  // Süre sayacı: yalnız sayaç metnini günceller (düğmeler yeniden kurulmaz)
+  const sayac = setInterval(sayaciYaz, 250);
+
+  function dispose() {
+    clearInterval(sayac);
+    window.removeEventListener('keydown', onKey);
+    if (zarSecim) zarSecim.resolve(null);
+    zarSecim = null;
+    kok.remove();
+  }
+
+  ciz();
+  return { root: kok, update, gele, zarSec, hamleGonder, dispose };
+}
