@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   EMMI_GLASS_CHAIRS,
   EMMI_GLASS_TABLE,
@@ -14,6 +15,10 @@ import { registerSceneTexture, sceneTexture } from './world-textures.js';
 
 const EMMI_PANEL_Z1 = -5.0; // doğu duvarı dikey çıtalı ahşap panelin güney ucu
 const EMMI_SHIFT_X = 3.5; // Mekân 4 (+3.5 m doğuya kayma: eski WX 17.5 -> yeni WALL_X 21.0)
+// Doğu duvarı Emmi paneli: referanstaki koyu antrasit (füme) dikey tahta
+const EMMI_PANEL = { bg: 0x1f2328, slat1: 0x2e3339, slat2: 0x373d44 };
+// Doğu duvarı sopalı küçük bayrak (rafın üstünde, tüfek namlusunun altında): z -7.4, y 3.0
+const STICK_FLAG = { z: -7.4, y: 3.02, off: 0.1 };
 
 // Türk bayrağı (oran 3:2; resmî ölçüler G=yükseklik)
 function makeTurkishFlagCanvas() {
@@ -53,6 +58,200 @@ function makeTurkishFlagCanvas() {
   g.closePath();
   g.fill();
   return c;
+}
+
+// Düzlem içi döndürme yardımcısı: (ox, oy) çevresinde ang açısıyla döndürülmüş yerel (lx, ly) noktasına parça ekler
+function addRot(B, key, geo, color, ox, oy, z, ang, lx, ly, lrz = 0) {
+  const c = Math.cos(ang);
+  const s = Math.sin(ang);
+  B.add(key, geo, color, ox + lx * c - ly * s, oy + lx * s + ly * c, z, 0, 0, ang + lrz);
+}
+
+const GUN_WOOD = 0x8a4c24;
+const GUN_WOOD_DARK = 0x6a3818;
+const GUN_STEEL = 0x6a7078;
+const LEATHER = 0x5a3519;
+// Doğu duvarı nokta ışık almaz (yalnız yarımküre ışığı): metal yerine parlak boya tonlu 'gloss' ile okunur kalır
+const EAST_BRASS = 0xe8bc62;
+const EAST_BRASS_DARK = 0xb88a3a;
+
+// Eski çakmaklı tabanca (namlu -x yönünde); (x, y) kabza-namlu birleşimi, ang düzlem içi eğim
+function addPistol(B, C, x, y, z, ang) {
+  addRot(B, 'gloss', cylGeo(0.014, 0.016, 0.26, 8), GUN_STEEL, x, y, z, ang, -0.2, 0.012, Math.PI / 2);
+  addRot(B, 'gloss', cylGeo(0.02, 0.02, 0.02, 8), EAST_BRASS, x, y, z, ang, -0.33, 0.012, Math.PI / 2);
+  addRot(B, 'gloss', boxGeo(0.22, 0.042, 0.03), GUN_WOOD, x, y, z, ang, -0.13, -0.008);
+  addRot(B, 'gloss', boxGeo(0.06, 0.05, 0.034), GUN_STEEL, x, y, z, ang, 0.0, 0.01);
+  addRot(B, 'gloss', boxGeo(0.02, 0.04, 0.02), GUN_STEEL, x, y, z, ang, 0.02, 0.05, -0.4); // horoz
+  addRot(B, 'gloss', boxGeo(0.06, 0.15, 0.034), GUN_WOOD, x, y, z, ang, 0.07, -0.06, 0.55); // kabza
+  addRot(B, 'gloss', sphereGeo(0.03, 8, 6), EAST_BRASS, x, y, z, ang, 0.11, -0.13);
+  addRot(B, 'gloss', torusGeo(0.025, 0.005, 4, 10), EAST_BRASS, x, y, z, ang, -0.02, -0.04);
+  // duvar askı çivisi
+  B.add('gloss', cylGeo(0.007, 0.007, 0.08, 6), EAST_BRASS, x - 0.08, y + 0.035, z - 0.04, Math.PI / 2, 0, 0);
+}
+
+// Fişeklik U eğrisi (yerel x = dünya z): uçlar tüfeğin altında, ortası sarkık
+const BELT = { x0: -9.3, x1: -8.0, y0: 2.95, y1: 3.05, sag: 0.36, z: 0.11, count: 30 };
+function beltPoint(t) {
+  return {
+    x: BELT.x0 + (BELT.x1 - BELT.x0) * t,
+    y: BELT.y0 + (BELT.y1 - BELT.y0) * t - BELT.sag * Math.sin(Math.PI * t),
+  };
+}
+// Yay uzunluğuna göre eşit aralıklı t değerleri
+function beltSamples(n) {
+  const steps = 200;
+  const acc = [0];
+  let prev = beltPoint(0);
+  for (let i = 1; i <= steps; i++) {
+    const p = beltPoint(i / steps);
+    acc.push(acc[i - 1] + Math.hypot(p.x - prev.x, p.y - prev.y));
+    prev = p;
+  }
+  const total = acc[steps];
+  const out = [];
+  let j = 0;
+  for (let k = 0; k < n; k++) {
+    const target = ((k + 0.5) / n) * total;
+    while (j < steps && acc[j + 1] < target) j++;
+    const f = (target - acc[j]) / Math.max(1e-6, acc[j + 1] - acc[j]);
+    out.push((j + f) / steps);
+  }
+  return out;
+}
+function beltTangent(t) {
+  const a = beltPoint(Math.max(0, t - 0.002));
+  const b = beltPoint(Math.min(1, t + 0.002));
+  const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+  return { x: (b.x - a.x) / len, y: (b.y - a.y) / len };
+}
+
+// Doğu duvarı dizisi (yerel çerçevede; çağıran WB.push(EX, 0, 0, -PI/2) yapar)
+function addEastWallArms(B, C) {
+  // Av tüfeği: dipçik kuzeyde alçak (z -9.65, y 2.98), namlu güneye yükselir (~z -7.8, y 3.7)
+  {
+    const ox = -9.65;
+    const oy = 2.98;
+    const a = 0.37; // ~21°
+    const z = 0.15;
+    addRot(B, 'gloss', boxGeo(0.42, 0.15, 0.05), GUN_WOOD, ox, oy, z, a, 0.21, -0.02); // dipçik
+    addRot(B, 'gloss', boxGeo(0.02, 0.155, 0.052), EAST_BRASS_DARK, ox, oy, z, a, 0.0, -0.02); // dipçik plakası
+    addRot(B, 'gloss', boxGeo(0.22, 0.08, 0.044), GUN_WOOD_DARK, ox, oy, z, a, 0.51, 0.005); // bilek
+    addRot(B, 'gloss', boxGeo(0.82, 0.055, 0.04), GUN_WOOD, ox, oy, z, a, 1.02, 0.012); // kundak
+    addRot(B, 'gloss', cylGeo(0.014, 0.016, 1.38, 8), GUN_STEEL, ox, oy, z + 0.01, a, 1.3, 0.04, Math.PI / 2); // namlu
+    for (const s of [0.82, 1.1, 1.38]) {
+      addRot(B, 'gloss', cylGeo(0.021, 0.021, 0.024, 8), EAST_BRASS, ox, oy, z + 0.01, a, s, 0.03, Math.PI / 2);
+    }
+    addRot(B, 'gloss', boxGeo(0.15, 0.05, 0.05), GUN_STEEL, ox, oy, z, a, 0.64, 0.025); // çakmak plakası
+    addRot(B, 'gloss', boxGeo(0.025, 0.05, 0.02), GUN_STEEL, ox, oy, z + 0.02, a, 0.6, 0.065, -0.5); // horoz
+    addRot(B, 'gloss', torusGeo(0.035, 0.006, 4, 10), EAST_BRASS, ox, oy, z, a, 0.66, -0.05);
+    // Kayış: dipçikten kundak ucuna sarkık deri (5 parça)
+    {
+      const p0 = { s: 0.33, n: -0.08 };
+      const p1 = { s: 1.32, n: -0.035 };
+      const segs = 5;
+      const sag = 0.17;
+      const pts = [];
+      for (let i = 0; i <= segs; i++) {
+        const t = i / segs;
+        const s = p0.s + (p1.s - p0.s) * t;
+        const n = p0.n + (p1.n - p0.n) * t;
+        const lx = s * Math.cos(a) - n * Math.sin(a);
+        const ly = s * Math.sin(a) + n * Math.cos(a) - sag * Math.sin(Math.PI * t);
+        pts.push([ox + lx, oy + ly]);
+      }
+      for (let i = 0; i < segs; i++) {
+        const [x0, y0] = pts[i];
+        const [x1, y1] = pts[i + 1];
+        const len = Math.hypot(x1 - x0, y1 - y0);
+        B.add('matte', boxGeo(len + 0.01, 0.028, 0.01), LEATHER, (x0 + x1) / 2, (y0 + y1) / 2, z - 0.03, 0, 0, Math.atan2(y1 - y0, x1 - x0));
+      }
+    }
+    // Askı çivileri
+    for (const s of [0.5, 1.25]) {
+      const lx = ox + s * Math.cos(a) + 0.045 * Math.sin(a);
+      const ly = oy + s * Math.sin(a) - 0.045 * Math.cos(a);
+      B.add('gloss', cylGeo(0.008, 0.008, 0.12, 6), EAST_BRASS, lx, ly, z - 0.04, Math.PI / 2, 0, 0);
+    }
+  }
+
+  // 2 tabanca: biri dipçiğin kuzeyinde (askılığın üstü), biri tüfek bileğinin üstünde
+  addPistol(B, C, -10.35, 3.3, 0.13, -0.12);
+  addPistol(B, C, -9.0, 3.72, 0.13, 0.28);
+
+  // Fişeklik deri kemeri (fişekler ayrı InstancedMesh) + uç kancaları
+  {
+    const segs = 16;
+    for (let i = 0; i < segs; i++) {
+      const p0 = beltPoint(i / segs);
+      const p1 = beltPoint((i + 1) / segs);
+      const len = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      B.add('matte', boxGeo(len + 0.012, 0.085, 0.016), 0x6a4020, (p0.x + p1.x) / 2, (p0.y + p1.y) / 2, BELT.z - 0.02, 0, 0, Math.atan2(p1.y - p0.y, p1.x - p0.x));
+    }
+    for (const t of [0, 1]) {
+      const p = beltPoint(t);
+      B.add('gloss', cylGeo(0.008, 0.008, 0.1, 6), EAST_BRASS, p.x, p.y + 0.03, BELT.z - 0.05, Math.PI / 2, 0, 0);
+    }
+  }
+
+  // Fişekliğin içinde pirinç madalyon (referansta U'nun ortasında)
+  {
+    const mx = -8.65;
+    const my = 2.86;
+    B.add('gloss', cylGeo(0.12, 0.12, 0.02, 20), EAST_BRASS, mx, my, 0.1, Math.PI / 2, 0, 0);
+    B.add('gloss', torusGeo(0.12, 0.012, 4, 20), EAST_BRASS_DARK, mx, my, 0.112);
+    B.add('matte', cylGeo(0.09, 0.09, 0.006, 18), 0xd9c79a, mx, my, 0.113, Math.PI / 2, 0, 0);
+    B.add('matte', cylGeo(0.045, 0.045, 0.006, 12), 0x8a5a2a, mx, my, 0.117, Math.PI / 2, 0, 0);
+  }
+
+  // Sopalı küçük bayrak: küçük ahşap raf + pirinç ayak + sopa (bayrak kumaşı çerçeveli bayrakla birleşik mesh'te)
+  {
+    const fz = STICK_FLAG.z;
+    B.box('matte', 0.5, 0.03, 0.16, fz + 0.03, 2.64, 0.17, C.woodDark);
+    B.add('matte', boxGeo(0.03, 0.14, 0.11), C.woodDark, fz - 0.17, 2.56, 0.145, 0, 0, 0);
+    B.add('matte', boxGeo(0.03, 0.14, 0.11), C.woodDark, fz + 0.23, 2.56, 0.145, 0, 0, 0);
+    B.cyl('gloss', 0.035, 0.045, 0.03, 10, fz, 2.67, STICK_FLAG.off, EAST_BRASS);
+    B.cyl('matte', 0.008, 0.008, 0.5, 6, fz, 2.92, STICK_FLAG.off, C.woodMed);
+    B.add('gloss', sphereGeo(0.016, 8, 6), EAST_BRASS, fz, 3.18, STICK_FLAG.off);
+  }
+}
+
+// 30 pirinç fişek (InstancedMesh, tek çizim çağrısı): U eğrisine dik, uçları dışa bakar
+function makeBandolierCartridges(EX) {
+  const profile = [
+    [0, 0],
+    [0.017, 0],
+    [0.017, 0.058],
+    [0.015, 0.064],
+    [0.012, 0.068],
+    [0.012, 0.086],
+    [0.008, 0.1],
+    [0, 0.108],
+  ].map(([r, y]) => new THREE.Vector2(r * 1.35, y * 1.25));
+  const geo = new THREE.LatheGeometry(profile, 8);
+  geo.translate(0, -0.04, 0); // kemer hattı kovanın alt üçte birinde
+  const mesh = new THREE.InstancedMesh(
+    geo,
+    new THREE.MeshStandardMaterial({ color: 0xe0ac4c, roughness: 0.4, metalness: 0.2, emissive: 0x2a1804 }),
+    BELT.count
+  );
+  const dummy = new THREE.Object3D();
+  const up = new THREE.Vector3(0, 1, 0);
+  const dir = new THREE.Vector3();
+  for (const [i, t] of beltSamples(BELT.count).entries()) {
+    const p = beltPoint(t);
+    const tg = beltTangent(t);
+    // dış normal (U'nun içbükey tarafının tersi); yerel (x, y) -> dünya (z, y)
+    const nx = tg.y;
+    const ny = -tg.x;
+    dir.set(0, ny, nx).normalize();
+    dummy.position.set(EX - BELT.z - 0.012, p.y, p.x);
+    dummy.quaternion.setFromUnitVectors(up, dir);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.computeBoundingSphere();
+  return mesh;
 }
 
 // KD "Emmi köşesi" (x 13..21, z -12..-5): mevcut öğeler +3.5 m kayma ve constants EMMI_* ile
@@ -124,8 +323,25 @@ export function buildEmmi(ctx) {
       wrapS: THREE.ClampToEdgeWrapping,
       wrapT: THREE.ClampToEdgeWrapping,
     });
+    // Çerçeveli bayrak + doğu duvarındaki sopalı küçük bayrak aynı dokuyu paylaşır: tek geometri, tek çizim çağrısı
+    const bigFlag = new THREE.PlaneGeometry(0.84, 0.56);
+    bigFlag.translate(flagX, 2.95, zb + 0.042);
+    const smallFlag = new THREE.PlaneGeometry(0.3, 0.2, 3, 1);
+    {
+      // hafif dalga: serbest uç duvardan biraz açılır
+      const pos = smallFlag.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const u = (pos.getX(i) + 0.15) / 0.3;
+        pos.setZ(i, Math.sin(u * Math.PI * 1.5) * 0.018 + u * 0.035);
+      }
+    }
+    smallFlag.rotateY(-Math.PI / 2); // doğu duvarına paralel, yüzü batıya (-X)
+    smallFlag.translate(WX - STICK_FLAG.off, STICK_FLAG.y, STICK_FLAG.z + 0.165);
+    const flagGeo = mergeGeometries([bigFlag, smallFlag], false);
+    bigFlag.dispose();
+    smallFlag.dispose();
     const flag = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.84, 0.56),
+      flagGeo,
       new THREE.MeshStandardMaterial({
         map: flagTex,
         emissive: 0xffffff,
@@ -134,7 +350,7 @@ export function buildEmmi(ctx) {
         roughness: 0.8,
       })
     );
-    flag.position.set(flagX, 2.95, zb + 0.042);
+    flag.matrixAutoUpdate = false;
     wallGroup.add(flag);
   }
 
@@ -164,9 +380,10 @@ export function buildEmmi(ctx) {
     frameBatch: WB,
   });
 
-  // Kehribar tespih (x 19.0, y 2.45): 33 tane + imame InstancedMesh
+  // Kehribar tespih: referansta sağ portrenin hemen sağında, tabanca çerçevesinin altında asılı
+  // (sıra soldan sağa: sağ portre → tespih → bakır süs tabağı → saz). 33 tane + imame InstancedMesh
   {
-    const tx = sx(15.5);
+    const tx = 18.2;
     const nailY = 2.45;
     WB.add('metal', cylGeo(0.008, 0.008, 0.04, 6), C.brass, tx, nailY, zb + 0.02, Math.PI / 2, 0, 0);
     const beads = new THREE.InstancedMesh(
@@ -189,6 +406,41 @@ export function buildEmmi(ctx) {
     beads.instanceMatrix.needsUpdate = true;
     wallGroup.add(beads);
     WB.add('matte', coneGeo(0.032, 0.12, 8), 0x8a1a12, tx, nailY - 0.68, zb + 0.024);
+  }
+
+  // Tabanca çerçevesi (x 18.0, y 3.2; 0.7×0.45): hat levhasının sağında, koyu kadife zeminli kutu
+  // içinde yaldız tabanca + küçük hançer (referanstaki gibi)
+  {
+    const fx = 18.0;
+    const fy = 3.2;
+    WB.box('gloss', 0.7, 0.45, 0.05, fx, fy, zb + 0.025, 0x24160d);
+    WB.box('metal', 0.64, 0.39, 0.052, fx, fy, zb + 0.026, 0xb8892f);
+    WB.box('matte', 0.6, 0.35, 0.054, fx, fy, zb + 0.027, 0x14100e); // siyah kadife zemin
+    const pz = zb + 0.062;
+    WB.push(fx + 0.04, fy + 0.03, pz, 0);
+    WB.box('metal', 0.3, 0.034, 0.012, 0.0, 0.04, 0, 0xc9a04a); // namlu
+    WB.box('metal', 0.06, 0.05, 0.014, -0.14, 0.035, 0, 0xb8892f); // namlu ağzı bileziği
+    WB.box('metal', 0.1, 0.06, 0.014, 0.17, 0.03, 0, 0xc9a04a); // mekanizma
+    WB.add('metal', boxGeo(0.07, 0.16, 0.014), 0xb8892f, 0.23, -0.05, 0, 0, 0, 0.5); // kabza
+    WB.add('metal', torusGeo(0.03, 0.006, 4, 10), 0xc9a04a, 0.14, -0.015, 0);
+    WB.pop();
+    // küçük hançer (sol alt köşede çapraz)
+    WB.add('metal', boxGeo(0.018, 0.17, 0.01), 0xd8d0c0, fx - 0.2, fy - 0.03, pz, 0, 0, 0.6);
+    WB.add('metal', boxGeo(0.06, 0.012, 0.012), 0xb8892f, fx - 0.155, fy - 0.095, pz, 0, 0, 0.6);
+    WB.add('matte', boxGeo(0.022, 0.07, 0.014), 0x7a1f1a, fx - 0.13, fy - 0.135, pz, 0, 0, 0.6);
+  }
+
+  // Bakır süs tabağı (r 0.2): referansta tespihin sağında, portrelerle aynı yükseklikte
+  {
+    const px = 18.9;
+    const py = 2.12;
+    WB.add('metal', cylGeo(0.008, 0.008, 0.04, 6), C.brass, px, py + 0.22, zb + 0.02, Math.PI / 2, 0, 0);
+    WB.add('metal', cylGeo(0.2, 0.2, 0.024, 24), C.copper, px, py, zb + 0.016, Math.PI / 2, 0, 0);
+    WB.add('metal', torusGeo(0.19, 0.016, 5, 24), 0xa8652a, px, py, zb + 0.03);
+    WB.add('matte', cylGeo(0.125, 0.125, 0.01, 20), 0x6e1a16, px, py, zb + 0.032, Math.PI / 2, 0, 0);
+    WB.add('metal', torusGeo(0.125, 0.008, 4, 20), C.brass, px, py, zb + 0.036);
+    WB.add('matte', cylGeo(0.07, 0.07, 0.006, 16), 0x2f5a3a, px, py, zb + 0.038, Math.PI / 2, 0, 0);
+    WB.add('metal', cylGeo(0.035, 0.035, 0.008, 12), C.brass, px, py, zb + 0.042, Math.PI / 2, 0, 0);
   }
 
   // Duvar saati (x 19.3, y 3.4)
@@ -230,11 +482,11 @@ export function buildEmmi(ctx) {
 
   // --- 2) Doğu duvarı: koyu dikey çıtalı ahşap panel (z -12..-5 tam boy) + askılık + harita tablosu ---
   const panelLen = EMMI_PANEL_Z1 + WZ;
-  WB.box('matte', 0.06, H, panelLen, EX - 0.03, H / 2, (-WZ + EMMI_PANEL_Z1) / 2, C.lambriBg);
+  WB.box('matte', 0.06, H, panelLen, EX - 0.03, H / 2, (-WZ + EMMI_PANEL_Z1) / 2, EMMI_PANEL.bg);
   {
     let k = 0;
     for (let z = -WZ + 0.06; z < EMMI_PANEL_Z1 - 0.03; z += 0.14) {
-      WB.box('matte', 0.025, H, 0.05, EX - 0.0725, H / 2, z, k++ % 2 ? C.lambriSlat2 : C.lambriSlat1);
+      WB.box('matte', 0.025, H, 0.05, EX - 0.0725, H / 2, z, k++ % 2 ? EMMI_PANEL.slat2 : EMMI_PANEL.slat1);
     }
   }
 
@@ -267,6 +519,14 @@ export function buildEmmi(ctx) {
   WB.box('gloss', 0.04, 0.72, 0.92, EX - 0.105, 2.3, -6.6, C.woodDark);
   WB.box('metal', 0.042, 0.65, 0.85, EX - 0.106, 2.3, -6.6, C.brass);
   WB.planeUV('tabloHarita', 0.81, 0.61, EX - 0.13, 2.3, -6.6, 0xffffff, 0, -Math.PI / 2, 0);
+
+  // --- 2b) Doğu duvarı silah ve süs dizisi (referans: tüfek çapraz, 2 tabanca, U sarkık fişeklik,
+  // fişekliğin içinde pirinç madalyon, raf üstünde sopalı küçük bayrak, sağ altta harita tablosu).
+  // Yalnız dekor: etkileşim ve çarpışma yok. Yerel çerçeve: x = dünya z, y = y, z = duvardan odaya (dünya -x).
+  WB.push(EX, 0, 0, -Math.PI / 2);
+  addEastWallArms(WB, C);
+  WB.pop();
+  wallGroup.add(makeBandolierCartridges(EX));
 
   // --- 3) L-sedir (LOUNGE_SEATS 0-2 ile hizalı: kuzey kolu x 13.3..20.96, doğu kolu z -11.05..-6.0) ---
   {
