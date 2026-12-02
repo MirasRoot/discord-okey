@@ -31,6 +31,13 @@ import {
   zarAtilabilir,
   zarCipleri,
 } from './client/src/tavla-ui.js';
+import {
+  TAVLA_RULES_SHORTCUT_CODE,
+  TAVLA_RULES_SHORTCUT_LABEL,
+  TAVLA_RULES_TABS,
+  buildTavlaRules,
+  createTavlaRulesPanel,
+} from './client/src/tavla-kurallar.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -442,6 +449,87 @@ test('board3d zar atışı verilen sonuçla biter; rozet 5ten fazla pulda', () =
     assert.ok(yukari.y > 0.999, 'zarın 6 yüzü yukarıda');
   }
   board.dispose();
+});
+
+// --- Tavla kurallar ve "Nasıl oynanır" paneli (başsız içerik testi) ---
+test('tavla-kurallar: buildTavlaRules iki sekme, temel maddeler, kontroller ve kuralları üretir', () => {
+  assert.equal(TAVLA_RULES_SHORTCUT_CODE, 'KeyK');
+  assert.equal(TAVLA_RULES_SHORTCUT_LABEL, 'K');
+  assert.deepEqual(TAVLA_RULES_TABS, ['nasil', 'kurallar']);
+
+  const def = buildTavlaRules();
+  assert.ok(def.modLine.includes('5 puanlık maç'));
+  assert.ok(def.modLine.includes('Katmerli mars kapalı'));
+  assert.ok(buildTavlaRules({ hedefPuan: 3 }).modLine.includes('3 puanlık maç'));
+  assert.ok(buildTavlaRules({ hedefPuan: 7 }).modLine.includes('7 puanlık maç'));
+  assert.ok(buildTavlaRules({ hedefPuan: 4 }).modLine.includes('5 puanlık maç'));
+
+  assert.equal(def.tabs.length, 2);
+  assert.equal(def.tabs[0].id, 'nasil');
+  assert.equal(def.tabs[0].etiket, 'Nasıl oynanır');
+  assert.equal(def.tabs[1].id, 'kurallar');
+  assert.equal(def.tabs[1].etiket, 'Kurallar');
+
+  for (const tab of def.tabs) {
+    assert.ok(Array.isArray(tab.sections) && tab.sections.length > 0);
+    for (const sec of tab.sections) {
+      assert.equal(typeof sec.baslik, 'string');
+      assert.ok(sec.baslik.trim().length > 0);
+      assert.ok(Array.isArray(sec.maddeler) && sec.maddeler.length > 0);
+      for (const m of sec.maddeler) {
+        assert.equal(typeof m, 'string');
+        assert.ok(m.trim().length > 0);
+      }
+    }
+  }
+
+  // (a) Nasıl oynanır: 5-7 adımlık özet + kontroller
+  const adimSec = def.tabs[0].sections[0];
+  assert.ok(adimSec.maddeler.length >= 5 && adimSec.maddeler.length <= 7);
+  const nasilText = def.tabs[0].sections.flatMap((s) => s.maddeler).join('\n');
+  assert.ok(nasilText.includes('zar at'));
+  assert.ok(nasilText.includes('sürükle'));
+  assert.ok(nasilText.includes('4 hamle'));
+  assert.ok(nasilText.includes('bara'));
+  assert.ok(nasilText.includes('15 pulu ilk toplayan'));
+  assert.ok(nasilText.includes('Space'));
+  assert.ok(nasilText.includes('Q tuşu'));
+  assert.ok(nasilText.includes(`${TAVLA_RULES_SHORTCUT_LABEL} tuşu`));
+  assert.ok(nasilText.includes('ESC'));
+
+  // (b) Kurallar: KURALLAR.md kesin + varsayılan kararlar
+  const kuralText = def.tabs[1].sections.flatMap((s) => s.maddeler).join('\n');
+  assert.ok(kuralText.includes('Açılış'));
+  assert.ok(kuralText.includes('Zorunlu oynama'));
+  assert.ok(kuralText.includes('kapı'));
+  assert.ok(kuralText.includes('25−N'));
+  assert.ok(kuralText.includes('toplama'));
+  assert.ok(kuralText.includes('mars 2 puan'));
+  assert.ok(kuralText.includes('katmerli mars'));
+  assert.ok(kuralText.includes('5 puana'));
+  assert.ok(kuralText.includes('45 sn'));
+  assert.ok(kuralText.includes('maçı kaybeder'));
+  assert.ok(kuralText.includes('geri alma yoktur'));
+
+  // Dönen kopyalar kaynak veriyi bozmaz
+  const prevLen = def.tabs[0].sections[0].maddeler.length;
+  def.tabs[0].sections[0].maddeler.push('ekstra');
+  assert.equal(buildTavlaRules().tabs[0].sections[0].maddeler.length, prevLen);
+});
+
+test('tavla-kurallar: createTavlaRulesPanel başsız (DOMsuz) ortamda güvenli çalışır', () => {
+  const panel = createTavlaRulesPanel();
+  assert.equal(panel.isOpen(), false);
+  assert.equal(panel.getTab(), 'nasil');
+  assert.equal(panel.setTab('kurallar'), true);
+  assert.equal(panel.getTab(), 'kurallar');
+  assert.equal(panel.setTab('bilinmeyen'), false);
+  assert.equal(panel.getTab(), 'kurallar');
+  assert.equal(panel.close(), false);
+  panel.setMatch({ hedefPuan: 7 });
+  panel.toggle();
+  assert.equal(panel.isOpen(), false, 'DOM olmadan açık durumuna geçmez');
+  panel.dispose();
 });
 
 console.log(`tests-tavla-istemci: ${passed} test geçti`);

@@ -604,7 +604,8 @@ document.addEventListener('pointerlockchange', () => {
     (settingsPanel && settingsPanel.isOpen()) ||
       (ikram && ikram.isOpen()) ||
       (tvController && tvController.isOpen()) ||
-      okeyUI.hasOpenModal()
+      okeyUI.hasOpenModal() ||
+      (tavlaUI && tavlaUI.isRulesPanelOpen())
   );
   const windowActive =
     document.visibilityState === 'visible' &&
@@ -989,6 +990,7 @@ settingsPanel = createSettingsPanel({
       if (ikram) ikram.close();
       if (tvController && tvController.isOpen()) tvController.close();
       if (okeyUI) okeyUI.closeRulesPanel();
+      if (tavlaUI) tavlaUI.closeRulesPanel();
       if (document.pointerLockElement === renderer.domElement && document.exitPointerLock) {
         ignoreNextPointerUnlock = true;
         document.exitPointerLock();
@@ -1186,7 +1188,8 @@ renderer.domElement.addEventListener('pointerdown', (e) => {
   if (
     (settingsPanel && settingsPanel.isOpen()) ||
     (ikram && ikram.isOpen()) ||
-    (tvController && tvController.isOpen())
+    (tvController && tvController.isOpen()) ||
+    (tavlaUI && tavlaUI.isRulesPanelOpen())
   ) {
     return;
   }
@@ -1387,6 +1390,7 @@ tvController = createTvController({
       (settingsPanel && settingsPanel.isOpen()) ||
         (ikram && ikram.isOpen()) ||
         okeyUI.hasOpenModal() ||
+        (tavlaUI && tavlaUI.isRulesPanelOpen()) ||
         (tvController && tvController.isOpen())
     ),
   isAimLocked: () => cameraControls.isLocked() || cameraControls.isFreeLook(),
@@ -1618,6 +1622,7 @@ function handleServerMessage(msg) {
           }
           if (tavlaStoodUp) {
             cancelTavlaDrag();
+            if (tavlaUI) tavlaUI.closeRulesPanel();
           }
           if (me.seat !== null || me.salon !== null || me.yanci !== null || me.tavlaSeat !== null) {
             me.ry = sp.ry;
@@ -1975,6 +1980,9 @@ window.addEventListener('keydown', (e) => {
     if (okeyUI.closeRulesPanel()) {
       return;
     }
+    if (tavlaUI && tavlaUI.closeRulesPanel()) {
+      return;
+    }
     if (tables3d.some((t) => t.cancelDrag())) {
       return;
     }
@@ -2002,6 +2010,20 @@ window.addEventListener('keydown', (e) => {
     !(ikram && ikram.isOpen()) &&
     okeyUI.handleShortcut(e.code)
   ) {
+    e.preventDefault();
+    return;
+  }
+
+  if (
+    me.tavlaSeat !== null &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !(ikram && ikram.isOpen()) &&
+    tavlaUI &&
+    tavlaUI.handleShortcut(e.code)
+  ) {
+    if (tavlaUI.isRulesPanelOpen()) cancelTavlaDrag();
     e.preventDefault();
     return;
   }

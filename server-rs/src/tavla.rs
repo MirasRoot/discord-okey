@@ -24,11 +24,9 @@ pub struct TavlaKoltukDef {
     pub stand_z: f64,
 }
 
-/// Bir tavla masasının konumu, iki oyuncu koltuğu ve aktif oturumu.
+/// Bir tavla masasının kimliği, iki oyuncu koltuğu ve aktif oturumu.
 pub struct TavlaMasasi {
     pub id: usize,
-    pub x: f64,
-    pub z: f64,
     pub koltuk_tanimlari: [TavlaKoltukDef; TAVLA_SEATS_PER_TABLE],
     pub koltuklar: [Option<String>; TAVLA_SEATS_PER_TABLE],
     pub oturum: Option<TavlaSession>,
@@ -38,8 +36,6 @@ impl TavlaMasasi {
     pub fn yeni(id: usize, x: f64, z: f64) -> Self {
         Self {
             id,
-            x,
-            z,
             // Koltuk 0 (Beyaz): -x taburesi, masaya (+x) bakar; Koltuk 1 (Siyah): +x taburesi, masaya (-x) bakar.
             koltuk_tanimlari: [
                 TavlaKoltukDef {

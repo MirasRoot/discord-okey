@@ -3,6 +3,11 @@
 // Mesajlar enjekte edilen send(msg) ile gider. Tipler taslaktır; sunucu entegrasyonunda eşlenecek.
 import { computeRemainingSeconds, createClockAnchor } from './okey-flow.js';
 import { BEYAZ, SIYAH, gorunumuCevir, rakipRenk, zarAdi } from './tavla-flow.js';
+import {
+  TAVLA_RULES_SHORTCUT_CODE,
+  TAVLA_RULES_SHORTCUT_LABEL,
+  createTavlaRulesPanel,
+} from './tavla-kurallar.js';
 
 export const TAVLA_MSG = Object.freeze({
   OTUR: 'tavla_otur', // { t, masa, koltuk }
@@ -106,6 +111,9 @@ function stilleriEkle() {
     .tavla-btn.secili { box-shadow: 0 0 0 2px var(--kh-cini-hi, #5fb3e6); }
     .tavla-kbd { margin-left: 6px; font-size: 0.72rem; padding: 0 4px; border-radius: 3px;
       border: 1px solid rgba(42,26,8,0.5); }
+    .tavla-btn.secondary .tavla-kbd { border-color: rgba(201,162,74,0.45); color: var(--kh-muted, #d8c4a0); }
+    .tavla-rules-btn[aria-pressed='true'] { color: var(--kh-brass-hi, #f0d78c);
+      border-color: var(--kh-brass-hi, #f0d78c); filter: brightness(1.2); }
     .tavla-toast { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); padding: 8px 18px;
       border-radius: 10px; font-family: var(--kh-serif, Georgia, serif); font-weight: 700; font-size: 1.05rem;
       color: var(--kh-brass-hi, #f0d78c); }
@@ -155,6 +163,15 @@ export function createTavlaUI({
   let geleMetin = '';
   let zarSecim = null; // { adaylar, resolve }
   let sayacEl = null;
+  let currentRulesBtn = null;
+
+  const rulesPanel = createTavlaRulesPanel();
+  rulesPanel.onChange((open) => {
+    if (currentRulesBtn) {
+      currentRulesBtn.setAttribute('aria-pressed', open ? 'true' : 'false');
+      currentRulesBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+  });
 
   const adi = (renk) => {
     const a = ekstra.adlar && ekstra.adlar[renk];
@@ -188,6 +205,7 @@ export function createTavlaUI({
 
   function onKey(e) {
     if (e.code !== 'Space' || e.repeat) return;
+    if (rulesPanel.isOpen()) return;
     if (typeof isBlocked === 'function' && isBlocked()) return;
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
@@ -197,8 +215,45 @@ export function createTavlaUI({
   }
   window.addEventListener('keydown', onKey);
 
+  function isEditableFocused() {
+    if (typeof document === 'undefined') return false;
+    const t = document.activeElement;
+    if (!t) return false;
+    const tag = t.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t.isContentEditable);
+  }
+
+  function handleShortcut(code) {
+    if (hudGizli() || isEditableFocused()) return false;
+    if (typeof isBlocked === 'function' && isBlocked()) return false;
+    if (code === TAVLA_RULES_SHORTCUT_CODE) {
+      rulesPanel.toggle();
+      return true;
+    }
+    return false;
+  }
+
   function zarKutusu(d, kullanildi) {
     return el('span', `tavla-die${kullanildi ? ' used' : ''}`, String(d));
+  }
+
+  function kurallarDugmesi(kucuk = false) {
+    const b = el('button', 'tavla-btn secondary tavla-rules-btn', 'Kurallar');
+    b.type = 'button';
+    b.title = `Nasıl oynanır ve kurallar (${TAVLA_RULES_SHORTCUT_LABEL})`;
+    b.setAttribute('aria-label', `Tavla nasıl oynanır ve kurallar (${TAVLA_RULES_SHORTCUT_LABEL})`);
+    b.setAttribute('aria-controls', 'tavla-rules-panel');
+    const acik = rulesPanel.isOpen();
+    b.setAttribute('aria-pressed', acik ? 'true' : 'false');
+    b.setAttribute('aria-expanded', acik ? 'true' : 'false');
+    if (kucuk) {
+      b.style.padding = '4px 10px';
+      b.style.fontSize = '0.8rem';
+    }
+    b.appendChild(el('span', 'tavla-kbd', TAVLA_RULES_SHORTCUT_LABEL));
+    b.addEventListener('click', () => rulesPanel.toggle());
+    currentRulesBtn = b;
+    return b;
   }
 
   function kalkDugmesi(kucuk = false) {
@@ -243,7 +298,12 @@ export function createTavlaUI({
   function ciz() {
     kok.replaceChildren();
     sayacEl = null;
-    if (hudGizli()) return;
+    currentRulesBtn = null;
+    if (hudGizli()) {
+      rulesPanel.close();
+      return;
+    }
+    rulesPanel.setMatch({ hedefPuan: model?.hedefPuan ?? secilenHedef });
     if (!model) {
       if (ekstra.oturuyor) {
         const kart = el('div', 'tavla-card tavla-panel');
@@ -260,8 +320,11 @@ export function createTavlaUI({
           kart.appendChild(el('div', 'tavla-card-sub', 'Maç kaç puana oynansın?'));
           baslatKontrolleri(kart);
         }
+        const altSatir = el('div', 'tavla-row');
+        altSatir.appendChild(kurallarDugmesi(false));
         const kb = kalkDugmesi(false);
-        if (kb) kart.appendChild(kb);
+        if (kb) altSatir.appendChild(kb);
+        kart.appendChild(altSatir);
         kok.appendChild(kart);
       }
       return;
@@ -321,9 +384,11 @@ export function createTavlaUI({
       ust.appendChild(el('span', 'tavla-zar-adi', 'Bağlantı bekleniyor'));
     }
 
+    ust.appendChild(el('span', 'tavla-sep'));
+    ust.appendChild(kurallarDugmesi(true));
+
     const ustKalk = kalkDugmesi(true);
     if (ustKalk) {
-      ust.appendChild(el('span', 'tavla-sep'));
       ust.appendChild(ustKalk);
     }
     kok.appendChild(ust);
@@ -488,9 +553,22 @@ export function createTavlaUI({
     window.removeEventListener('keydown', onKey);
     if (zarSecim) zarSecim.resolve(null);
     zarSecim = null;
+    currentRulesBtn = null;
+    rulesPanel.dispose();
     kok.remove();
   }
 
   ciz();
-  return { root: kok, update, gele, zarSec, hamleGonder, dispose };
+  return {
+    root: kok,
+    update,
+    gele,
+    zarSec,
+    hamleGonder,
+    handleShortcut,
+    toggleRulesPanel: () => (hudGizli() ? false : (rulesPanel.toggle(), true)),
+    closeRulesPanel: () => rulesPanel.close(),
+    isRulesPanelOpen: () => rulesPanel.isOpen(),
+    dispose,
+  };
 }
