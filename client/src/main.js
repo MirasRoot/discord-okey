@@ -13,7 +13,6 @@ import {
 import { bootDiscord, isInDiscord, onParticipantsUpdate } from './discord.js';
 import { createTargetHighlight, pickCrosshairTarget, pickProximitySeat } from './hedef.js';
 import {
-  CAM_CEILING_Y,
   CAM_LINTEL_MAX_Y,
   clampCameraXZToRoom,
   constrainCameraToRoom,
@@ -435,7 +434,6 @@ const keys = new Set();
 let camYaw = 0;
 let camPitch = 0.48;
 let camDistance = 8.4;
-const CEILING_DECOR_HIDE_Y = 3.8; // vantilatör kanatları y≈3.98; kamera bunun üstündeyken sarkan tavan öğeleri gizlenir (tavan kısıtı kamerayı 4.25 altında tutar)
 let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
@@ -2111,8 +2109,8 @@ function animate(now) {
 
   updateCamera(me, dt);
   camera.updateMatrixWorld();
-  // Kamera tavana yaklaşınca/üstüne çıkınca vantilatör, avize ve hoparlör gizlenir; görünürken vantilatörler döner
-  world.setCeilingVisible(camera.position.y < CEILING_DECOR_HIDE_Y);
+  // Kamera bir vantilatör/avize/hoparlörün hemen yanına/üstüne gelince sarkan tavan öğeleri gizlenir; görünürken vantilatörler döner
+  world.updateCeilingForCamera(camera.position);
   world.update(dt);
   updateLocalAvatarVisibility(me);
   updateInteractions(me);
