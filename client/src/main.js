@@ -446,7 +446,7 @@ const keys = new Set();
 let camYaw = 0;
 let camPitch = 0.48;
 let camDistance = 8.4;
-const CEILING_DECOR_HIDE_Y = CAM_CEILING_Y; // tavan y=4.4 (WALL_HEIGHT); sarkan tavan öğeleri bu kamera yüksekliğinin üstünde gizli
+const CEILING_DECOR_HIDE_Y = 3.8; // vantilatör kanatları y≈3.98; kamera bunun üstündeyken sarkan tavan öğeleri gizlenir (tavan kısıtı kamerayı 4.25 altında tutar)
 let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
