@@ -51,6 +51,10 @@ const IP_RATE_WINDOW: Duration = Duration::from_secs(60);
 const IP_RATE_LIMIT: usize = 20;
 const IP_RATE_MAX_ENTRIES: usize = 4096;
 const TOKEN_BAD_BODY_LIMIT: usize = 20;
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
+const AUTH_FAIL_LIMIT: usize = 3;
+const WS_MAX_CONNS_PER_IP: usize = 8;
+const WS_MAX_CONNS_GLOBAL: usize = 2000;
 const CLIENT_IP_HEADER_ENV: &str = "KAHVEHANE_CLIENT_IP_HEADER";
 const WEB_MODE_ENV: &str = "KAHVEHANE_WEB_MODE";
 const JOIN_ERR_DISCORD: &str = "Discord doğrulaması başarısız.";
@@ -131,6 +135,7 @@ fn normalize_rate_limit_ip(ip: IpAddr) -> IpAddr {
 struct IpRateLimiter {
     entries: HashMap<IpAddr, VecDeque<Instant>>,
     limit: usize,
+    window: Duration,
     max_entries: usize,
 }
 
@@ -140,9 +145,14 @@ impl IpRateLimiter {
     }
 
     fn with_limits(limit: usize, max_entries: usize) -> Self {
+        Self::with_limits_and_window(limit, IP_RATE_WINDOW, max_entries)
+    }
+
+    fn with_limits_and_window(limit: usize, window: Duration, max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
             limit,
+            window,
             max_entries: max_entries.max(1),
         }
     }
@@ -153,7 +163,7 @@ impl IpRateLimiter {
             let Some(times) = self.entries.get_mut(&key) else {
                 return false;
             };
-            prune_window(times, now);
+            prune_window(times, now, self.window);
             (times.is_empty(), times.len() >= self.limit)
         };
         if empty {
@@ -169,7 +179,7 @@ impl IpRateLimiter {
         }
         let key = normalize_rate_limit_ip(ip);
         if let Some(times) = self.entries.get_mut(&key) {
-            prune_window(times, now);
+            prune_window(times, now, self.window);
             if times.len() >= self.limit {
                 return false;
             }
@@ -185,9 +195,14 @@ impl IpRateLimiter {
                     .iter()
                     .filter(|(_, times)| times.len() < self.limit)
                     .min_by_key(|(_, times)| times.back().copied())
+                    .or_else(|| {
+                        self.entries
+                            .iter()
+                            .min_by_key(|(_, times)| times.back().copied())
+                    })
                     .map(|(&k, _)| k);
                 let Some(evict) = oldest_ip else {
-                    return false;
+                    break;
                 };
                 self.entries.remove(&evict);
             }
@@ -200,20 +215,94 @@ impl IpRateLimiter {
     }
 
     fn prune_expired(&mut self, now: Instant) {
+        let window = self.window;
         self.entries.retain(|_, times| {
-            prune_window(times, now);
+            prune_window(times, now, window);
             !times.is_empty()
         });
     }
 }
 
-fn prune_window(times: &mut VecDeque<Instant>, now: Instant) {
+fn prune_window(times: &mut VecDeque<Instant>, now: Instant, window: Duration) {
     while let Some(&front) = times.front() {
-        if now.saturating_duration_since(front) >= IP_RATE_WINDOW {
+        if now.saturating_duration_since(front) >= window {
             times.pop_front();
         } else {
             break;
         }
+    }
+}
+
+struct WsConnState {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+struct WsConnLimiter {
+    state: std::sync::Mutex<WsConnState>,
+    max_per_ip: usize,
+    max_global: usize,
+}
+
+struct WsConnGuard {
+    limiter: Arc<WsConnLimiter>,
+    ip_key: IpAddr,
+}
+
+impl WsConnLimiter {
+    fn new() -> Self {
+        Self::with_limits(WS_MAX_CONNS_PER_IP, WS_MAX_CONNS_GLOBAL)
+    }
+
+    fn with_limits(max_per_ip: usize, max_global: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(WsConnState {
+                total: 0,
+                per_ip: HashMap::new(),
+            }),
+            max_per_ip,
+            max_global,
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<WsConnGuard> {
+        let ip_key = normalize_rate_limit_ip(ip);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ip_count = st.per_ip.get(&ip_key).copied().unwrap_or(0);
+        if st.total >= self.max_global || ip_count >= self.max_per_ip {
+            return None;
+        }
+        st.total += 1;
+        st.per_ip.insert(ip_key, ip_count + 1);
+        Some(WsConnGuard {
+            limiter: Arc::clone(self),
+            ip_key,
+        })
+    }
+
+    fn release(&self, ip_key: IpAddr) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.total = st.total.saturating_sub(1);
+        if let Some(count) = st.per_ip.get_mut(&ip_key) {
+            if *count <= 1 {
+                st.per_ip.remove(&ip_key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn counts(&self, ip: IpAddr) -> (usize, usize) {
+        let ip_key = normalize_rate_limit_ip(ip);
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.total, st.per_ip.get(&ip_key).copied().unwrap_or(0))
+    }
+}
+
+impl Drop for WsConnGuard {
+    fn drop(&mut self) {
+        self.limiter.release(self.ip_key);
     }
 }
 
@@ -280,6 +369,8 @@ struct AppState {
     discord: Option<Arc<DiscordClient>>,
     ip_limiter: Arc<Mutex<IpRateLimiter>>,
     token_bad_body_limiter: Arc<Mutex<IpRateLimiter>>,
+    auth_fail_limiter: Arc<Mutex<IpRateLimiter>>,
+    ws_conn_limiter: Arc<WsConnLimiter>,
     participant_checks: Arc<Mutex<HashMap<String, ParticipantCheckEntry>>>,
     participant_check_interval: Duration,
     participant_missing_confirm: Duration,
@@ -299,6 +390,12 @@ impl AppState {
                 TOKEN_BAD_BODY_LIMIT,
                 IP_RATE_MAX_ENTRIES,
             ))),
+            auth_fail_limiter: Arc::new(Mutex::new(IpRateLimiter::with_limits_and_window(
+                AUTH_FAIL_LIMIT,
+                AUTH_FAIL_WINDOW,
+                IP_RATE_MAX_ENTRIES,
+            ))),
+            ws_conn_limiter: Arc::new(WsConnLimiter::new()),
             participant_checks: Arc::new(Mutex::new(HashMap::new())),
             participant_check_interval: PARTICIPANT_CHECK_INTERVAL,
             participant_missing_confirm: PARTICIPANT_MISSING_CONFIRM,
@@ -372,6 +469,7 @@ async fn main() {
     let tick_rooms = Arc::clone(&rooms);
     let tick_ip_limiter = Arc::clone(&state.ip_limiter);
     let tick_bad_body_limiter = Arc::clone(&state.token_bad_body_limiter);
+    let tick_auth_fail_limiter = Arc::clone(&state.auth_fail_limiter);
     let tick_participant_checks = Arc::clone(&state.participant_checks);
     let tick_participant_interval = state.participant_check_interval;
     tokio::spawn(async move {
@@ -389,6 +487,7 @@ async fn main() {
             if prune_ticks % 25 == 0 {
                 tick_ip_limiter.lock().await.prune_expired(now);
                 tick_bad_body_limiter.lock().await.prune_expired(now);
+                tick_auth_fail_limiter.lock().await.prune_expired(now);
                 {
                     let mut checks = tick_participant_checks.lock().await;
                     prune_participant_checks(&mut checks, now, tick_participant_interval);
@@ -508,11 +607,13 @@ async fn token_handler(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    if state
-        .ip_limiter
-        .lock()
-        .await
-        .is_limited(client_ip, Instant::now())
+    let now = Instant::now();
+    if state.ip_limiter.lock().await.is_limited(client_ip, now)
+        || state
+            .auth_fail_limiter
+            .lock()
+            .await
+            .is_limited(client_ip, now)
     {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
@@ -560,10 +661,26 @@ async fn token_handler(
     if !discord::validate_code(&req.code) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if state
+        .auth_fail_limiter
+        .lock()
+        .await
+        .is_limited(client_ip, Instant::now())
+    {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     match discord.exchange_code(&req.code).await {
         Ok(access_token) => (StatusCode::OK, Json(TokenRes { access_token })).into_response(),
         Err(DiscordError::InvalidInput) => StatusCode::BAD_REQUEST.into_response(),
         Err(DiscordError::Busy) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(DiscordError::Unauthorized) => {
+            state
+                .auth_fail_limiter
+                .lock()
+                .await
+                .check_and_record(client_ip, Instant::now());
+            StatusCode::BAD_GATEWAY.into_response()
+        }
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
@@ -578,10 +695,13 @@ async fn ws_handler(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let Some(conn_guard) = state.ws_conn_limiter.try_acquire(client_ip) else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
     // Aşırı büyük paketlere karşı koruma; >1 KB mesajlar aşağıda sessizce yok sayılır
     ws.max_message_size(MAX_PAYLOAD_BYTES)
         .max_frame_size(MAX_PAYLOAD_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, client_ip))
+        .on_upgrade(move |socket| handle_socket(socket, state, client_ip, conn_guard))
         .into_response()
 }
 
@@ -650,7 +770,12 @@ async fn join_room(
     Ok((world_arc, cid, assigned_id, deliveries))
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    client_ip: IpAddr,
+    conn_guard: WsConnGuard,
+) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(CLIENT_CHANNEL_CAP);
 
@@ -769,11 +894,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                         let (target_room_key, join_name, discord_id, avatar) =
                             match mode.as_deref() {
                                 Some("discord") => {
-                                    let ip_allowed = state
-                                        .ip_limiter
+                                    let now_join = Instant::now();
+                                    let auth_blocked = state
+                                        .auth_fail_limiter
                                         .lock()
                                         .await
-                                        .check_and_record(client_ip, Instant::now());
+                                        .is_limited(client_ip, now_join);
+                                    let ip_allowed = !auth_blocked
+                                        && state
+                                            .ip_limiter
+                                            .lock()
+                                            .await
+                                            .check_and_record(client_ip, now_join);
                                     let verified = if ip_allowed {
                                         match (
                                             state.discord.as_ref(),
@@ -795,10 +927,18 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                                             Err(_) => Err(false),
                                                         }
                                                     }
-                                                    Err(
-                                                        DiscordError::Unauthorized
-                                                        | DiscordError::InvalidInput,
-                                                    ) => Err(true),
+                                                    Err(DiscordError::Unauthorized) => {
+                                                        state
+                                                            .auth_fail_limiter
+                                                            .lock()
+                                                            .await
+                                                            .check_and_record(
+                                                                client_ip,
+                                                                Instant::now(),
+                                                            );
+                                                        Err(true)
+                                                    }
+                                                    Err(DiscordError::InvalidInput) => Err(true),
                                                     Err(_) => Err(false),
                                                 }
                                             }
@@ -1112,6 +1252,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     } else {
         writer_task.abort();
     }
+    drop(conn_guard);
 }
 
 /// Mesajları kilit dışında, engellemeden tüm alıcı kanallarına iletir
@@ -1671,18 +1812,18 @@ mod tests {
         let http = reqwest::Client::new();
         let test_ip: IpAddr = "198.51.100.5".parse().expect("ip");
 
-        // 15 adet /api/token isteği (bad_code negatif önbellekten döndüğü için token kovası tüketilmez)
+        // 15 adet geçerli /api/token isteği (patlama 20 içinde kalır, auth_fail_limiter tetiklenmez)
         for _ in 0..15 {
             let r = http
                 .post(format!("http://{addr}/api/token"))
                 .header("x-forwarded-for", "203.0.113.99, 198.51.100.5")
-                .json(&serde_json::json!({ "code": "bad_code" }))
+                .json(&serde_json::json!({ "code": "good_code" }))
                 .send()
                 .await
                 .expect("token isteği");
-            assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
         }
-        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 15);
 
         // Aynı IP için 5 adet Discord join denemesi -> toplam 20
         let now = Instant::now();
@@ -1773,11 +1914,11 @@ mod tests {
             let r = http
                 .post(format!("http://{addr}/api/token"))
                 .header("x-forwarded-for", spoofed)
-                .json(&serde_json::json!({ "code": "bad_code" }))
+                .json(&serde_json::json!({ "code": "good_code" }))
                 .send()
                 .await
                 .expect("istek");
-            assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
         }
 
         let blocked = http
@@ -1992,20 +2133,17 @@ mod tests {
         assert!(limiter.check_and_record(ip3, t0 + Duration::from_secs(5)));
         assert!(limiter.check_and_record(ip4, t0 + Duration::from_secs(6)));
 
-        // Yalnız limitli kayıtlar varken yeni IP reddedilmeli ve limitli kayıtlar silinmemeli
-        assert!(!limiter.check_and_record(ip5, t0 + Duration::from_secs(7)));
-        assert_eq!(limiter.entries.len(), 3);
-        assert!(limiter.entries.contains_key(&ip1));
-        assert!(limiter.entries.contains_key(&ip3));
-        assert!(limiter.entries.contains_key(&ip4));
-        assert!(!limiter.entries.contains_key(&ip5));
-
-        // ip1'in ilk zaman damgası pencere dışına çıkınca artık limitli olmaz ve düşürülebilir
-        let after_first = t0 + IP_RATE_WINDOW;
-        assert!(limiter.check_and_record(ip5, after_first));
+        // Tüm kayıtlar sınırdayken yeni IP reddedilmez: en eski kayıt (ip1) LRU ile düşer
+        assert!(limiter.check_and_record(ip5, t0 + Duration::from_secs(7)));
         assert_eq!(limiter.entries.len(), 3);
         assert!(!limiter.entries.contains_key(&ip1));
+        assert!(limiter.entries.contains_key(&ip3));
+        assert!(limiter.entries.contains_key(&ip4));
         assert!(limiter.entries.contains_key(&ip5));
+
+        // Yeni eklenen ip5 fail-open değil; kendi sınırına ulaşınca engellenir
+        assert!(limiter.check_and_record(ip5, t0 + Duration::from_secs(8)));
+        assert!(!limiter.check_and_record(ip5, t0 + Duration::from_secs(9)));
     }
 
     #[tokio::test]
@@ -3516,5 +3654,361 @@ mod tests {
         assert_eq!(rate_limited["t"], "join_hata");
         assert_eq!(rate_limited["mesaj"], JOIN_ERR_DISCORD);
         assert_eq!(rate_limited["kalici"], false);
+    }
+
+    #[test]
+    fn ip_tablosu_hepsi_sinirdayken_lru_tahliye() {
+        let t0 = Instant::now();
+        let mut limiter = IpRateLimiter::with_limits(2, IP_RATE_MAX_ENTRIES);
+        let oldest = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0));
+
+        // 4096 girdinin tamamını sınıra (2/2) doldur
+        for i in 0..IP_RATE_MAX_ENTRIES {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                0,
+                (i / 256) as u8,
+                (i % 256) as u8,
+            ));
+            let ts = t0 + Duration::from_millis((i * 2) as u64);
+            assert!(limiter.check_and_record(ip, ts));
+            assert!(limiter.check_and_record(ip, ts + Duration::from_millis(1)));
+            assert!(limiter.is_limited(ip, ts + Duration::from_millis(1)));
+        }
+        assert_eq!(limiter.entries.len(), IP_RATE_MAX_ENTRIES);
+
+        // 4097. IP hepsi sınırdayken reddedilmemeli; en eski kayıt (10.0.0.0) düşmeli
+        let newcomer = IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 0, 1));
+        let t_new = t0 + Duration::from_secs(20);
+        assert!(limiter.check_and_record(newcomer, t_new));
+        assert_eq!(limiter.entries.len(), IP_RATE_MAX_ENTRIES);
+        assert!(!limiter.entries.contains_key(&oldest));
+        assert!(limiter.entries.contains_key(&newcomer));
+
+        // Fail-open değil: yeni IP de kendi sınırına ulaşınca engellenmeli
+        assert!(limiter.check_and_record(newcomer, t_new + Duration::from_millis(1)));
+        assert!(!limiter.check_and_record(newcomer, t_new + Duration::from_millis(2)));
+    }
+
+    #[tokio::test]
+    async fn auth_fail_uc_basarisizlik_kilidi_ve_sure_dolunca_acilir() {
+        assert_eq!(AUTH_FAIL_LIMIT, 3);
+        assert_eq!(AUTH_FAIL_WINDOW, Duration::from_secs(10 * 60));
+
+        // 1) Birim: 3 başarısızlık 10 dk boyunca kilitler, süre dolunca açılır
+        let t0 = Instant::now();
+        let ip_unit: IpAddr = "198.51.100.30".parse().unwrap();
+        let mut fail_lim =
+            IpRateLimiter::with_limits_and_window(AUTH_FAIL_LIMIT, AUTH_FAIL_WINDOW, 16);
+        assert!(fail_lim.check_and_record(ip_unit, t0));
+        assert!(!fail_lim.is_limited(ip_unit, t0 + Duration::from_secs(1)));
+        assert!(fail_lim.check_and_record(ip_unit, t0 + Duration::from_secs(1)));
+        assert!(!fail_lim.is_limited(ip_unit, t0 + Duration::from_secs(2)));
+        assert!(fail_lim.check_and_record(ip_unit, t0 + Duration::from_secs(2)));
+        assert!(fail_lim.is_limited(ip_unit, t0 + Duration::from_secs(3)));
+        assert!(fail_lim.is_limited(ip_unit, t0 + AUTH_FAIL_WINDOW - Duration::from_secs(1)));
+        assert!(!fail_lim.is_limited(ip_unit, t0 + AUTH_FAIL_WINDOW));
+
+        // 2) Uçtan uca: 2 /api/token (400) + 1 WS fetch_me (401) -> 3 başarısızlıkta iki uç da Discord'a gitmeden reddedilir
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let mut state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        state.client_ip_header = Some(HeaderName::from_static("x-forwarded-for"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn ws_connect_with_xff(addr: SocketAddr, xff: &str) -> (TcpStream, Vec<u8>) {
+            let mut stream = TcpStream::connect(addr).await.expect("ws tcp bağlantı");
+            let req = format!(
+                concat!(
+                    "GET /ws HTTP/1.1\r\n",
+                    "Host: localhost\r\n",
+                    "Upgrade: websocket\r\n",
+                    "Connection: Upgrade\r\n",
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                    "Sec-WebSocket-Version: 13\r\n",
+                    "x-forwarded-for: {}\r\n",
+                    "\r\n"
+                ),
+                xff
+            );
+            stream.write_all(req.as_bytes()).await.expect("ws yazım");
+            stream.flush().await.expect("ws flush");
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let header_end = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
+                        return pos + 4;
+                    }
+                    let n = stream.read(&mut tmp).await.expect("ws okuma");
+                    assert!(n > 0, "ws el sıkışma erken kapandı");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+            })
+            .await
+            .expect("ws zaman aşımı");
+            let header = String::from_utf8_lossy(&buf[..header_end]);
+            assert!(header.starts_with("HTTP/1.1 101"), "101 bekleniyordu: {header:?}");
+            buf.drain(..header_end);
+            (stream, buf)
+        }
+
+        let http = reqwest::Client::new();
+        for code in ["bad_code_a", "bad_code_b"] {
+            let r = http
+                .post(format!("http://{addr}/api/token"))
+                .header("x-forwarded-for", "198.51.100.30")
+                .json(&serde_json::json!({ "code": code }))
+                .send()
+                .await
+                .expect("token bad code");
+            assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 2);
+
+        // 3. başarısızlık: WS Discord join'de geçersiz jeton (401)
+        {
+            let (mut s, mut b) = ws_connect_with_xff(addr, "198.51.100.30").await;
+            ws_send_text(
+                &mut s,
+                r#"{"t":"join","mode":"discord","access_token":"tok_wrong_lock","instance_id":"inst-1:abc"}"#,
+            )
+            .await;
+            let err_msg = ws_read_until_type(&mut s, &mut b, "join_hata").await;
+            assert_eq!(err_msg["kalici"], true);
+        }
+        assert_eq!(mock_state.me_calls.load(Ordering::SeqCst), 1);
+
+        // Kilitli IP: /api/token Discord'a gitmeden 429 döner
+        let r_locked = http
+            .post(format!("http://{addr}/api/token"))
+            .header("x-forwarded-for", "198.51.100.30")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("kilitli token");
+        assert_eq!(r_locked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 2);
+
+        // Kilitli IP: WS Discord join de Discord'a gitmeden reddedilir
+        {
+            let (mut s, mut b) = ws_connect_with_xff(addr, "198.51.100.30").await;
+            ws_send_text(
+                &mut s,
+                r#"{"t":"join","mode":"discord","access_token":"tok_ok","instance_id":"inst-1:abc"}"#,
+            )
+            .await;
+            let err_msg = ws_read_until_type(&mut s, &mut b, "join_hata").await;
+            assert_eq!(err_msg["mesaj"], JOIN_ERR_DISCORD);
+            assert_eq!(err_msg["kalici"], false);
+        }
+        assert_eq!(mock_state.me_calls.load(Ordering::SeqCst), 1);
+
+        // Farklı IP etkilenmez: hem /api/token hem WS join çalışır
+        let r_other = http
+            .post(format!("http://{addr}/api/token"))
+            .header("x-forwarded-for", "198.51.100.31")
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("diğer IP token");
+        assert_eq!(r_other.status(), reqwest::StatusCode::OK);
+        assert_eq!(mock_state.token_calls.load(Ordering::SeqCst), 3);
+
+        {
+            let (mut s, mut b) = ws_connect_with_xff(addr, "198.51.100.31").await;
+            ws_send_text(
+                &mut s,
+                r#"{"t":"join","mode":"discord","access_token":"tok_ok","instance_id":"inst-1:abc"}"#,
+            )
+            .await;
+            let welcome = ws_read_until_type(&mut s, &mut b, "welcome").await;
+            assert_eq!(welcome["name"], "Miraç");
+        }
+        assert_eq!(mock_state.me_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn auth_fail_429_ve_500_sayilmaz() {
+        let (discord, _mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(discord));
+        let auth_fail_limiter = Arc::clone(&state.auth_fail_limiter);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // 4 kez Discord 429 (Busy) alan WS join başarısızlık sayılmamalı
+        for _ in 0..4 {
+            let (mut s, mut b) = ws_connect(addr).await;
+            ws_send_text(
+                &mut s,
+                r#"{"t":"join","mode":"discord","access_token":"tok_429_user","instance_id":"inst-1:abc"}"#,
+            )
+            .await;
+            let err_msg = ws_read_until_type(&mut s, &mut b, "join_hata").await;
+            assert_eq!(err_msg["kalici"], false);
+        }
+        assert!(!auth_fail_limiter.lock().await.is_limited(loopback, Instant::now()));
+        assert!(auth_fail_limiter.lock().await.entries.is_empty());
+
+        // 4 kez Discord 500 (Upstream) alan /api/token başarısızlık sayılmamalı
+        let http = reqwest::Client::new();
+        for _ in 0..4 {
+            let r = http
+                .post(format!("http://{addr}/api/token"))
+                .json(&serde_json::json!({ "code": "server_err_code" }))
+                .send()
+                .await
+                .expect("500 token");
+            assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
+        }
+        assert!(auth_fail_limiter.lock().await.entries.is_empty());
+
+        // Geçerli istek hâlâ kabul edilmeli
+        let r_ok = http
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("good token");
+        assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
+
+        // /api/token Discord 429 (503) de başarısızlık sayılmamalı
+        let r_429 = http
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "rate_limit_code" }))
+            .send()
+            .await
+            .expect("429 token");
+        assert_eq!(r_429.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(auth_fail_limiter.lock().await.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ws_conn_limiter_guard_sayaci_ve_sinirlar() {
+        assert_eq!(WS_MAX_CONNS_PER_IP, 8);
+        assert_eq!(WS_MAX_CONNS_GLOBAL, 2000);
+
+        // 1) Guard sayacı: IP başına 8 sınırı, IPv4-mapped/IPv6 /64 normalizasyonu ve Drop ile azalma
+        let limiter = Arc::new(WsConnLimiter::new());
+        let ip1: IpAddr = "198.51.100.50".parse().unwrap();
+        let ip1_mapped: IpAddr = "::ffff:198.51.100.50".parse().unwrap();
+        let mut guards = Vec::new();
+        for i in 0..WS_MAX_CONNS_PER_IP {
+            let target = if i % 2 == 0 { ip1 } else { ip1_mapped };
+            guards.push(limiter.try_acquire(target).expect("sınır içi izinli"));
+        }
+        assert_eq!(limiter.counts(ip1), (WS_MAX_CONNS_PER_IP, WS_MAX_CONNS_PER_IP));
+        assert!(limiter.try_acquire(ip1).is_none());
+        assert!(limiter.try_acquire(ip1_mapped).is_none());
+
+        // Bir guard düşünce sayaç azalır ve yeni bağlantı kabul edilir
+        guards.pop();
+        assert_eq!(
+            limiter.counts(ip1),
+            (WS_MAX_CONNS_PER_IP - 1, WS_MAX_CONNS_PER_IP - 1)
+        );
+        guards.push(limiter.try_acquire(ip1).expect("boşalan yer alınabilmeli"));
+        assert_eq!(limiter.counts(ip1), (WS_MAX_CONNS_PER_IP, WS_MAX_CONNS_PER_IP));
+
+        drop(guards);
+        assert_eq!(limiter.counts(ip1), (0, 0));
+        assert!(limiter.state.lock().unwrap().per_ip.is_empty());
+
+        // IPv6 /64 aynı kovada sayılır
+        let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:1:2::abcd".parse().unwrap();
+        let v6_lim = Arc::new(WsConnLimiter::with_limits(2, 10));
+        let g1 = v6_lim.try_acquire(v6_a).expect("v6 #1");
+        let _g2 = v6_lim.try_acquire(v6_b).expect("v6 #2");
+        assert!(v6_lim.try_acquire(v6_a).is_none());
+        drop(g1);
+        assert!(v6_lim.try_acquire(v6_b).is_some());
+
+        // 2) Küresel üst sınır kontrolü
+        let g_lim = Arc::new(WsConnLimiter::with_limits(8, 3));
+        let a: IpAddr = "198.51.100.1".parse().unwrap();
+        let b: IpAddr = "198.51.100.2".parse().unwrap();
+        let c: IpAddr = "198.51.100.3".parse().unwrap();
+        let ga1 = g_lim.try_acquire(a).expect("a1");
+        let _ga2 = g_lim.try_acquire(a).expect("a2");
+        let _gb1 = g_lim.try_acquire(b).expect("b1");
+        assert!(g_lim.try_acquire(c).is_none());
+        drop(ga1);
+        let _gc1 = g_lim.try_acquire(c).expect("küresel yer açılınca c kabul");
+        assert_eq!(g_lim.counts(c), (3, 1));
+
+        // 3) Uçtan uca WS yükseltme: 9. eşzamanlı bağlantı 429 alır; biri kapanınca yeniden 101 açılır
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), None);
+        let ws_limiter = Arc::clone(&state.ws_conn_limiter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let mut conns = Vec::with_capacity(WS_MAX_CONNS_PER_IP);
+        for _ in 0..WS_MAX_CONNS_PER_IP {
+            conns.push(ws_connect(addr).await);
+        }
+
+        // 9. yükseltme 429 dönmeli
+        let mut extra = TcpStream::connect(addr).await.expect("9. tcp");
+        let req = concat!(
+            "GET /ws HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "\r\n"
+        );
+        extra.write_all(req.as_bytes()).await.expect("9. yazım");
+        extra.flush().await.expect("9. flush");
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), extra.read(&mut buf))
+            .await
+            .expect("9. yanıt zaman aşımı")
+            .expect("9. yanıt okuma");
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 429"),
+            "9. eşzamanlı WS 429 bekleniyordu, gelen: {resp:?}"
+        );
+
+        // Bir bağlantı kapanınca guard düşer ve yeni bağlantı 101 ile kabul edilir
+        conns.pop();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ws_limiter.counts(loopback).1 >= WS_MAX_CONNS_PER_IP {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("kapanan bağlantı sayacı düşürmeli");
+
+        let _reopened = ws_connect(addr).await;
     }
 }
