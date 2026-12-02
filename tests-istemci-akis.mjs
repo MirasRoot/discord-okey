@@ -68,11 +68,21 @@ import {
   PLAYER_RADIUS,
   SPAWN_ZONE,
   TV_SPOT,
+  WALL_HEIGHT,
   WALL_INNER,
   WALL_X,
   WALL_Z,
 } from './client/src/constants.js';
 import { crossesDivider, INTERIOR_WALLS as WALLS_INTERIOR_WALLS } from './client/src/walls.js';
+import {
+  CAM_CEILING_Y,
+  CAM_LINTEL_MAX_Y,
+  CAM_WALL_PAD,
+  CAM_WALL_X,
+  CAM_WALL_Z,
+  clampCameraXZToRoom,
+  constrainCameraToRoom,
+} from './client/src/kamera-kisit.js';
 import { createRemoteInterp } from './client/src/interp.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
@@ -2305,6 +2315,258 @@ test('createRemoteInterp: X ve Z harita sınırlarını ayrı ayrı uygular', ()
   interpX.push(100, MAP_LIMIT_X - 0.1, 0, 0, 'walk');
   const poseX = interpX.sample(300);
   assert.ok(Math.abs(poseX.x - MAP_LIMIT_X) < 1e-9, `X sınırı MAP_LIMIT_X'e kırpılmalıydı: ${poseX.x}`);
+});
+
+// --- 19) Mekân 4 kamera kısıtı (kamera-kisit.js) ve hedef.js duvar arkası filtresi ---
+test('Mekân 4 kamera: iç duvarın arkasındaki kamera hedefi ve omuz hedefi içe çekilir', () => {
+  // Kuzey iç duvar (z = -3.0 < DOOR_Z_MIN): kahvehaneden oyun salonuna uzanan kamera
+  const posNorth = { x: -8.0, y: 2.2, z: -3.0 };
+  const hitNorth = constrainCameraToRoom({ x: -3.0, y: 1.6, z: -3.0 }, posNorth);
+  assert.equal(hitNorth, true);
+  assert.ok(
+    posNorth.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD,
+    `kuzey duvar arkası içe çekilmeli: x=${posNorth.x}`
+  );
+  assert.ok(Math.abs(posNorth.x - -4.45) < 1e-9, `beklenen x=-4.45, gelen=${posNorth.x}`);
+  assert.ok(Math.abs(posNorth.y - 1.774) < 1e-9, `beklenen y=1.774, gelen=${posNorth.y}`);
+  assert.ok(Math.abs(posNorth.z - -3.0) < 1e-9);
+
+  // Güney iç duvar (z = 5.0 > DOOR_Z_MAX): oyun salonundan kahvehaneye uzanan kamera
+  const posSouth = { x: -2.0, y: 2.6, z: 5.0 };
+  const hitSouth = constrainCameraToRoom({ x: -7.0, y: 1.6, z: 5.0 }, posSouth);
+  assert.equal(hitSouth, true);
+  assert.ok(
+    posSouth.x < DIVIDER_X - DIVIDER_HALF_T - CAM_WALL_PAD,
+    `güney duvar arkası içe çekilmeli: x=${posSouth.x}`
+  );
+  assert.ok(Math.abs(posSouth.x - -5.55) < 1e-9, `beklenen x=-5.55, gelen=${posSouth.x}`);
+  assert.ok(Math.abs(posSouth.y - 1.89) < 1e-9, `beklenen y=1.89, gelen=${posSouth.y}`);
+
+  // Omuz hedefi (0.45 m sağ kayma): duvara yaslı oyuncunun omzu duvar içine girmez
+  const playerCenter = { x: -4.38, y: 1.6, z: -2.0 };
+  const shoulderTarget = { x: playerCenter.x - 0.45, y: 1.6, z: -2.0 };
+  const hitShoulder = constrainCameraToRoom(playerCenter, shoulderTarget);
+  assert.equal(hitShoulder, true);
+  assert.ok(
+    shoulderTarget.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD,
+    `omuz hedefi şişirilmiş duvar dışında kalmalı: x=${shoulderTarget.x}`
+  );
+  assert.ok(shoulderTarget.x < playerCenter.x);
+});
+
+test('Mekân 4 kamera: kapı açıklığından bakan ışın kesilmez, kapı kasasına çarpan kesilir', () => {
+  // Kahvehaneden kapı ortasından (z=1.5) oyun salonuna bakan ışın
+  const posDoor = { x: -8.0, y: 1.9, z: 1.5 };
+  const hitDoor = constrainCameraToRoom({ x: -3.0, y: 1.6, z: 1.5 }, posDoor);
+  assert.equal(hitDoor, false);
+  assert.deepEqual(posDoor, { x: -8.0, y: 1.9, z: 1.5 });
+
+  // Ters yönde: oyun salonundan kapı ortasından kahvehaneye bakan ışın
+  const posDoorBack = { x: -2.5, y: 2.0, z: 1.5 };
+  const hitDoorBack = constrainCameraToRoom({ x: -7.5, y: 1.6, z: 1.5 }, posDoorBack);
+  assert.equal(hitDoorBack, false);
+  assert.deepEqual(posDoorBack, { x: -2.5, y: 2.0, z: 1.5 });
+
+  // Kapı kasasının şişirilmiş bölgesine (z = 0.85 < DOOR_Z_MIN + 0.25 = 0.95) çarpan ışın
+  const posJamb = { x: -8.0, y: 1.6, z: 0.85 };
+  const hitJamb = constrainCameraToRoom({ x: -3.0, y: 1.6, z: 0.85 }, posJamb);
+  assert.equal(hitJamb, true);
+  assert.ok(posJamb.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+});
+
+test('Mekân 4 kamera: lento altından geçen ışın kesilmez, lento üstünden/içinden geçen kesilir', () => {
+  // Lento altı (y <= 2.10 < DOOR_H - 0.25 = 2.15): kesilmez
+  const posUnder = { x: -6.5, y: 2.1, z: 1.5 };
+  const hitUnder = constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posUnder);
+  assert.equal(hitUnder, false);
+  assert.deepEqual(posUnder, { x: -6.5, y: 2.1, z: 1.5 });
+
+  // Lento üstü/hizası (y = 2.6 > DOOR_H = 2.4): kesilir ve içe çekilir
+  const posOver = { x: -8.0, y: 2.6, z: 1.5 };
+  const hitOver = constrainCameraToRoom({ x: -3.0, y: 2.6, z: 1.5 }, posOver);
+  assert.equal(hitOver, true);
+  assert.ok(Math.abs(posOver.x - -4.45) < 1e-9, `beklenen x=-4.45, gelen=${posOver.x}`);
+
+  // Kapıdan çapraz yükselip lentonun şişirilmiş alt yüzüne (y = 2.15) çarpan ışın
+  const posDiag = { x: -6.0, y: 2.6, z: 1.5 };
+  const hitDiag = constrainCameraToRoom({ x: -4.0, y: 1.6, z: 1.5 }, posDiag);
+  assert.equal(hitDiag, true);
+  assert.ok(posDiag.y < DOOR_H - CAM_WALL_PAD, `lento altı korunmalı: y=${posDiag.y}`);
+  assert.ok(Math.abs(posDiag.y - 2.13) < 1e-9, `beklenen y=2.13, gelen=${posDiag.y}`);
+
+  // Yakın mesafe baş üstü yükselme sınırı lentonun şişirilmiş alt yüzünün altında ve kafa tepesinin üstünde
+  assert.ok(CAM_LINTEL_MAX_Y < DOOR_H - CAM_WALL_PAD);
+  assert.ok(CAM_LINTEL_MAX_Y > 1.79);
+});
+
+test('Mekân 4 kamera: tavan düzlemi, dış duvarlar ve en küçük t seçimi doğru çalışır', () => {
+  assert.ok(Math.abs(CAM_CEILING_Y - (WALL_HEIGHT - 0.15)) < 1e-9);
+
+  // Tavan düzlemi (y > WALL_HEIGHT - 0.15) kısıtı
+  const posCeil = { x: 2.4, y: 6.2, z: -2.0 };
+  const hitCeil = constrainCameraToRoom({ x: 2.4, y: 1.2, z: -2.0 }, posCeil);
+  assert.equal(hitCeil, true);
+  assert.ok(posCeil.y <= CAM_CEILING_Y);
+  assert.ok(Math.abs(posCeil.y - 4.15) < 1e-9, `beklenen y=4.15, gelen=${posCeil.y}`);
+
+  // Dış duvar (WALL_X - 0.3) kısıtı
+  const posOuter = { x: 23.0, y: 2.6, z: 0 };
+  const hitOuter = constrainCameraToRoom({ x: 18.0, y: 1.6, z: 0 }, posOuter);
+  assert.equal(hitOuter, true);
+  assert.ok(posOuter.x <= CAM_WALL_X);
+  assert.ok(Math.abs(posOuter.x - 20.6) < 1e-9, `beklenen x=20.6, gelen=${posOuter.x}`);
+
+  // Hem iç duvar hem tavan hem dış duvar aşılınca en küçük t (en yakın engel: iç duvar) kazanır
+  const posMin = { x: -23.0, y: 6.6, z: -3.0 };
+  const hitMin = constrainCameraToRoom({ x: -3.0, y: 1.6, z: -3.0 }, posMin);
+  assert.equal(hitMin, true);
+  assert.ok(Math.abs(posMin.x - -4.15) < 1e-9, `beklenen x=-4.15, gelen=${posMin.x}`);
+  assert.ok(posMin.y <= CAM_CEILING_Y);
+
+  // clampCameraXZToRoom dış sınırları kırpar
+  const pClamp = { x: 25, y: 2, z: -15 };
+  clampCameraXZToRoom(pClamp);
+  assert.equal(pClamp.x, CAM_WALL_X);
+  assert.equal(pClamp.z, -CAM_WALL_Z);
+});
+
+test('Mekân 4 hedef.js: iç duvar arkasındaki kişi, sandalye ve koltuk hedef alınmaz; kapıdan geçerse alınır', () => {
+  // 1) İç duvar arkasındaki kişi (z = -2.0 < DOOR_Z_MIN) nişangâhta seçilmez
+  const meWall = { id: 'p1', x: -4.2, z: -2.0 };
+  const peerBehindWall = {
+    id: 'p2',
+    x: -5.8,
+    z: -2.0,
+    seat: null,
+    salon: null,
+    yanci: null,
+    away: false,
+  };
+  const hitBehindWall = pickCrosshairTarget({
+    rayOrigin: { x: -4.2, y: 1.2, z: -2.0 },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meWall,
+    players: [meWall, peerBehindWall],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hitBehindWall, null);
+
+  // 2) Kapı açıklığının öbür tarafındaki kişi (z = 1.5 ∈ [DOOR_Z_MIN, DOOR_Z_MAX]) seçilir
+  const meDoor = { id: 'p1', x: -4.2, z: 1.5 };
+  const peerAcrossDoor = {
+    id: 'p2',
+    x: -5.8,
+    z: 1.5,
+    seat: null,
+    salon: null,
+    yanci: null,
+    away: false,
+  };
+  const hitAcrossDoor = pickCrosshairTarget({
+    rayOrigin: { x: -4.2, y: 1.2, z: 1.5 },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meDoor,
+    players: [meDoor, peerAcrossDoor],
+    tables: [],
+    loungeSeats: [],
+  });
+  assert.equal(hitAcrossDoor?.kind, 'player');
+  assert.equal(hitAcrossDoor.player.id, 'p2');
+  assert.equal(hitAcrossDoor.canTea, true);
+  assert.equal(hitAcrossDoor.canPunch, true);
+
+  // 3) Duvar arkasındaki okey sandalyesi, yancı taburesi, aktif masa ve salon koltuğu seçilmez
+  const meSouth = { id: 'p1', x: -4.2, z: 5.0 };
+  const wallTables = [
+    {
+      id: 0,
+      x: -6.5,
+      z: 5.0,
+      width: 2.8,
+      depth: 2.8,
+      height: 0.85,
+      seats: [{ tableId: 0, index: 0, x: -5.6, z: 5.0, ry: 0 }],
+      yanciSeats: [{ tableId: 0, index: 0, x: -5.5, z: 5.0, ry: 0 }],
+    },
+  ];
+  const wallLounge = [{ index: 0, x: -5.6, z: 5.0, ry: 0 }];
+
+  const hitSeatBehind = pickCrosshairTarget({
+    rayOrigin: { x: -4.2, y: 0.6, z: 5.0 },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meSouth,
+    players: [meSouth],
+    tables: wallTables,
+    tableSeatsOccupied: [[null]],
+    tableYanciOccupied: [null],
+    loungeSeats: wallLounge,
+    loungeOccupied: [null],
+    hasActiveGame: () => true,
+  });
+  assert.equal(hitSeatBehind, null);
+
+  const hitYanciWatchBehind = pickCrosshairTarget({
+    rayOrigin: { x: -4.2, y: 0.4, z: 5.0 },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meSouth,
+    players: [meSouth],
+    tables: wallTables,
+    tableSeatsOccupied: [['p9']],
+    tableYanciOccupied: [null],
+    loungeSeats: [],
+    hasActiveGame: () => true,
+  });
+  assert.equal(hitYanciWatchBehind, null);
+
+  // 4) pickProximitySeat duvar arkasındaki yakın sandalye/koltuğu atlar, aynı taraftakini veya kapıdakini seçer
+  const meProx = { id: 'p1', x: -4.4, z: 5.0 };
+  const proxBlocked = pickProximitySeat({
+    me: meProx,
+    tables: [
+      {
+        id: 0,
+        x: -6.0,
+        z: 5.0,
+        seats: [{ tableId: 0, index: 0, x: -5.5, z: 5.0, ry: 0 }],
+      },
+    ],
+    tableSeatsOccupied: [[null]],
+    loungeSeats: [{ index: 0, x: -5.4, z: 5.0, ry: 0 }],
+    loungeOccupied: [null],
+    radius: 1.6,
+  });
+  assert.equal(proxBlocked, null);
+
+  const proxSameSide = pickProximitySeat({
+    me: meProx,
+    tables: [
+      {
+        id: 0,
+        x: -5.0,
+        z: 5.0,
+        seats: [
+          { tableId: 0, index: 0, x: -5.2, z: 5.0, ry: 0 }, // duvar arkası (0.8 m, atlanmalı)
+          { tableId: 0, index: 1, x: -3.4, z: 5.0, ry: 0 }, // aynı taraf (1.0 m, seçilmeli)
+        ],
+      },
+    ],
+    tableSeatsOccupied: [[null, null]],
+    loungeSeats: [],
+    radius: 1.6,
+  });
+  assert.equal(proxSameSide?.kind, 'seat');
+  assert.equal(proxSameSide.index, 1);
+
+  const proxDoor = pickProximitySeat({
+    me: { id: 'p1', x: -4.4, z: 1.5 },
+    tables: [],
+    loungeSeats: [{ index: 0, x: -5.5, z: 1.5, ry: 0 }],
+    loungeOccupied: [null],
+    radius: 1.6,
+  });
+  assert.equal(proxDoor?.kind, 'salon');
+  assert.equal(proxDoor.index, 0);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');
