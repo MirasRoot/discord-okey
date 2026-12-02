@@ -97,6 +97,13 @@ pub enum DiscordError {
     Upstream,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyInstanceOutcome {
+    Verified,
+    NotInInstanceFresh,
+    NotInInstanceCached,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParticipantsFetch {
     Users(Vec<String>),
@@ -181,6 +188,12 @@ impl fmt::Debug for DiscordClient {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+}
+
+#[derive(Deserialize)]
+struct OAuth2ErrorResponse {
+    #[serde(default)]
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -621,19 +634,36 @@ impl DiscordClient {
             self.handle_rate_limit(resp.headers(), true);
             return Err(DiscordError::Busy);
         }
-        if matches!(
-            status,
-            reqwest::StatusCode::BAD_REQUEST
-                | reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-        ) {
-            cache_insert(
-                &self.neg_code_cache,
-                code_hash,
-                NEG_CODE_CACHE_TTL,
-                Instant::now(),
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            let is_invalid_grant = resp
+                .text()
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_str::<OAuth2ErrorResponse>(&body).ok())
+                .and_then(|parsed| parsed.error)
+                .is_some_and(|err| err == "invalid_grant");
+
+            if is_invalid_grant {
+                cache_insert(
+                    &self.neg_code_cache,
+                    code_hash,
+                    NEG_CODE_CACHE_TTL,
+                    Instant::now(),
+                );
+                return Err(DiscordError::Unauthorized);
+            }
+
+            eprintln!(
+                "[discord] /oauth2/token HTTP 400 (invalid_grant dışı); sunucu yapılandırması kontrol edilmeli"
             );
-            return Err(DiscordError::Unauthorized);
+            return Err(DiscordError::Upstream);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            eprintln!(
+                "[discord] /oauth2/token HTTP {}; sunucu yapılandırması kontrol edilmeli",
+                status.as_u16()
+            );
+            return Err(DiscordError::Upstream);
         }
         if !status.is_success() {
             return Err(DiscordError::Upstream);
@@ -714,11 +744,12 @@ impl DiscordClient {
 
     /// Kullanıcının belirtilen Discord Activity instance katılımcısı olduğunu Bot token ile doğrular.
     /// Başarılı sonuçlar (instance_id, discord_id) anahtarıyla 60 sn, başarısızlar 5 sn önbelleğe alınır.
-    pub async fn verify_instance(
+    /// Taze `NotInInstance` ile negatif önbellek isabetini ayırt eder.
+    pub async fn verify_instance_detailed(
         &self,
         instance_id: &str,
         discord_id: &str,
-    ) -> Result<(), DiscordError> {
+    ) -> Result<VerifyInstanceOutcome, DiscordError> {
         if !validate_instance_id(instance_id) || !validate_discord_id(discord_id) {
             return Err(DiscordError::InvalidInput);
         }
@@ -730,15 +761,15 @@ impl DiscordClient {
 
         let cache_key = (instance_id.to_owned(), discord_id.to_owned());
         if cache_contains_valid(&self.instance_cache, &cache_key, INSTANCE_CACHE_TTL, now) {
-            return Ok(());
+            return Ok(VerifyInstanceOutcome::Verified);
         }
         if cache_contains_valid(
             &self.neg_instance_cache,
             &cache_key,
-            NEG_INSTANCE_CACHE_TTL,
+            self.neg_instance_cache_ttl,
             now,
         ) {
-            return Err(DiscordError::NotInInstance);
+            return Ok(VerifyInstanceOutcome::NotInInstanceCached);
         }
 
         let _permit = self.acquire_verify_permit().await?;
@@ -769,10 +800,10 @@ impl DiscordClient {
             cache_insert(
                 &self.neg_instance_cache,
                 cache_key,
-                NEG_INSTANCE_CACHE_TTL,
+                self.neg_instance_cache_ttl,
                 Instant::now(),
             );
-            return Err(DiscordError::NotInInstance);
+            return Ok(VerifyInstanceOutcome::NotInInstanceFresh);
         }
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(DiscordError::Unauthorized);
@@ -787,10 +818,10 @@ impl DiscordClient {
             cache_insert(
                 &self.neg_instance_cache,
                 cache_key,
-                NEG_INSTANCE_CACHE_TTL,
+                self.neg_instance_cache_ttl,
                 Instant::now(),
             );
-            return Err(DiscordError::NotInInstance);
+            return Ok(VerifyInstanceOutcome::NotInInstanceFresh);
         }
 
         cache_insert(
@@ -800,7 +831,21 @@ impl DiscordClient {
             Instant::now(),
         );
 
-        Ok(())
+        Ok(VerifyInstanceOutcome::Verified)
+    }
+
+    /// `verify_instance_detailed` için geriye uyumlu kısa arayüz.
+    #[allow(dead_code)]
+    pub async fn verify_instance(
+        &self,
+        instance_id: &str,
+        discord_id: &str,
+    ) -> Result<(), DiscordError> {
+        match self.verify_instance_detailed(instance_id, discord_id).await? {
+            VerifyInstanceOutcome::Verified => Ok(()),
+            VerifyInstanceOutcome::NotInInstanceFresh
+            | VerifyInstanceOutcome::NotInInstanceCached => Err(DiscordError::NotInInstance),
+        }
     }
 
     /// Belirtilen Discord Activity instance'ının güncel katılımcı kimlik listesini Bot token ile çeker.
@@ -1032,6 +1077,22 @@ pub(crate) mod test_helpers {
         }
         if code == Some("server_err_code") {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if code == Some("invalid_client_code") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid_client" })),
+            )
+                .into_response();
+        }
+        if code == Some("bad_json_400_code") {
+            return (StatusCode::BAD_REQUEST, "not-json").into_response();
+        }
+        if code == Some("unauth_client_code") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if code == Some("forbidden_client_code") {
+            return StatusCode::FORBIDDEN.into_response();
         }
 
         if client_id == Some("test_app")
@@ -2098,5 +2159,123 @@ mod tests {
             Ok(())
         );
         assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn exchange_code_yalniz_invalid_grant_unauthorized_ve_onbellenir() {
+        let (client, state) = client_from_mock_full().await;
+
+        // 400 + error=="invalid_grant" -> Unauthorized ve negatif önbelleğe girer
+        assert_eq!(
+            client.exchange_code("bad_code_ig").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.exchange_code("bad_code_ig").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(
+            state.token_calls.load(Ordering::SeqCst),
+            1,
+            "invalid_grant negatif önbellekten dönmeli"
+        );
+
+        // 400 + error=="invalid_client" -> Upstream ve negatif önbelleğe girmez
+        assert_eq!(
+            client.exchange_code("invalid_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client.exchange_code("invalid_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(
+            state.token_calls.load(Ordering::SeqCst),
+            3,
+            "invalid_client negatif önbelleğe girmemeli"
+        );
+
+        // 400 JSON dışı gövde -> Upstream ve negatif önbelleğe girmez
+        assert_eq!(
+            client.exchange_code("bad_json_400_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            client.exchange_code("bad_json_400_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 5);
+
+        // 401 ve 403 -> Upstream ve negatif önbelleğe girmez
+        assert_eq!(
+            client.exchange_code("unauth_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            client.exchange_code("unauth_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 7);
+
+        assert_eq!(
+            client.exchange_code("forbidden_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 8);
+        assert_eq!(
+            client.exchange_code("forbidden_client_code").await,
+            Err(DiscordError::Upstream)
+        );
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 9);
+    }
+
+    #[tokio::test]
+    async fn verify_instance_detailed_taze_ve_onbellek_ayrimi() {
+        let (client, state) = client_from_mock_full().await;
+
+        // 404: ilk çağrı taze, ikinci çağrı önbellek isabeti
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-missing", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceCached)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 1);
+
+        // Listede olmayan kullanıcı: ilk çağrı taze, ikinci çağrı önbellek isabeti
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "555000111")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceFresh)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "555000111")
+                .await,
+            Ok(VerifyInstanceOutcome::NotInInstanceCached)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 2);
+
+        // Listedeki kullanıcı: Verified
+        assert_eq!(
+            client
+                .verify_instance_detailed("inst-1:abc", "111222333")
+                .await,
+            Ok(VerifyInstanceOutcome::Verified)
+        );
+        assert_eq!(state.verify_calls.load(Ordering::SeqCst), 3);
     }
 }
