@@ -1,8 +1,13 @@
 import * as THREE from 'three';
 import { createAdminPanel } from './admin.js';
 import { createAvatar } from './avatar.js';
+import { handleBlackjackServerMsg, wrapBlackjackSend } from './blackjack-flow.js';
+import { createBlackjackTable3D } from './blackjack-masa3d.js';
+import { createBlackjackUI } from './blackjack-ui.js';
 import { createCameraControls } from './camera-controls.js';
 import {
+  BLACKJACK_SEAT_SPOTS,
+  GAME_ZONES,
   INTERACT,
   LOUNGE_SEATS,
   MAP_LIMIT_X,
@@ -295,6 +300,12 @@ const tableSeatsOccupied = OKEY_TABLES.map(() => [null, null, null, null]);
 const tableYanciOccupied = OKEY_TABLES.map(() => null); // masa başına en fazla 1 yancı: { id, seat, name } | null
 // Salon oturma yerleri (okey dışı): dizin -> oyuncu id
 const loungeOccupied = LOUNGE_SEATS.map(() => null);
+// Blackjack tabureleri (0..4): dizin -> oyuncu id
+const blackjackOccupied = BLACKJACK_SEAT_SPOTS.map(() => null);
+// world-salon.js blackjack masası: flatX = zn.x - zn.halfW + 0.3 (-19.5), z = zn.z (1.5), feltTop = 0.85
+const BJ_TABLE_FLAT_X = GAME_ZONES.blackjack.x - GAME_ZONES.blackjack.halfW + 0.3;
+const BJ_TABLE_Z = GAME_ZONES.blackjack.z;
+const BJ_TABLE_TOP_Y = 0.855;
 const seenIds = new Set();
 
 const MOVE_SEND_INTERVAL_MS = 40; // 25 Hz birikimli konum gönderimi (30/sn sınırında ikram/okey/ping için pay bırakır)
@@ -467,6 +478,8 @@ const SEAT_ZOOM_MOVE = 0.5; // en yakında kameranın odak noktasına kat ettiğ
 const SEAT_ZOOM_LOOK = 0.75; // en yakında bakış noktasının odağa kayma oranı
 
 let tables3d = [];
+let bjTable3D = null;
+let bjHudVisible = false;
 let adminPanel = null;
 let settingsPanel = null;
 let ikram = null;
@@ -484,6 +497,7 @@ function isPlayerStanding(me) {
       me.seat === null &&
       me.salon === null &&
       me.yanci === null &&
+      me.blackjack === null &&
       !okeyUI.isSpectating()
   );
 }
@@ -538,7 +552,8 @@ document.addEventListener('pointerlockchange', () => {
     (settingsPanel && settingsPanel.isOpen()) ||
       (ikram && ikram.isOpen()) ||
       (tvController && tvController.isOpen()) ||
-      okeyUI.hasOpenModal()
+      okeyUI.hasOpenModal() ||
+      blackjackUI.isRulesOpen()
   );
   const windowActive =
     document.visibilityState === 'visible' &&
@@ -582,7 +597,7 @@ renderer.domElement.addEventListener(
       }
       return;
     }
-    if (me && (me.salon !== null || okeyUI.isSpectating())) return;
+    if (me && (me.salon !== null || me.blackjack !== null || okeyUI.isSpectating())) return;
     e.preventDefault();
     camDistance = clamp(camDistance + e.deltaY * 0.005, 4.5, 14.0);
   },
@@ -628,6 +643,19 @@ function extractYanciInfo(sp) {
   return { tableId: null, seat: null };
 }
 
+function extractBlackjack(sp) {
+  if (
+    sp &&
+    sp.blackjack &&
+    Number.isInteger(sp.blackjack.koltuk) &&
+    sp.blackjack.koltuk >= 0 &&
+    sp.blackjack.koltuk < BLACKJACK_SEAT_SPOTS.length
+  ) {
+    return sp.blackjack.koltuk;
+  }
+  return null;
+}
+
 function getPlayerTableId(p) {
   if (!p) return null;
   if (p.seat !== null && p.tableId !== null) return p.tableId;
@@ -671,7 +699,7 @@ function updateLocalAvatarVisibility(me) {
     me.avatar.setVisibility(false);
     return;
   }
-  const isSitting = me.salon !== null;
+  const isSitting = me.salon !== null || me.blackjack !== null;
   const headY = isSitting ? HEAD_CENTER_SIT : HEAD_CENTER_STAND;
   const dx = camera.position.x - me.x;
   const dy = camera.position.y - headY;
@@ -715,6 +743,7 @@ function addPlayer(data) {
     yanciTableId: yanciInfo.tableId,
     yanci: yanciInfo.seat,
     salon: extractSalon(data),
+    blackjack: extractBlackjack(data),
     away: isAway,
     bot: Boolean(data.bot),
     discordId: typeof data.discord_id === 'string' ? data.discord_id : null,
@@ -758,6 +787,7 @@ function clearAllPlayers() {
   }
   tableYanciOccupied.fill(null);
   loungeOccupied.fill(null);
+  blackjackOccupied.fill(null);
   seatedCount = 0;
 }
 
@@ -837,6 +867,24 @@ const okeyUI = createOkeyUI({
   showScoreIndicator: settings.getKey('puanGostergesi'),
 });
 
+const blackjackUI = createBlackjackUI({
+  send: wrapBlackjackSend((payload) => net.send(payload)),
+  onStand: () => net.send({ t: 'bj_kalk' }),
+  bindKeyboard: false,
+});
+blackjackUI.hide();
+
+function syncBlackjackHudVisibility(me) {
+  const shouldShow = Boolean(me && me.blackjack !== null);
+  if (shouldShow === bjHudVisible) return;
+  bjHudVisible = shouldShow;
+  if (shouldShow) {
+    blackjackUI.show();
+  } else {
+    blackjackUI.hide();
+  }
+}
+
 settings.onChange((next, changed) => {
   if (changed.includes('sesSeviyesi') && tvController) {
     tvController.setMasterVolume(next.sesSeviyesi);
@@ -873,6 +921,7 @@ settingsPanel = createSettingsPanel({
       if (ikram) ikram.close();
       if (tvController && tvController.isOpen()) tvController.close();
       if (okeyUI) okeyUI.closeRulesPanel();
+      if (blackjackUI) blackjackUI.closeRules();
       if (document.pointerLockElement === renderer.domElement && document.exitPointerLock) {
         ignoreNextPointerUnlock = true;
         document.exitPointerLock();
@@ -938,6 +987,19 @@ function buildTables3DWithRetry() {
 }
 tables3d = buildTables3DWithRetry();
 
+try {
+  // Düz kenar (krupiye) batıda, kavis doğuya (+x) baktığı için masa3d Math.PI döndürülür.
+  bjTable3D = createBlackjackTable3D({
+    THREE,
+    scene,
+    position: { x: BJ_TABLE_FLAT_X, y: BJ_TABLE_TOP_Y, z: BJ_TABLE_Z },
+    rotationY: Math.PI,
+    koltukSayisi: BLACKJACK_SEAT_SPOTS.length,
+  });
+} catch (err) {
+  console.error('3D blackjack masası kurulumu başarısız:', err);
+}
+
 ikram = createIkram({
   camera,
   domElement: renderer.domElement,
@@ -947,7 +1009,8 @@ ikram = createIkram({
   isJoined: () => joined,
   isSameTable: (me, target) => {
     const myTbl = getPlayerTableId(me);
-    return myTbl !== null && myTbl === getPlayerTableId(target);
+    if (myTbl !== null && myTbl === getPlayerTableId(target)) return true;
+    return Boolean(me && target && me.blackjack !== null && target.blackjack !== null);
   },
   isStanding: (me) => isPlayerStanding(me),
   isAimLocked: () => cameraControls.isLocked() || cameraControls.isFreeLook(),
@@ -1038,6 +1101,7 @@ tvController = createTvController({
       (settingsPanel && settingsPanel.isOpen()) ||
         (ikram && ikram.isOpen()) ||
         okeyUI.hasOpenModal() ||
+        blackjackUI.isRulesOpen() ||
         (tvController && tvController.isOpen())
     ),
   isAimLocked: () => cameraControls.isLocked() || cameraControls.isFreeLook(),
@@ -1143,7 +1207,7 @@ function handleServerMessage(msg) {
       } else {
         me.name = msg.name;
         me.away = false;
-        if (me.seat === null && me.yanci === null) {
+        if (me.seat === null && me.yanci === null && me.blackjack === null) {
           me.x = msg.x;
           me.z = msg.z;
           me.ry = msg.ry || Math.PI;
@@ -1162,6 +1226,10 @@ function handleServerMessage(msg) {
     if (adminPanel) adminPanel.setAdmin(false);
     if (tvController) tvController.setAdmin(false);
     okeyUI.resetOnDisconnect();
+    bjHudVisible = false;
+    blackjackUI.update(null, null);
+    blackjackUI.hide();
+    if (bjTable3D) bjTable3D.update(null, null);
     myId = msg.id;
     const me = addPlayer({
       id: msg.id,
@@ -1191,6 +1259,7 @@ function handleServerMessage(msg) {
     }
     tableYanciOccupied.fill(null);
     loungeOccupied.fill(null);
+    blackjackOccupied.fill(null);
     seatedCount = 0;
 
     for (let i = 0; i < msg.players.length; i++) {
@@ -1212,6 +1281,8 @@ function handleServerMessage(msg) {
       }
       const salon = extractSalon(sp);
       if (salon !== null) loungeOccupied[salon] = sp.id;
+      const blackjack = extractBlackjack(sp);
+      if (blackjack !== null) blackjackOccupied[blackjack] = sp.id;
 
       if (sp.id === myId) {
         let me = players.get(myId);
@@ -1231,21 +1302,27 @@ function handleServerMessage(msg) {
           seatInfo.seat !== me.seat ||
           salon !== me.salon ||
           yanciInfo.tableId !== me.yanciTableId ||
-          yanciInfo.seat !== me.yanci
+          yanciInfo.seat !== me.yanci ||
+          blackjack !== me.blackjack
         ) {
           const salonSatDown = salon !== null && me.salon !== salon;
+          const bjSatDown = blackjack !== null && me.blackjack !== blackjack;
           me.tableId = seatInfo.tableId;
           me.seat = seatInfo.seat;
           me.yanciTableId = yanciInfo.tableId;
           me.yanci = yanciInfo.seat;
           me.salon = salon;
+          me.blackjack = blackjack;
           me.x = sp.x;
           me.z = sp.z;
           if (salonSatDown) {
             // Kalkınca takip kamerası oturduğu yönün arkasından devam etsin
             camYaw = LOUNGE_SEATS[salon].ry + Math.PI;
           }
-          if (me.seat !== null || me.salon !== null || me.yanci !== null) {
+          if (bjSatDown) {
+            camYaw = sp.ry + Math.PI;
+          }
+          if (me.seat !== null || me.salon !== null || me.yanci !== null || me.blackjack !== null) {
             me.ry = sp.ry;
             me.anim = 'sit';
             markStandingHintDone();
@@ -1254,6 +1331,7 @@ function handleServerMessage(msg) {
             resetLastSentMove();
           }
         }
+        syncBlackjackHudVisibility(me);
         me.avatar.setLabel(me.name, me.teaGiven, false, me.away);
         continue;
       }
@@ -1269,6 +1347,7 @@ function handleServerMessage(msg) {
         remote.yanciTableId = yanciInfo.tableId;
         remote.yanci = yanciInfo.seat;
         remote.salon = salon;
+        remote.blackjack = blackjack;
         remote.away = Boolean(sp.away);
         remote.bot = Boolean(sp.bot);
         remote.discordId = typeof sp.discord_id === 'string' ? sp.discord_id : null;
@@ -1345,6 +1424,9 @@ function handleServerMessage(msg) {
     for (let i = 0; i < loungeOccupied.length; i++) {
       if (loungeOccupied[i] === msg.id) loungeOccupied[i] = null;
     }
+    for (let i = 0; i < blackjackOccupied.length; i++) {
+      if (blackjackOccupied[i] === msg.id) blackjackOccupied[i] = null;
+    }
     ui.setPlayerCount(players.size);
     syncOkeySeats();
     if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
@@ -1392,6 +1474,16 @@ function handleServerMessage(msg) {
     if (isAdmin && adminPanel && settingsPanel && settingsPanel.isOpen()) {
       adminPanel.sync();
     }
+    return;
+  }
+
+  if (
+    handleBlackjackServerMsg(msg, {
+      table3d: bjTable3D,
+      ui: blackjackUI,
+      showToast: (message, variant) => ui.showToast(message, variant),
+    })
+  ) {
     return;
   }
 
@@ -1495,6 +1587,10 @@ window.addEventListener('keydown', (e) => {
     if (okeyUI.closeRulesPanel()) {
       return;
     }
+    if (blackjackUI.isRulesOpen()) {
+      blackjackUI.closeRules();
+      return;
+    }
     if (tables3d.some((t) => t.cancelDrag())) {
       return;
     }
@@ -1523,8 +1619,36 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (
+    me.blackjack !== null &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !(ikram && ikram.isOpen())
+  ) {
+    const targetTag =
+      e.target && typeof e.target.tagName === 'string' ? e.target.tagName.toUpperCase() : '';
+    const isEditable =
+      targetTag === 'INPUT' ||
+      targetTag === 'TEXTAREA' ||
+      targetTag === 'SELECT' ||
+      Boolean(e.target && e.target.isContentEditable);
+    if (!isEditable) {
+      if (e.code === 'KeyK') {
+        e.preventDefault();
+        blackjackUI.toggleRules();
+        return;
+      }
+      blackjackUI.handleKeyDown(e);
+    }
+  }
+
   if (e.code === 'KeyQ') {
     if (okeyUI.hasOpenModal()) {
+      return;
+    }
+    if (me.blackjack !== null) {
+      net.send({ t: 'bj_kalk' });
       return;
     }
     if (me.yanci !== null) {
@@ -1571,6 +1695,8 @@ window.addEventListener('keydown', (e) => {
           masa: aimedTarget.tableId,
           koltuk: aimedTarget.index,
         });
+      } else if (aimedTarget.kind === 'blackjack') {
+        net.send({ t: 'bj_otur', koltuk: aimedTarget.index });
       } else if (aimedTarget.kind === 'seat') {
         net.send({ t: 'sit', masa: aimedTarget.tableId, seat: aimedTarget.index });
       }
@@ -1608,7 +1734,7 @@ window.addEventListener('keyup', (e) => {
 let lastTime = performance.now();
 
 function updateLocalMovement(me, dt, now) {
-  if (me.seat !== null || me.salon !== null || me.yanci !== null) {
+  if (me.seat !== null || me.salon !== null || me.yanci !== null || me.blackjack !== null) {
     me.anim = 'sit';
     me.speed = 0;
     return;
@@ -1740,6 +1866,7 @@ function updateInteractions(me) {
       me.seat !== null ||
       me.salon !== null ||
       me.yanci !== null ||
+      me.blackjack !== null ||
       (standingHintJoinedAt !== null && performance.now() - standingHintJoinedAt >= 12000)
     ) {
       markStandingHintDone();
@@ -1761,6 +1888,8 @@ function updateInteractions(me) {
       tableYanciOccupied,
       loungeSeats: LOUNGE_SEATS,
       loungeOccupied,
+      blackjackSeats: BLACKJACK_SEAT_SPOTS,
+      blackjackOccupied,
       hasActiveGame: (ti) => okeyUI.hasActiveGame(ti),
       isGameFinished: (ti) => okeyUI.isGameFinished(ti),
       tvTarget: isAdmin ? TV_SCREEN_TARGET : null,
@@ -1772,6 +1901,8 @@ function updateInteractions(me) {
         tableSeatsOccupied,
         loungeSeats: LOUNGE_SEATS,
         loungeOccupied,
+        blackjackSeats: BLACKJACK_SEAT_SPOTS,
+        blackjackOccupied,
       });
     }
   }
@@ -1797,6 +1928,12 @@ function updateInteractions(me) {
 
   if (me.seat !== null) {
     // 2D Okey masası alt yarıda açıkken alt ipucu çubuğu çakışmaması için gizlenir
+    ui.setHint('');
+    return;
+  }
+
+  if (me.blackjack !== null) {
+    // Blackjack HUD alt yarıda açıkken alt ipucu çubuğu çakışmaması için gizlenir
     ui.setHint('');
     return;
   }
@@ -1837,7 +1974,11 @@ function updateInteractions(me) {
       ui.setHint('E: İzle', false);
     } else if (aimedTarget.kind === 'yanci') {
       ui.setHint('E: Yancı otur', false);
-    } else if (aimedTarget.kind === 'seat' || aimedTarget.kind === 'salon') {
+    } else if (
+      aimedTarget.kind === 'seat' ||
+      aimedTarget.kind === 'salon' ||
+      aimedTarget.kind === 'blackjack'
+    ) {
       ui.setHint('E: Otur', false);
     } else if (aimedTarget.kind === 'player') {
       ui.setHint(aimedTarget.canPunch ? 'F: Yumruk  E: Çay ısmarla' : 'E: Çay ısmarla', false);
@@ -1900,6 +2041,30 @@ function updateCamera(me, dt) {
     if (Math.hypot(camera.position.x - s.x, camera.position.z - s.z) < CAM_CLOSE_LIFT_FULL) {
       if (camera.position.y < SIT_CLOSE_MIN_Y) camera.position.y = SIT_CLOSE_MIN_Y;
     }
+  } else if (me.blackjack !== null && BLACKJACK_SEAT_SPOTS[me.blackjack]) {
+    // Blackjack taburesi: omzun biraz üstünden masanın ortasına (krupiye alanı) bakar
+    const s = BLACKJACK_SEAT_SPOTS[me.blackjack];
+    const dx = s.x - BJ_TABLE_FLAT_X;
+    const dz = s.z - BJ_TABLE_Z;
+    const r = Math.hypot(dx, dz) || 1;
+    const ux = dx / r;
+    const uz = dz / r;
+    // Oyuncunun sağ omzu yönü (forward = (-ux, 0, -uz), right = forward × up = (uz, 0, -ux))
+    const rx = uz;
+    const rz = -ux;
+
+    seatedLookAt.set(BJ_TABLE_FLAT_X + 0.45, BJ_TABLE_TOP_Y + 0.02, BJ_TABLE_Z);
+    desiredCamPos.set(s.x + ux * 0.62 + rx * 0.2, 2.12, s.z + uz * 0.62 + rz * 0.2);
+    camForward.subVectors(seatedLookAt, desiredCamPos).normalize();
+    camRight.crossVectors(camForward, camUp).normalize();
+    desiredCamPos.addScaledVector(camRight, parallaxX * 0.025);
+    desiredCamPos.y += parallaxY * 0.015;
+
+    constrainCameraToRoom(seatedLookAt, desiredCamPos);
+    camera.position.lerp(desiredCamPos, damp);
+    constrainCameraToRoom(seatedLookAt, camera.position);
+    clampCameraXZToRoom(camera.position);
+    camTarget.lerp(seatedLookAt, damp);
   } else if (me.seat !== null) {
     // Oturunca koltuğa özel 3D masa kamerası (göz hizası, FOV 55, hafif parallax)
     targetFov = SEATED_CAM_FOV;
@@ -2125,6 +2290,10 @@ function animate(now) {
       t3d.setSeatedView(Boolean(me && me.seat !== null && me.tableId === i));
       t3d.update(okeyVm, dt);
     }
+  }
+
+  if (bjTable3D) {
+    bjTable3D.tick(now);
   }
 
   for (let i = 0; i < tableLamps.length; i++) {

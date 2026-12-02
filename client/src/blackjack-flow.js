@@ -528,3 +528,69 @@ export const BJ_KURAL_MADDELERI = [
   'Süreler: bahis 15 sn, karar 20 sn; süre dolunca "Dur" sayılır, bahis koymayan o eli oynamaz.',
   'Bağlantı koparsa el otomatik "Dur" ile oynanır; elin ortasında gelen sonraki elde girer.',
 ];
+
+// --- Sunucu protokol eşleme yardımcıları (`type` → `t`, `bj_durum` / `bj_hata` dağıtımı) ---
+
+/**
+ * blackjack-ui.js callback'inin ürettiği `{ type: 'bj_...', ... }` nesnesini
+ * sunucu WS zarfına (`{ t: 'bj_...', ... }`, `type` anahtarı olmadan) çevirir.
+ * Geçersiz veya türsüz mesajda null döner.
+ */
+export function toBlackjackWireMsg(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const { type, t, ...rest } = msg;
+  const tag = typeof t === 'string' && t ? t : typeof type === 'string' && type ? type : null;
+  if (!tag) return null;
+  return { t: tag, ...rest };
+}
+
+/**
+ * UI `send` callback'ini sarar: her giden blackjack mesajında `type` → `t` dönüşümü yapar.
+ */
+export function wrapBlackjackSend(send) {
+  return (msg) => {
+    const wire = toBlackjackWireMsg(msg);
+    if (wire && typeof send === 'function') send(wire);
+  };
+}
+
+/**
+ * Sunucudan gelen `bj_durum` ve `bj_hata` mesajlarını 3D masa, HUD ve bildirim katmanına dağıtır.
+ * Mesaj işlendiyse true, blackjack dışıysa false döner.
+ */
+export function handleBlackjackServerMsg(msg, { table3d = null, ui = null, showToast = null } = {}) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.t === 'bj_durum') {
+    const benim = Number.isInteger(msg.benim_koltugum) ? msg.benim_koltugum : null;
+    let gorunum = msg.gorunum ?? null;
+    if (gorunum && typeof gorunum === 'object') {
+      const needBitis = !Number.isFinite(gorunum.bitis_ms) && Number.isFinite(msg.bitis_ms);
+      const needSunucu = !Number.isFinite(gorunum.sunucu_ms) && Number.isFinite(msg.sunucu_ms);
+      if (needBitis || needSunucu) {
+        gorunum = {
+          ...gorunum,
+          ...(needBitis ? { bitis_ms: msg.bitis_ms } : null),
+          ...(needSunucu ? { sunucu_ms: msg.sunucu_ms } : null),
+        };
+      }
+    }
+    if (table3d && typeof table3d.update === 'function') {
+      table3d.update(gorunum, benim);
+    }
+    if (ui && typeof ui.update === 'function') {
+      ui.update(gorunum, benim);
+    }
+    return true;
+  }
+  if (msg.t === 'bj_hata') {
+    const text =
+      typeof msg.mesaj === 'string' && msg.mesaj.trim()
+        ? msg.mesaj
+        : 'Blackjack işlemi yapılamadı.';
+    if (typeof showToast === 'function') {
+      showToast(text, 'error');
+    }
+    return true;
+  }
+  return false;
+}

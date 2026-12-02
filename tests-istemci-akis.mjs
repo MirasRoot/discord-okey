@@ -95,6 +95,12 @@ import {
 import * as worldTextures from './client/src/world-textures.js';
 const { makeTileable } = worldTextures;
 import { buildTableRules } from './client/src/okey-kurallar.js';
+import {
+  handleBlackjackServerMsg,
+  toBlackjackWireMsg,
+  wrapBlackjackSend,
+} from './client/src/blackjack-flow.js';
+import { createBlackjackUI } from './client/src/blackjack-ui.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -2365,7 +2371,7 @@ test('Mekân 4 M3: silinen dokulara ve carpetTexture fonksiyonuna referans kalma
 
   assert.deepEqual(STATION_ACTIVE, {
     okey: true,
-    blackjack: false,
+    blackjack: true,
     bilardo: false,
     rulet: false,
     poker: false,
@@ -2640,6 +2646,292 @@ test('Mekân 4 hedef.js: iç duvar arkasındaki kişi, sandalye ve koltuk hedef 
   });
   assert.equal(proxDoor?.kind, 'salon');
   assert.equal(proxDoor.index, 0);
+});
+
+// --- 21) Blackjack istemci bağlama: tabure hedef seçimi, send zarfı (`t`) ve bj_durum dağıtımı ---
+test('blackjack taburesi hedef seçimi: menzil içi/dışı, dolu, duvar arkası ve oturan oyuncuya yumruk engeli', () => {
+  const bs2 = BLACKJACK_SEAT_SPOTS[2];
+  const emptyOcc = new Array(BLACKJACK_SEAT_SPOTS.length).fill(null);
+
+  // 1) Menzil içi boş blackjack taburesi (SIT_RANGE = 2.5 m)
+  const meNear = { id: 'p1', x: bs2.x + 1.4, z: bs2.z };
+  const hitNear = pickCrosshairTarget({
+    rayOrigin: { x: meNear.x, y: 0.4, z: meNear.z },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meNear,
+    players: [meNear],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: BLACKJACK_SEAT_SPOTS,
+    blackjackOccupied: emptyOcc,
+  });
+  assert.equal(hitNear?.kind, 'blackjack');
+  assert.equal(hitNear.index, 2);
+  assert.equal(hitNear.seat, bs2);
+  assert.equal(hitNear.canSit, true);
+  assert.equal(hitNear.canTea, false);
+  assert.equal(hitNear.canPunch, false);
+
+  // 2) Menzil dışı blackjack taburesi (3.0 m > SIT_RANGE)
+  const meFar = { id: 'p1', x: bs2.x + 3.0, z: bs2.z };
+  const hitFar = pickCrosshairTarget({
+    rayOrigin: { x: meFar.x, y: 0.4, z: meFar.z },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meFar,
+    players: [meFar],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: BLACKJACK_SEAT_SPOTS,
+    blackjackOccupied: emptyOcc,
+  });
+  assert.equal(hitFar, null);
+
+  // 3) Dolu blackjack taburesi seçilmez
+  const occ2 = [null, null, 'p2', null, null];
+  const hitOcc = pickCrosshairTarget({
+    rayOrigin: { x: meNear.x, y: 0.4, z: meNear.z },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meNear,
+    players: [meNear],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: BLACKJACK_SEAT_SPOTS,
+    blackjackOccupied: occ2,
+  });
+  assert.equal(hitOcc, null);
+
+  // 4) İç duvar arkasındaki blackjack taburesi seçilmez (crosshair ve proximity)
+  const meWall = { id: 'p1', x: -4.2, z: 5.0 };
+  const wallBjSeats = [{ index: 0, x: -5.6, z: 5.0, r: 0.24 }];
+  const hitBehindWall = pickCrosshairTarget({
+    rayOrigin: { x: meWall.x, y: 0.4, z: meWall.z },
+    rayDir: { x: -1, y: 0, z: 0 },
+    me: meWall,
+    players: [meWall],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: wallBjSeats,
+    blackjackOccupied: [null],
+  });
+  assert.equal(hitBehindWall, null);
+
+  const proxBehindWall = pickProximitySeat({
+    me: meWall,
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: wallBjSeats,
+    blackjackOccupied: [null],
+    radius: 1.6,
+  });
+  assert.equal(proxBehindWall, null);
+
+  // 5) Yakınlıkla oturma (pickProximitySeat): boş tabureyi seçer, doluyu ve radius dışını atlar
+  const meProx = { id: 'p1', x: bs2.x + 1.1, z: bs2.z };
+  const proxHit = pickProximitySeat({
+    me: meProx,
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: BLACKJACK_SEAT_SPOTS,
+    blackjackOccupied: emptyOcc,
+    radius: 1.6,
+  });
+  assert.equal(proxHit?.kind, 'blackjack');
+  assert.equal(proxHit.index, 2);
+  assert.equal(proxHit.canSit, true);
+
+  const proxOcc = pickProximitySeat({
+    me: meProx,
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: BLACKJACK_SEAT_SPOTS,
+    blackjackOccupied: occ2,
+    radius: 1.6,
+  });
+  assert.equal(proxOcc, null);
+
+  const proxFar = pickProximitySeat({
+    me: { id: 'p1', x: bs2.x + 1.8, z: bs2.z },
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: BLACKJACK_SEAT_SPOTS,
+    blackjackOccupied: emptyOcc,
+    radius: 1.6,
+  });
+  assert.equal(proxFar, null);
+
+  // 6) Blackjack'te oturan oyuncuya çay verilebilir ama yumruk atılamaz
+  const meOrigin = { id: 'p1', x: 0, z: 0 };
+  const bjSeated = {
+    id: 'p2',
+    x: 0,
+    z: -1.5,
+    seat: null,
+    salon: null,
+    yanci: null,
+    blackjack: 2,
+    away: false,
+  };
+  const hitSeatedPlayer = pickCrosshairTarget({
+    rayOrigin: { x: 0, y: 1.0, z: 0 },
+    rayDir: { x: 0, y: 0, z: -1 },
+    me: meOrigin,
+    players: [meOrigin, bjSeated],
+    tables: [],
+    loungeSeats: [],
+    blackjackSeats: [],
+  });
+  assert.equal(hitSeatedPlayer?.kind, 'player');
+  assert.equal(hitSeatedPlayer.canTea, true);
+  assert.equal(hitSeatedPlayer.canPunch, false);
+});
+
+test('blackjack send sarmalayıcısı type yerine t zarfı üretir ve fazla anahtar bırakmaz', () => {
+  const wireOtur = toBlackjackWireMsg({ type: 'bj_otur', koltuk: 2 });
+  assert.deepEqual(wireOtur, { t: 'bj_otur', koltuk: 2 });
+  assert.equal('type' in wireOtur, false);
+  assert.deepEqual(toBlackjackWireMsg({ type: 'bj_bahis', miktar: 100 }), {
+    t: 'bj_bahis',
+    miktar: 100,
+  });
+  assert.deepEqual(toBlackjackWireMsg({ type: 'bj_sigorta', al: true }), {
+    t: 'bj_sigorta',
+    al: true,
+  });
+  assert.deepEqual(toBlackjackWireMsg({ type: 'bj_kalk' }), { t: 'bj_kalk' });
+  assert.deepEqual(toBlackjackWireMsg({ type: 'bj_doldur' }), { t: 'bj_doldur' });
+  assert.deepEqual(toBlackjackWireMsg({ t: 'bj_kalk' }), { t: 'bj_kalk' });
+  assert.equal(toBlackjackWireMsg(null), null);
+  assert.equal(toBlackjackWireMsg({}), null);
+
+  // createBlackjackUI ile uçtan uca sarmalama kontrolü
+  const sent = [];
+  const bjUi = createBlackjackUI({
+    send: wrapBlackjackSend((m) => sent.push(m)),
+    bindKeyboard: false,
+  });
+  bjUi.update(
+    {
+      asama: 'OyuncuSirasi',
+      sira: { koltuk: 0, el: 0 },
+      krupiye: { kartlar: [{ renk: 'Karo', rutbe: 'Yedi' }, null], toplam: 7 },
+      koltuklar: [
+        {
+          id: 'p1',
+          ad: 'Ali',
+          fis: 500,
+          bahis: 100,
+          sigorta: null,
+          eller: [
+            {
+              kartlar: [
+                { renk: 'Maca', rutbe: 'Dokuz' },
+                { renk: 'Sinek', rutbe: 'Dokuz' },
+              ],
+              toplam: 18,
+              yumusak: false,
+              durum: 'Oynuyor',
+              bahis: 100,
+            },
+          ],
+          son_net: null,
+        },
+        null,
+        null,
+        null,
+        null,
+      ],
+      kalan_kart: 308,
+      ayarlar: { min_bahis: 10, max_bahis: 500 },
+    },
+    0
+  );
+  bjUi.handleKeyDown({ key: 'h' });
+  bjUi.handleKeyDown({ key: 'p' });
+  bjUi.dispose();
+
+  assert.deepEqual(sent, [
+    { t: 'bj_hamle', hamle: 'KartCek' },
+    { t: 'bj_hamle', hamle: 'Bol' },
+  ]);
+  for (const m of sent) {
+    assert.equal('type' in m, false);
+  }
+});
+
+test('bj_durum ve bj_hata sahte UI / 3D masa / toast katmanlarına doğru dağıtılır', () => {
+  const tableCalls = [];
+  const uiCalls = [];
+  const toastCalls = [];
+  const deps = {
+    table3d: { update: (g, k) => tableCalls.push({ g, k }) },
+    ui: { update: (g, k) => uiCalls.push({ g, k }) },
+    showToast: (text, variant) => toastCalls.push({ text, variant }),
+  };
+
+  const gorunum = {
+    asama: 'OyuncuSirasi',
+    sira: { koltuk: 2, el: 0 },
+    krupiye: { kartlar: [{ renk: 'Karo', rutbe: 'Yedi' }, null], toplam: 7 },
+    koltuklar: [null, null, null, null, null],
+    kalan_kart: 308,
+    ayarlar: { min_bahis: 10, max_bahis: 500 },
+    bitis_ms: 1733132020000,
+    sunucu_ms: 1733132000000,
+  };
+
+  assert.equal(
+    handleBlackjackServerMsg(
+      { t: 'bj_durum', gorunum, benim_koltugum: 2, bitis_ms: 1733132020000, sunucu_ms: 1733132000000 },
+      deps
+    ),
+    true
+  );
+  assert.equal(tableCalls.length, 1);
+  assert.equal(uiCalls.length, 1);
+  assert.strictEqual(tableCalls[0].g, gorunum);
+  assert.equal(tableCalls[0].k, 2);
+  assert.strictEqual(uiCalls[0].g, gorunum);
+  assert.equal(uiCalls[0].k, 2);
+
+  // Ayaktaki / izleyici görünümü (benim_koltugum: null) + üst seviye sayaç yedeği
+  const gorunumZamansiz = { ...gorunum };
+  delete gorunumZamansiz.bitis_ms;
+  delete gorunumZamansiz.sunucu_ms;
+  assert.equal(
+    handleBlackjackServerMsg(
+      {
+        t: 'bj_durum',
+        gorunum: gorunumZamansiz,
+        benim_koltugum: null,
+        bitis_ms: 1733132050000,
+        sunucu_ms: 1733132030000,
+      },
+      deps
+    ),
+    true
+  );
+  assert.equal(tableCalls.length, 2);
+  assert.equal(uiCalls.length, 2);
+  assert.equal(tableCalls[1].k, null);
+  assert.equal(uiCalls[1].k, null);
+  assert.equal(uiCalls[1].g.bitis_ms, 1733132050000);
+  assert.equal(uiCalls[1].g.sunucu_ms, 1733132030000);
+
+  // bj_hata -> toast (error)
+  assert.equal(
+    handleBlackjackServerMsg(
+      { t: 'bj_hata', kod: 'sira_sende_degil', mesaj: 'Sıra sende değil.' },
+      deps
+    ),
+    true
+  );
+  assert.deepEqual(toastCalls, [{ text: 'Sıra sende değil.', variant: 'error' }]);
+
+  // İlgisiz mesaj işlenmez
+  assert.equal(handleBlackjackServerMsg({ t: 'state', players: [] }, deps), false);
+  assert.equal(tableCalls.length, 2);
+  assert.equal(uiCalls.length, 2);
+  assert.equal(toastCalls.length, 1);
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

@@ -263,7 +263,7 @@ export const INTRO_MAX_PLAY_MS = 15000;
 // İstasyonların aktiflik durumu (yalnız istemci; false olanlar "YAKINDA" görsel diliyle örtülür)
 export const STATION_ACTIVE = {
   okey: true,
-  blackjack: false,
+  blackjack: true,
   bilardo: false,
   rulet: false,
   poker: false,

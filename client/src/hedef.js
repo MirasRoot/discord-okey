@@ -2,7 +2,7 @@
 // Saf fonksiyonlar DOM'a dokunmaz (Node birim testlerinde doğrudan çalıştırılabilir).
 
 import * as THREE from 'three';
-import { INTERACT, LOUNGE_SEATS, OKEY_TABLES, TV_SPOT } from './constants.js';
+import { BLACKJACK_SEAT_SPOTS, INTERACT, LOUNGE_SEATS, OKEY_TABLES, TV_SPOT } from './constants.js';
 import { crossesDivider } from './walls.js';
 
 export const DEFAULT_TARGET_RANGES = Object.freeze({
@@ -17,6 +17,7 @@ export const DEFAULT_TARGET_RANGES = Object.freeze({
 const SEAT_BOX = Object.freeze({ halfW: 0.36, halfD: 0.36, minY: 0, maxY: 1.08 });
 const YANCI_BOX = Object.freeze({ halfW: 0.3, halfD: 0.3, minY: 0, maxY: 0.56 });
 const SALON_BOX = Object.freeze({ halfW: 0.48, halfD: 0.46, minY: 0, maxY: 1.05 });
+const BLACKJACK_BOX = Object.freeze({ halfW: 0.32, halfD: 0.32, minY: 0, maxY: 0.72 });
 const PLAYER_STAND_BOX = Object.freeze({ halfW: 0.42, halfD: 0.42, minY: 0, maxY: 1.92 });
 const PLAYER_SIT_BOX = Object.freeze({ halfW: 0.42, halfD: 0.42, minY: 0.15, maxY: 1.72 });
 
@@ -108,7 +109,7 @@ export function intersectRayOrientedBox(origin, dir, box, minT = 0) {
 }
 
 function isPlayerSeated(p) {
-  return p.seat != null || p.salon != null || p.yanci != null;
+  return p.seat != null || p.salon != null || p.yanci != null || p.blackjack != null;
 }
 
 function finalizeSitTarget(candidate, playerDist, maxRange) {
@@ -137,6 +138,8 @@ export function pickCrosshairTarget({
   tableYanciOccupied = [],
   loungeSeats = LOUNGE_SEATS,
   loungeOccupied = [],
+  blackjackSeats = BLACKJACK_SEAT_SPOTS,
+  blackjackOccupied = [],
   hasActiveGame = null,
   isGameFinished = null,
   tvTarget = null,
@@ -345,6 +348,39 @@ export function pickCrosshairTarget({
     }
   }
 
+  // 3b) Blackjack tabureleri
+  if (Array.isArray(blackjackSeats)) {
+    for (let i = 0; i < blackjackSeats.length; i++) {
+      const bs = blackjackSeats[i];
+      if (!bs) continue;
+      const idx = bs.index ?? i;
+      if (blackjackOccupied[idx] != null) continue;
+      if (crossesDivider(me.x, me.z, bs.x, bs.z)) continue;
+
+      box.x = bs.x;
+      box.z = bs.z;
+      box.ry = bs.ry || 0;
+      box.halfW = BLACKJACK_BOX.halfW;
+      box.halfD = BLACKJACK_BOX.halfD;
+      box.minY = BLACKJACK_BOX.minY;
+      box.maxY = BLACKJACK_BOX.maxY;
+
+      const t = intersectRayOrientedBox(rayOrigin, unitDir, box, effectiveMinT);
+      if (t !== null && t < bestRayDist) {
+        bestRayDist = t;
+        best = {
+          kind: 'blackjack',
+          index: idx,
+          seat: bs,
+          x: bs.x,
+          z: bs.z,
+          ry: bs.ry || 0,
+          rayDist: t,
+        };
+      }
+    }
+  }
+
   // 4) TV ekranı (yalnız yönetici için tvTarget verildiğinde aktif)
   if (
     tvTarget &&
@@ -403,7 +439,12 @@ export function pickCrosshairTarget({
     };
   }
 
-  if (best.kind === 'seat' || best.kind === 'yanci' || best.kind === 'salon') {
+  if (
+    best.kind === 'seat' ||
+    best.kind === 'yanci' ||
+    best.kind === 'salon' ||
+    best.kind === 'blackjack'
+  ) {
     return finalizeSitTarget(best, playerDist, sitRange);
   }
 
@@ -446,6 +487,8 @@ export function pickProximitySeat({
   tableSeatsOccupied = [],
   loungeSeats = LOUNGE_SEATS,
   loungeOccupied = [],
+  blackjackSeats = BLACKJACK_SEAT_SPOTS,
+  blackjackOccupied = [],
   radius = 1.6,
 } = {}) {
   if (!me || !Number.isFinite(me.x) || !Number.isFinite(me.z)) return null;
@@ -511,6 +554,30 @@ export function pickProximitySeat({
     }
   }
 
+  if (Array.isArray(blackjackSeats)) {
+    for (let i = 0; i < blackjackSeats.length; i++) {
+      const bs = blackjackSeats[i];
+      if (!bs) continue;
+      const idx = bs.index ?? i;
+      if (blackjackOccupied[idx] != null) continue;
+      if (crossesDivider(me.x, me.z, bs.x, bs.z)) continue;
+
+      const dist = Math.hypot(bs.x - me.x, bs.z - me.z);
+      if (dist <= maxRange && dist < bestDist) {
+        bestDist = dist;
+        best = {
+          kind: 'blackjack',
+          index: idx,
+          seat: bs,
+          x: bs.x,
+          z: bs.z,
+          ry: bs.ry || 0,
+          rayDist: dist,
+        };
+      }
+    }
+  }
+
   if (!best) return null;
   return finalizeSitTarget(best, bestDist, maxRange);
 }
@@ -559,6 +626,13 @@ export function createTargetHighlight(scene) {
       outline.position.set(target.x, isTvSofa ? 0.4 : 0.44, target.z);
       outline.rotation.set(0, target.ry || 0, 0);
       outline.scale.set(isTvSofa ? 0.9 : 0.94, 0.18, isTvSofa ? 0.8 : 0.78);
+      outline.visible = true;
+      return;
+    }
+    if (target.kind === 'blackjack') {
+      outline.position.set(target.x, 0.58, target.z);
+      outline.rotation.set(0, target.ry || 0, 0);
+      outline.scale.set(0.46, 0.14, 0.46);
       outline.visible = true;
       return;
     }

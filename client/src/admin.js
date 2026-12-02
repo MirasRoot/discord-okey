@@ -269,6 +269,8 @@ function formatPlayerLocation(p) {
     parts.push(`Masa ${p.tableId + 1} · K${p.seat + 1}`);
   } else if (p.yanci !== null && p.yanciTableId !== null) {
     parts.push(`Yancı · M${p.yanciTableId + 1}`);
+  } else if (p.blackjack !== null && p.blackjack !== undefined) {
+    parts.push(`Blackjack · K${p.blackjack + 1}`);
   } else if (p.salon !== null) {
     parts.push('Salon');
   } else {
@@ -393,8 +395,10 @@ export function createAdminPanel({
     const myId = typeof getMyId === 'function' ? getMyId() : null;
     const rawPlayers = typeof getPlayers === 'function' ? Array.from(getPlayers()) : [];
     const players = rawPlayers.slice().sort((a, b) => {
-      const aScore = a.seat !== null ? 0 : a.yanci !== null ? 1 : a.away ? 3 : 2;
-      const bScore = b.seat !== null ? 0 : b.yanci !== null ? 1 : b.away ? 3 : 2;
+      const aScore =
+        a.seat !== null ? 0 : a.yanci !== null || a.blackjack != null ? 1 : a.away ? 3 : 2;
+      const bScore =
+        b.seat !== null ? 0 : b.yanci !== null || b.blackjack != null ? 1 : b.away ? 3 : 2;
       if (aScore !== bScore) return aScore - bScore;
       return String(a.name || '').localeCompare(String(b.name || ''), 'tr');
     });
@@ -433,7 +437,7 @@ export function createAdminPanel({
       players
         .map(
           (p) =>
-            `${p.id}:${p.name}:${p.tableId ?? '-'}:${p.seat ?? '-'}:${p.yanciTableId ?? '-'}:${p.yanci ?? '-'}:${p.salon ?? '-'}:${p.away ? 1 : 0}:${p.bot ? 1 : 0}:${p.discordId || ''}:${p.engelli ? 1 : 0}`
+            `${p.id}:${p.name}:${p.tableId ?? '-'}:${p.seat ?? '-'}:${p.yanciTableId ?? '-'}:${p.yanci ?? '-'}:${p.blackjack ?? '-'}:${p.salon ?? '-'}:${p.away ? 1 : 0}:${p.bot ? 1 : 0}:${p.discordId || ''}:${p.engelli ? 1 : 0}`
         )
         .join('|'),
       offlineBlocked.join(','),
@@ -471,7 +475,9 @@ export function createAdminPanel({
     const tablesList = document.createElement('div');
     tablesList.className = 'admin-list';
 
-    const eligibleForSeat = players.filter((p) => !p.away && !p.bot && p.seat === null && !p.engelli);
+    const eligibleForSeat = players.filter(
+      (p) => !p.away && !p.bot && p.seat === null && p.blackjack == null && !p.engelli
+    );
 
     for (let i = 0; i < tables.length; i++) {
       const tbl = tables[i];
@@ -688,6 +694,18 @@ export function createAdminPanel({
             send?.({ t: 'admin_kaldir', hedef: targetId });
           });
           actions.appendChild(kickBtn);
+        }
+
+        if (p.blackjack !== null && p.blackjack !== undefined) {
+          const bjKickBtn = document.createElement('button');
+          bjKickBtn.type = 'button';
+          bjKickBtn.className = 'okey-btn okey-btn-danger';
+          bjKickBtn.textContent = "Blackjack'ten kaldır";
+          const targetId = p.id;
+          bjKickBtn.addEventListener('click', () => {
+            send?.({ t: 'admin_bj_kaldir', oyuncu: targetId });
+          });
+          actions.appendChild(bjKickBtn);
         }
 
         if (!p.bot && typeof p.discordId === 'string' && p.discordId && p.id !== myId) {
