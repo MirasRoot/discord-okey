@@ -3,6 +3,7 @@
 FROM rust:1-slim AS build
 WORKDIR /src
 COPY okey-kural ./okey-kural
+COPY blackjack-kural ./blackjack-kural
 COPY server-rs ./server-rs
 WORKDIR /src/server-rs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

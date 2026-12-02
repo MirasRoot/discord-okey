@@ -3,6 +3,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
+use blackjack_kural::{Hamle as BjHamle, KOLTUK_SAYISI as BJ_KOLTUK_SAYISI};
 use okey_kural::{
     gorunum, izleyici_gorunumu, yanci_gorunumu, Hamle, Olay, Oyun, OyunAyarlari, TasId,
     OYUNCU_SAYISI, VARSAYILAN_EL_SAYISI,
@@ -11,14 +12,18 @@ use rand::Rng;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::blackjack::{
+    bj_hata_kodu_ve_mesaji, BjHataMsg, BlackjackSession, BLACKJACK_SEATS,
+};
 use crate::okey::{
     current_unix_ms, DefterSnapshot, OkeyBittiMsg, OkeyBozulduMsg, OkeyDurumIzleyiciMsg,
     OkeyDurumOyuncuMsg, OkeyDurumYanciMsg, OkeyElSonuMsg, OkeyHataMsg, OkeyIptalMsg, OkeySession,
     OkeyTiming, YanciGorunumPayload,
 };
 use crate::protocol::{
-    gecerli_ikram_turu, is_valid_discord_snowflake, JoinHataMsg, LeftMsg, PlayerSnapshot,
-    PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg, ISTAKA_YUVA_SAYISI,
+    gecerli_ikram_turu, is_valid_discord_snowflake, BlackjackSeatRef, JoinHataMsg, LeftMsg,
+    PlayerSnapshot, PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg,
+    ISTAKA_YUVA_SAYISI,
 };
 
 pub const MAP_LIMIT_X: f64 = 20.5; // iç duvar yüzü ±21.0 (constants.js MAP_LIMIT_X)
@@ -350,6 +355,8 @@ struct Player {
     salon: Option<usize>,
     /// Yancı olarak oturduğu (masa, izlenen koltuk); okey koltuğu ve salondan bağımsız
     yanci: Option<(usize, usize)>,
+    /// Blackjack masasında oturduğu koltuk (0..5); diğer oturma yerlerinden bağımsız
+    blackjack: Option<usize>,
     last_move_at: Instant,
     last_punch_at: Option<Instant>,
     last_tea_at: Option<Instant>,
@@ -358,10 +365,21 @@ struct Player {
     bot_state: Option<BotState>,
 }
 
+impl Player {
+    /// Oyuncu herhangi bir oturma yerinde mi (okey koltuğu, salon, yancı veya blackjack)?
+    fn oturuyor_mu(&self) -> bool {
+        self.seat.is_some()
+            || self.salon.is_some()
+            || self.yanci.is_some()
+            || self.blackjack.is_some()
+    }
+}
+
 /// Paylaşılan kahvehane dünya durumu
 pub struct World {
     players: HashMap<String, Player>,
     tables: Vec<OkeyTable>,
+    blackjack: BlackjackSession,
     next_player_num: u64,
     next_conn_id: u64,
     next_color_idx: usize,
@@ -410,9 +428,12 @@ impl World {
             .filter(|id| is_valid_discord_snowflake(id))
             .take(MAX_ADMIN_DISCORD_IDS)
             .collect();
+        let mut rng = rand::thread_rng();
+        let blackjack = BlackjackSession::yeni(&mut rng);
         Self {
             players: HashMap::new(),
             tables,
+            blackjack,
             next_player_num: 1,
             next_conn_id: 1,
             next_color_idx: 0,
@@ -494,8 +515,8 @@ impl World {
             .values()
             .filter_map(|p| {
                 let ts = p.disconnected_at?;
-                let in_active_okey = self.is_active_okey_participant(&p.id);
-                Some((in_active_okey, ts, &p.id))
+                let in_active_game = self.is_in_active_game(&p.id);
+                Some((in_active_game, ts, &p.id))
             })
             .min_by(|a, b| {
                 a.0.cmp(&b.0)
@@ -513,14 +534,31 @@ impl World {
         })
     }
 
+    pub fn is_active_blackjack_participant(&self, player_id: &str) -> bool {
+        self.blackjack.seat_of(player_id).is_some()
+    }
+
+    pub fn is_in_active_game(&self, player_id: &str) -> bool {
+        self.is_active_okey_participant(player_id)
+            || self.is_active_blackjack_participant(player_id)
+    }
+
     pub fn has_active_okey_game(&self) -> bool {
         self.tables
             .iter()
             .any(|t| t.okey.as_ref().map_or(false, |s| !s.oyun.bitti_mi()))
     }
 
+    pub fn has_active_blackjack_game(&self) -> bool {
+        self.blackjack.has_seated_players()
+    }
+
+    pub fn has_active_game(&self) -> bool {
+        self.has_active_okey_game() || self.has_active_blackjack_game()
+    }
+
     pub fn has_pending_not_in_instance(&self) -> bool {
-        self.discord_not_in_instance_since.is_some() && self.has_active_okey_game()
+        self.discord_not_in_instance_since.is_some() && self.has_active_game()
     }
 
     /// Discord Activity katılımcı listesini aktif okey masalarıyla karşılaştırır.
@@ -604,6 +642,47 @@ impl World {
             }
         }
 
+        // Blackjack masasında oturan Discord oyuncularını mutabakat et; iki ardışık eksikte koltuktan kaldır.
+        let bj_participants: Vec<String> = self
+            .blackjack
+            .oyuncu_idleri
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut confirmed_bj_removals: Vec<String> = Vec::new();
+        for pid in &bj_participants {
+            let Some(player) = self.players.get_mut(pid) else {
+                continue;
+            };
+            let Some(discord_id) = player.discord_id.as_deref() else {
+                continue;
+            };
+            let still_in_instance = active_discord_ids
+                .iter()
+                .any(|id| id.as_str() == discord_id);
+            if still_in_instance {
+                player.discord_missing_since = None;
+            } else {
+                match player.discord_missing_since {
+                    None => {
+                        player.discord_missing_since = Some(now);
+                    }
+                    Some(first_seen) => {
+                        let elapsed = now.saturating_duration_since(first_seen);
+                        if elapsed > max_window {
+                            player.discord_missing_since = Some(now);
+                        } else if elapsed >= confirm_after {
+                            confirmed_bj_removals.push(pid.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for pid in confirmed_bj_removals {
+            deliveries.extend(self.remove_player(&pid));
+        }
+
         // Hâlâ aktif oyunda ilk eksik beklemesinde olan oyuncu varsa izleyen doğrulamayı planla
         let mut recheck_after: Option<Duration> = None;
         for table in &self.tables {
@@ -625,6 +704,17 @@ impl World {
                 });
             }
         }
+        for pid in self.blackjack.oyuncu_idleri.iter().flatten() {
+            let Some(first_seen) = self.players.get(pid).and_then(|p| p.discord_missing_since)
+            else {
+                continue;
+            };
+            let rem = confirm_after.saturating_sub(now.saturating_duration_since(first_seen));
+            recheck_after = Some(match recheck_after {
+                Some(prev) => prev.min(rem),
+                None => rem,
+            });
+        }
 
         ReconcileOutcome {
             deliveries,
@@ -645,7 +735,7 @@ impl World {
         now: Instant,
         confirm_after: Duration,
     ) -> ReconcileOutcome {
-        if !self.has_active_okey_game() {
+        if !self.has_active_game() {
             self.discord_not_in_instance_since = None;
             return ReconcileOutcome {
                 deliveries: Vec::new(),
@@ -703,6 +793,22 @@ impl World {
                     if let Some(seat) = trigger_seat {
                         deliveries.extend(self.abort_okey_table(masa, "ayrildi", seat, true, now));
                     }
+                }
+                let bj_discord_pids: Vec<String> = self
+                    .blackjack
+                    .oyuncu_idleri
+                    .iter()
+                    .flatten()
+                    .filter(|pid| {
+                        self.players
+                            .get(pid.as_str())
+                            .and_then(|p| p.discord_id.as_deref())
+                            .is_some()
+                    })
+                    .cloned()
+                    .collect();
+                for pid in bj_discord_pids {
+                    deliveries.extend(self.remove_player(&pid));
                 }
                 ReconcileOutcome {
                     deliveries,
@@ -945,7 +1051,7 @@ impl World {
                     neden: "Sen yokken oyun sona erdi.",
                 }) {
                     deliveries.push(Delivery {
-                        recipients: vec![tx],
+                        recipients: vec![tx.clone()],
                         payload: raw,
                     });
                 }
@@ -965,6 +1071,20 @@ impl World {
                             payload: raw,
                         });
                     }
+                }
+            }
+            if let Some(bj_seat) = self.blackjack.seat_of(&existing_id) {
+                let was_dropped = self.blackjack.yeniden_baglandi(bj_seat);
+                if was_dropped {
+                    deliveries.extend(self.build_blackjack_state_deliveries(now));
+                } else if let Some(d) =
+                    self.build_blackjack_single_delivery(Some(bj_seat), tx.clone(), now)
+                {
+                    deliveries.push(d);
+                }
+            } else if self.blackjack.has_seated_players() || self.blackjack.is_odeme_beklemede() {
+                if let Some(d) = self.build_blackjack_single_delivery(None, tx.clone(), now) {
+                    deliveries.push(d);
                 }
             }
             return Some((existing_id, deliveries));
@@ -1024,6 +1144,7 @@ impl World {
             seat: None,
             salon: None,
             yanci: None,
+            blackjack: None,
             last_move_at: now,
             last_punch_at: None,
             last_tea_at: None,
@@ -1048,6 +1169,11 @@ impl World {
                 deliveries.push(okey_delivery);
             }
         }
+        if self.blackjack.has_seated_players() || self.blackjack.is_odeme_beklemede() {
+            if let Some(bj_delivery) = self.build_blackjack_single_delivery(None, tx.clone(), now) {
+                deliveries.push(bj_delivery);
+            }
+        }
         Some((client_id, deliveries))
     }
 
@@ -1064,7 +1190,7 @@ impl World {
             return;
         };
         // Oturan oyuncu move mesajıyla yer değiştiremez
-        if player.seat.is_some() || player.salon.is_some() || player.yanci.is_some() {
+        if player.oturuyor_mu() {
             return;
         }
         // Yumruk itmesi hemen ardından gelen eski paketleri kısa süre yok say
@@ -1120,7 +1246,7 @@ impl World {
 
         let (px, pz, pry) = {
             let player = self.players.get(player_id)?;
-            if player.seat.is_some() || player.salon.is_some() || player.yanci.is_some() {
+            if player.oturuyor_mu() {
                 return None;
             }
             if let Some(last) = player.last_punch_at {
@@ -1133,11 +1259,7 @@ impl World {
 
         let (tx, tz) = {
             let target = self.players.get(target_id)?;
-            if target.seat.is_some()
-                || target.salon.is_some()
-                || target.yanci.is_some()
-                || target.disconnected_at.is_some()
-            {
+            if target.oturuyor_mu() || target.disconnected_at.is_some() {
                 return None;
             }
             (target.x, target.z)
@@ -1197,31 +1319,42 @@ impl World {
         }
 
         // Oturan oyuncu (veya yancı) da ikram edebilir; oturan oyuncuya (veya yancıya) da ikram edilebilir
-        let (px, pz, p_table) = {
+        let (px, pz, p_table, p_bj) = {
             let player = self.players.get(player_id)?;
             if let Some(last) = player.last_tea_at {
                 if now.saturating_duration_since(last) < TEA_COOLDOWN {
                     return None;
                 }
             }
-            (player.x, player.z, player.seat.or(player.yanci).map(|(m, _)| m))
+            (
+                player.x,
+                player.z,
+                player.seat.or(player.yanci).map(|(m, _)| m),
+                player.blackjack.is_some(),
+            )
         };
 
-        let (tx, tz, t_table) = {
+        let (tx, tz, t_table, t_bj) = {
             let target = self.players.get(hedef_id)?;
             if target.disconnected_at.is_some() {
                 return None;
             }
-            (target.x, target.z, target.seat.or(target.yanci).map(|(m, _)| m))
+            (
+                target.x,
+                target.z,
+                target.seat.or(target.yanci).map(|(m, _)| m),
+                target.blackjack.is_some(),
+            )
         };
 
         if crosses_divider(px, pz, tx, tz) {
             return None;
         }
 
-        // İkisi aynı okey masasında (oyuncu veya yancı olarak) oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
+        // İkisi aynı okey veya blackjack masasında oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
         let same_okey_table = matches!((p_table, t_table), (Some(pm), Some(tm)) if pm == tm);
-        if !same_okey_table {
+        let same_bj_table = p_bj && t_bj;
+        if !same_okey_table && !same_bj_table {
             let dist = (tx - px).hypot(tz - pz);
             if dist > TEA_RANGE {
                 return None;
@@ -1294,11 +1427,7 @@ impl World {
             let Some(player) = self.players.get(player_id) else {
                 return Vec::new();
             };
-            if player.seat.is_some()
-                || player.salon.is_some()
-                || player.yanci.is_some()
-                || player.disconnected_at.is_some()
-            {
+            if player.oturuyor_mu() || player.disconnected_at.is_some() {
                 return Vec::new();
             }
             if self.is_player_blocked(player_id) {
@@ -1413,11 +1542,7 @@ impl World {
         let Some(player) = self.players.get_mut(player_id) else {
             return Vec::new();
         };
-        if player.seat.is_some()
-            || player.salon.is_some()
-            || player.yanci.is_some()
-            || player.disconnected_at.is_some()
-        {
+        if player.oturuyor_mu() || player.disconnected_at.is_some() {
             return Vec::new();
         }
         let dist = (seat_def.x - player.x).hypot(seat_def.z - player.z);
@@ -1503,11 +1628,7 @@ impl World {
             let Some(player) = self.players.get(player_id) else {
                 return Vec::new();
             };
-            if player.seat.is_some()
-                || player.salon.is_some()
-                || player.yanci.is_some()
-                || player.disconnected_at.is_some()
-            {
+            if player.oturuyor_mu() || player.disconnected_at.is_some() {
                 return Vec::new();
             }
             if self.is_player_blocked(player_id) {
@@ -1522,11 +1643,7 @@ impl World {
             let Some(player) = self.players.get_mut(player_id) else {
                 return Vec::new();
             };
-            if player.seat.is_some()
-                || player.salon.is_some()
-                || player.yanci.is_some()
-                || player.disconnected_at.is_some()
-            {
+            if player.oturuyor_mu() || player.disconnected_at.is_some() {
                 return Vec::new();
             }
             let dist = (seat_def.x - player.x).hypot(seat_def.z - player.z);
@@ -1686,6 +1803,11 @@ impl World {
             }
             return deliveries;
         }
+        if self.release_blackjack(player_id, now) {
+            let mut deliveries = self.build_state_deliveries();
+            deliveries.extend(self.build_blackjack_state_deliveries(now));
+            return deliveries;
+        }
         let Some((masa, seat_idx, player_name, player_tx)) = self
             .players
             .get(player_id)
@@ -1779,6 +1901,12 @@ impl World {
                 }
             }
         }
+        // Blackjack koltuğu kopmada korunur (15/30 sn penceresi); sırası gelmişse otomatik "dur".
+        let mut bj_changed = false;
+        if let Some(bj_seat) = self.blackjack.seat_of(player_id) {
+            let mut rng = rand::thread_rng();
+            bj_changed = self.blackjack.kopma_isaretle(bj_seat, &mut rng, now);
+        }
 
         let mut deliveries = Vec::new();
         while self
@@ -1795,17 +1923,20 @@ impl World {
         }
 
         deliveries.extend(self.build_state_deliveries());
+        if bj_changed {
+            deliveries.extend(self.build_blackjack_state_deliveries(now));
+        }
         deliveries
     }
 
     pub fn expire_disconnected(&mut self, now: Instant) -> Vec<Delivery> {
-        // Aktif okey masasındaki oyuncuların kopma/düşme süresi 15+30 kuralıyla tick_okey'de yönetilir.
+        // Aktif okey/blackjack masasındaki oyuncuların kopma/düşme süresi 15+30 kuralıyla ilgili tick'te yönetilir.
         let expired_ids: Vec<String> = self
             .players
             .values()
             .filter_map(|p| {
                 let disc_at = p.disconnected_at?;
-                if self.is_active_okey_participant(&p.id) {
+                if self.is_in_active_game(&p.id) {
                     return None;
                 }
                 (now.saturating_duration_since(disc_at) >= RESUME_GRACE).then(|| p.id.clone())
@@ -1863,6 +1994,12 @@ impl World {
             }
         }
         let now = Instant::now();
+        let bj_removed = if removed.blackjack.is_some() || self.blackjack.seat_of(player_id).is_some() {
+            let mut rng = rand::thread_rng();
+            self.blackjack.kalk_oyuncu(player_id, &mut rng, now).is_some()
+        } else {
+            false
+        };
         let mut yanci_stood = false;
         let mut stood_yanci_tx: Option<mpsc::Sender<String>> = None;
         if let Some((masa, seat_idx)) = removed.seat {
@@ -1894,6 +2031,9 @@ impl World {
         }
         if let Some(d) = self.cancel_okey_if_participant(player_id, &removed.name) {
             deliveries.push(d);
+        }
+        if bj_removed {
+            deliveries.extend(self.build_blackjack_state_deliveries(now));
         }
         if let Some(ytx) = stood_yanci_tx {
             for other_masa in 0..self.tables.len() {
@@ -3271,6 +3411,7 @@ impl World {
             if target.disconnected_at.is_some()
                 || target.conn_id.is_none()
                 || target.seat.is_some()
+                || target.blackjack.is_some()
             {
                 return Vec::new();
             }
@@ -3444,6 +3585,7 @@ impl World {
                 seat: Some((masa, seat_idx)),
                 salon: None,
                 yanci: None,
+                blackjack: None,
                 last_move_at: now,
                 last_punch_at: None,
                 last_tea_at: None,
@@ -3783,6 +3925,362 @@ impl World {
             recipients: vec![tx],
             payload: raw,
         })
+    }
+
+    // --- Blackjack entegrasyonu ---
+
+    fn verified_bj_seat(&self, player_id: &str) -> Option<usize> {
+        let player = self.players.get(player_id)?;
+        if player.disconnected_at.is_some() {
+            return None;
+        }
+        let koltuk = player.blackjack?;
+        if self.blackjack.seat_of(player_id) != Some(koltuk) {
+            return None;
+        }
+        Some(koltuk)
+    }
+
+    pub fn make_bj_error(
+        &self,
+        player_id: &str,
+        kod: &'static str,
+        mesaj: &str,
+    ) -> Option<Delivery> {
+        let player = self.players.get(player_id)?;
+        let tx = player.tx.as_ref()?.clone();
+        let raw = serde_json::to_string(&BjHataMsg {
+            t: "bj_hata",
+            kod,
+            mesaj,
+        })
+        .ok()?;
+        Some(Delivery {
+            recipients: vec![tx],
+            payload: raw,
+        })
+    }
+
+    fn build_blackjack_single_delivery(
+        &self,
+        izleyen: Option<usize>,
+        tx: mpsc::Sender<String>,
+        now: Instant,
+    ) -> Option<Delivery> {
+        let sunucu_ms = current_unix_ms();
+        let msg = self.blackjack.durum_mesaji(izleyen, now, sunucu_ms);
+        let payload = serde_json::to_string(&msg).ok()?;
+        Some(Delivery {
+            recipients: vec![tx],
+            payload,
+        })
+    }
+
+    fn build_blackjack_state_deliveries(&self, now: Instant) -> Vec<Delivery> {
+        let sunucu_ms = current_unix_ms();
+        let mut deliveries = Vec::with_capacity(BJ_KOLTUK_SAYISI + 1);
+        let mut spectator_txs = Vec::new();
+
+        for player in self.players.values() {
+            let Some(tx) = player.tx.as_ref() else {
+                continue;
+            };
+            if let Some(seat) = self.blackjack.seat_of(&player.id) {
+                let msg = self.blackjack.durum_mesaji(Some(seat), now, sunucu_ms);
+                if let Ok(payload) = serde_json::to_string(&msg) {
+                    deliveries.push(Delivery {
+                        recipients: vec![tx.clone()],
+                        payload,
+                    });
+                }
+            } else {
+                spectator_txs.push(tx.clone());
+            }
+        }
+
+        if !spectator_txs.is_empty() {
+            let msg = self.blackjack.durum_mesaji(None, now, sunucu_ms);
+            if let Ok(payload) = serde_json::to_string(&msg) {
+                deliveries.push(Delivery {
+                    recipients: spectator_txs,
+                    payload,
+                });
+            }
+        }
+
+        deliveries
+    }
+
+    fn release_blackjack(&mut self, player_id: &str, now: Instant) -> bool {
+        let Some(koltuk) = self.players.get(player_id).and_then(|p| p.blackjack) else {
+            return false;
+        };
+        let mut rng = rand::thread_rng();
+        let _ = self.blackjack.kalk(koltuk, &mut rng, now);
+        if let Some(player) = self.players.get_mut(player_id) {
+            player.blackjack = None;
+            player.discord_missing_since = None;
+            if let Some(seat_def) = BLACKJACK_SEATS.get(koltuk).copied() {
+                let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+                player.x = sx;
+                player.z = sz;
+            }
+            player.anim = "idle";
+            player.last_move_at = now;
+        }
+        true
+    }
+
+    /// Blackjack koltuğuna oturma: menzil, doluluk, oturma çakışması ve engel denetimi yapar.
+    pub fn handle_bj_otur(
+        &mut self,
+        player_id: &str,
+        koltuk: usize,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some(&seat_def) = BLACKJACK_SEATS.get(koltuk) else {
+            return self
+                .make_bj_error(player_id, "gecersiz_koltuk", "Geçersiz koltuk numarası.")
+                .into_iter()
+                .collect();
+        };
+
+        let player_name = {
+            let Some(player) = self.players.get(player_id) else {
+                return Vec::new();
+            };
+            if player.disconnected_at.is_some() {
+                return Vec::new();
+            }
+            if player.oturuyor_mu() || self.is_active_okey_participant(player_id) {
+                return self
+                    .make_bj_error(
+                        player_id,
+                        "zaten_oturuyor",
+                        "Önce mevcut yerinden kalkmalısın.",
+                    )
+                    .into_iter()
+                    .collect();
+            }
+            if self.is_player_blocked(player_id) {
+                return self
+                    .make_bj_error(player_id, "engelli", ERR_TABLE_BLOCKED)
+                    .into_iter()
+                    .collect();
+            }
+            let dist = (seat_def.x - player.x).hypot(seat_def.z - player.z);
+            if dist > SIT_RANGE || crosses_divider(player.x, player.z, seat_def.x, seat_def.z) {
+                return self
+                    .make_bj_error(player_id, "menzil_disi", "Masaya daha yakın olmalısın.")
+                    .into_iter()
+                    .collect();
+            }
+            player.name.clone()
+        };
+
+        if let Err(err) = self
+            .blackjack
+            .otur(koltuk, player_id.to_owned(), player_name)
+        {
+            let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
+            return self
+                .make_bj_error(player_id, kod, &mesaj)
+                .into_iter()
+                .collect();
+        }
+
+        if let Some(player) = self.players.get_mut(player_id) {
+            player.blackjack = Some(koltuk);
+            player.discord_missing_since = None;
+            player.x = seat_def.x;
+            player.z = seat_def.z;
+            player.ry = seat_def.ry;
+            player.anim = "sit";
+            player.last_move_at = now;
+        }
+
+        let mut deliveries = self.build_state_deliveries();
+        deliveries.extend(self.build_blackjack_state_deliveries(now));
+        deliveries
+    }
+
+    pub fn handle_bj_kalk(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        if !self.release_blackjack(player_id, now) {
+            return self
+                .make_bj_error(
+                    player_id,
+                    "koltukta_degil",
+                    "Blackjack masasında oturmuyorsun.",
+                )
+                .into_iter()
+                .collect();
+        }
+        let mut deliveries = self.build_state_deliveries();
+        deliveries.extend(self.build_blackjack_state_deliveries(now));
+        deliveries
+    }
+
+    pub fn handle_bj_bahis(
+        &mut self,
+        player_id: &str,
+        miktar: u64,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some(koltuk) = self.verified_bj_seat(player_id) else {
+            return self
+                .make_bj_error(
+                    player_id,
+                    "koltukta_degil",
+                    "Blackjack masasında oturmuyorsun.",
+                )
+                .into_iter()
+                .collect();
+        };
+        if let Err(err) = self.blackjack.bahis_koy(koltuk, miktar, now) {
+            let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
+            return self
+                .make_bj_error(player_id, kod, &mesaj)
+                .into_iter()
+                .collect();
+        }
+        self.build_blackjack_state_deliveries(now)
+    }
+
+    pub fn handle_bj_hamle(
+        &mut self,
+        player_id: &str,
+        hamle: BjHamle,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some(koltuk) = self.verified_bj_seat(player_id) else {
+            return self
+                .make_bj_error(
+                    player_id,
+                    "koltukta_degil",
+                    "Blackjack masasında oturmuyorsun.",
+                )
+                .into_iter()
+                .collect();
+        };
+        let mut rng = rand::thread_rng();
+        if let Err(err) = self.blackjack.hamle(koltuk, hamle, &mut rng, now) {
+            let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
+            return self
+                .make_bj_error(player_id, kod, &mesaj)
+                .into_iter()
+                .collect();
+        }
+        self.build_blackjack_state_deliveries(now)
+    }
+
+    pub fn handle_bj_sigorta(
+        &mut self,
+        player_id: &str,
+        al: bool,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some(koltuk) = self.verified_bj_seat(player_id) else {
+            return self
+                .make_bj_error(
+                    player_id,
+                    "koltukta_degil",
+                    "Blackjack masasında oturmuyorsun.",
+                )
+                .into_iter()
+                .collect();
+        };
+        let mut rng = rand::thread_rng();
+        if let Err(err) = self.blackjack.sigorta(koltuk, al, &mut rng, now) {
+            let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
+            return self
+                .make_bj_error(player_id, kod, &mesaj)
+                .into_iter()
+                .collect();
+        }
+        self.build_blackjack_state_deliveries(now)
+    }
+
+    pub fn handle_bj_doldur(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        let Some(koltuk) = self.verified_bj_seat(player_id) else {
+            return self
+                .make_bj_error(
+                    player_id,
+                    "koltukta_degil",
+                    "Blackjack masasında oturmuyorsun.",
+                )
+                .into_iter()
+                .collect();
+        };
+        if let Err(err) = self.blackjack.yeniden_doldur(koltuk) {
+            let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
+            return self
+                .make_bj_error(player_id, kod, &mesaj)
+                .into_iter()
+                .collect();
+        }
+        self.build_blackjack_state_deliveries(now)
+    }
+
+    /// Admin: oyuncuyu blackjack koltuğundan kaldırır. Yalnız `is_admin` kabul edilir.
+    pub fn handle_admin_bj_kaldir(
+        &mut self,
+        admin_id: &str,
+        oyuncu_id: &str,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        if !self.is_admin(admin_id) {
+            return Vec::new();
+        }
+        if !self.release_blackjack(oyuncu_id, now) {
+            return Vec::new();
+        }
+        let mut deliveries = self.build_state_deliveries();
+        deliveries.extend(self.build_blackjack_state_deliveries(now));
+        if oyuncu_id != admin_id {
+            if let Some(d) = self.make_bj_error(
+                oyuncu_id,
+                "admin_kaldirdi",
+                "Yönetici seni blackjack masasından kaldırdı.",
+            ) {
+                deliveries.push(d);
+            }
+        }
+        deliveries
+    }
+
+    /// Blackjack zamanlayıcılarını (bahis 15 sn, karar/sigorta 20 sn, ödeme 4 sn, kopma 15/30 sn) ilerletir.
+    pub fn tick_blackjack(&mut self, now: Instant) -> Vec<Delivery> {
+        let mut rng = rand::thread_rng();
+        let outcome = self.blackjack.tick(
+            &mut rng,
+            now,
+            self.okey_timing.disconnect_drop,
+            self.okey_timing.drop_grace,
+        );
+
+        let mut deliveries = Vec::new();
+        if !outcome.kaldirilanlar.is_empty() {
+            for (seat, pid) in &outcome.kaldirilanlar {
+                if let Some(player) = self.players.get_mut(pid) {
+                    if player.blackjack == Some(*seat) {
+                        player.blackjack = None;
+                        player.discord_missing_since = None;
+                        if let Some(seat_def) = BLACKJACK_SEATS.get(*seat).copied() {
+                            let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+                            player.x = sx;
+                            player.z = sz;
+                        }
+                        player.anim = "idle";
+                        player.last_move_at = now;
+                    }
+                }
+            }
+            deliveries.extend(self.build_state_deliveries());
+        }
+        if outcome.durum_degisti {
+            deliveries.extend(self.build_blackjack_state_deliveries(now));
+        }
+        deliveries
     }
 
     fn cancel_okey_if_participant(
@@ -4160,6 +4658,7 @@ impl World {
                 koltuk: p.seat.map(|(masa, koltuk)| SeatRef { masa, koltuk }),
                 salon: p.salon,
                 yanci: p.yanci.map(|(masa, koltuk)| SeatRef { masa, koltuk }),
+                blackjack: p.blackjack.map(|koltuk| BlackjackSeatRef { koltuk }),
                 away: p.disconnected_at.is_some(),
                 bot: p.bot,
                 avatar: p.avatar.clone(),
@@ -9587,5 +10086,332 @@ mod tests {
         ));
         assert_eq!(world.players.values().filter(|p| p.bot).count(), 0);
         assert!(world.tables[0].occupants.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn blackjack_tabureleri_ve_kalkis_noktalari_parite_ve_engelsiz() {
+        let world = World::new();
+        let acilar = [-60.0_f64, -30.0, 0.0, 30.0, 60.0];
+        for (i, deg) in acilar.into_iter().enumerate() {
+            let a = deg.to_radians();
+            let s = BLACKJACK_SEATS[i];
+            assert!((s.x - (-19.5 + 1.85 * a.cos())).abs() < 1e-12);
+            assert!((s.z - (1.5 + 1.85 * a.sin())).abs() < 1e-12);
+            assert_outside_all_boxes_and_in_bounds(
+                &world,
+                s.stand_x,
+                s.stand_z,
+                &format!("BLACKJACK_SEATS[{i}] kalkış"),
+            );
+            assert!(
+                (s.x - s.stand_x).hypot(s.z - s.stand_z) <= SIT_RANGE,
+                "BLACKJACK_SEATS[{i}] kalkış noktası SIT_RANGE içinde olmalı"
+            );
+        }
+    }
+
+    #[test]
+    fn blackjack_otur_kalk_menzil_ve_okey_cakisma_reddi() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (a, mut rxa) = join_plain(&mut world, "Ali", t0);
+        let (b, mut rxb) = join_plain(&mut world, "Veli", t0);
+        drain_json(&mut rxa);
+        drain_json(&mut rxb);
+
+        let bj2 = BLACKJACK_SEATS[2];
+
+        // Menzil dışı oturma -> bj_hata (menzil_disi)
+        place(&mut world, &a, 5.0, 3.0);
+        dispatch_deliveries(world.handle_bj_otur(&a, 2, t0));
+        assert_eq!(world.players[&a].blackjack, None);
+        let err_msgs = drain_json(&mut rxa);
+        assert!(err_msgs
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "menzil_disi"));
+
+        // Menzil içinde oturma -> state'te blackjack: { koltuk: 2 } ve bj_durum
+        place(&mut world, &a, bj2.stand_x, bj2.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&a, 2, t0));
+        assert_eq!(world.players[&a].blackjack, Some(2));
+        assert_eq!(world.players[&a].anim, "sit");
+        assert!(world.has_active_game());
+        assert!(world.is_in_active_game(&a));
+
+        let a_msgs = drain_json(&mut rxa);
+        let state_msg = a_msgs
+            .iter()
+            .find(|m| m["t"] == "state")
+            .expect("state bekleniyordu");
+        let snap_a = state_msg["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == a)
+            .expect("a snapshot");
+        assert_eq!(snap_a["blackjack"], serde_json::json!({ "koltuk": 2 }));
+        assert!(a_msgs
+            .iter()
+            .any(|m| m["t"] == "bj_durum" && m["benim_koltugum"] == 2));
+
+        // Otururken hareket yok sayılır
+        world.handle_move(&a, 0.0, 0.0, 0.0, "walk", t0 + Duration::from_secs(1));
+        assert!((world.players[&a].x - bj2.x).abs() < 1e-9);
+
+        // Blackjack'te oturan oyuncu aynı anda okey/salon/yancı koltuğuna oturamaz
+        let o0 = world.tables[0].seats[0];
+        place(&mut world, &a, o0.stand_x, o0.stand_z);
+        assert!(world.handle_sit(&a, 0, 0).is_none());
+        assert!(world.tables[0].occupants[0].is_none());
+        let l0 = LOUNGE_SEATS[0];
+        place(&mut world, &a, l0.stand_x, l0.stand_z);
+        assert!(world.handle_sit_salon(&a, 0).is_none());
+        assert_eq!(world.players[&a].salon, None);
+
+        // Okey koltuğunda oturan b, blackjack koltuğuna oturamaz
+        place(&mut world, &b, o0.stand_x, o0.stand_z);
+        assert!(world.handle_sit(&b, 0, 0).is_some());
+        drain_json(&mut rxb);
+        place(&mut world, &b, BLACKJACK_SEATS[0].stand_x, BLACKJACK_SEATS[0].stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&b, 0, t0));
+        assert_eq!(world.players[&b].blackjack, None);
+        assert!(drain_json(&mut rxb)
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "zaten_oturuyor"));
+
+        // bj_kalk ile kalkış -> stand noktasına döner ve blackjack alanı silinir
+        dispatch_deliveries(world.handle_bj_kalk(&a, t0 + Duration::from_secs(2)));
+        assert_eq!(world.players[&a].blackjack, None);
+        assert_eq!(world.players[&a].anim, "idle");
+        assert!((world.players[&a].x - bj2.stand_x).abs() < 1e-9);
+        assert!((world.players[&a].z - bj2.stand_z).abs() < 1e-9);
+        assert!(!world.has_active_blackjack_game());
+        let after_kalk = drain_json(&mut rxa);
+        let st2 = after_kalk
+            .iter()
+            .find(|m| m["t"] == "state")
+            .expect("kalk state");
+        let snap_a2 = st2["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == a)
+            .unwrap();
+        assert!(snap_a2.get("blackjack").is_none());
+
+        // Genel stand mesajı da blackjack koltuğundan kaldırır
+        dispatch_deliveries(world.handle_bj_otur(&a, 2, t0 + Duration::from_secs(3)));
+        assert_eq!(world.players[&a].blackjack, Some(2));
+        dispatch_deliveries(world.handle_stand(&a, t0 + Duration::from_secs(4)));
+        assert_eq!(world.players[&a].blackjack, None);
+    }
+
+    #[test]
+    fn blackjack_world_iki_oyuncu_tam_el_hata_ve_kapali_kart_gizliligi() {
+        use crate::blackjack::{BlackjackTiming, BJ_BAHIS_SURESI, BJ_ODEME_BEKLEME};
+        use blackjack_kural::{Ayakkabi, Ayarlar, Kart, Renk, Rutbe};
+
+        let mut world = World::new();
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                Kart::yeni(Renk::Maca, Rutbe::Dokuz),  // p1 kart 1
+                Kart::yeni(Renk::Kupa, Rutbe::On),     // p2 kart 1
+                Kart::yeni(Renk::Karo, Rutbe::Yedi),   // krupiye açık (7)
+                Kart::yeni(Renk::Sinek, Rutbe::Dokuz), // p1 kart 2 (18)
+                Kart::yeni(Renk::Maca, Rutbe::On),     // p2 kart 2 (20)
+                Kart::yeni(Renk::Sinek, Rutbe::Vale),  // krupiye kapalı (benzersiz: Vale -> 17)
+            ],
+            6,
+        );
+        world.blackjack =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+
+        let t0 = Instant::now();
+        let (p1, mut rx1) = join_plain(&mut world, "Birinci", t0);
+        let (p2, mut rx2) = join_plain(&mut world, "Ikinci", t0);
+        let (spec, mut rxs) = join_plain(&mut world, "Izleyici", t0);
+
+        place(&mut world, &p1, BLACKJACK_SEATS[0].stand_x, BLACKJACK_SEATS[0].stand_z);
+        place(&mut world, &p2, BLACKJACK_SEATS[1].stand_x, BLACKJACK_SEATS[1].stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&p1, 0, t0));
+        dispatch_deliveries(world.handle_bj_otur(&p2, 1, t0));
+        dispatch_deliveries(world.handle_bj_bahis(&p1, 100, t0));
+        dispatch_deliveries(world.handle_bj_bahis(&p2, 200, t0));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+        drain_json(&mut rxs);
+
+        // Bahis süresi dolunca dağıtım yapılır
+        let t_deal = t0 + BJ_BAHIS_SURESI;
+        dispatch_deliveries(world.tick_blackjack(t_deal));
+
+        // Kapalı kart (Vale) ne oyuncuya ne izleyiciye sızar
+        for rx in [&mut rx1, &mut rx2, &mut rxs] {
+            let msgs = drain_json(rx);
+            let durum = msgs
+                .iter()
+                .rev()
+                .find(|m| m["t"] == "bj_durum")
+                .expect("bj_durum bekleniyordu");
+            let raw = serde_json::to_string(durum).unwrap();
+            assert!(!raw.contains("Vale"), "kapalı kart JSON'a sızmamalı: {raw}");
+            assert!(durum["gorunum"]["krupiye"]["kartlar"][1].is_null());
+            assert_eq!(durum["gorunum"]["krupiye"]["toplam"], 7);
+        }
+
+        // Sırası olmayan p2 ve oturmuyor olan spec hamle gönderirse yalnız gönderene bj_hata gider
+        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, t_deal));
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "sira_sende_degil"));
+        assert!(drain_json(&mut rx1).is_empty());
+
+        dispatch_deliveries(world.handle_bj_hamle(&spec, BjHamle::Dur, t_deal));
+        assert!(drain_json(&mut rxs)
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "koltukta_degil"));
+        assert!(drain_json(&mut rx1).is_empty());
+
+        // p1 Dur, p2 Dur -> krupiye 17 -> her ikisi kazanır, Odeme aşaması
+        dispatch_deliveries(world.handle_bj_hamle(&p1, BjHamle::Dur, t_deal));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+        drain_json(&mut rxs);
+
+        let t_end = t_deal + Duration::from_secs(1);
+        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, t_end));
+        let msgs1 = drain_json(&mut rx1);
+        let odeme = msgs1
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "bj_durum")
+            .expect("ödeme bj_durum");
+        assert_eq!(odeme["gorunum"]["asama"], "Odeme");
+        assert_eq!(odeme["gorunum"]["krupiye"]["kartlar"][1]["rutbe"], "Vale");
+        assert_eq!(odeme["gorunum"]["krupiye"]["toplam"], 17);
+        assert_eq!(odeme["gorunum"]["koltuklar"][0]["son_net"], 100);
+        assert_eq!(odeme["gorunum"]["koltuklar"][1]["son_net"], 200);
+
+        // 4 sn sonra yeni Bahis aşamasına geçer
+        dispatch_deliveries(world.tick_blackjack(t_end + BJ_ODEME_BEKLEME));
+        let next_msgs = drain_json(&mut rx1);
+        assert!(next_msgs
+            .iter()
+            .any(|m| m["t"] == "bj_durum" && m["gorunum"]["asama"] == "Bahis"));
+    }
+
+    #[test]
+    fn blackjack_admin_kaldir_yetki_kontrolu() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, mut admin_rx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (target_pid, mut target_rx, _kt) =
+            join_discord(&mut world, "Hedef", "900000000000000002", t0);
+        let (web_pid, mut web_rx) = join_plain(&mut world, "WebKullanici", t0);
+
+        let s1 = BLACKJACK_SEATS[1];
+        place(&mut world, &target_pid, s1.stand_x, s1.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&target_pid, 1, t0));
+        assert_eq!(world.players[&target_pid].blackjack, Some(1));
+        drain_json(&mut admin_rx);
+        drain_json(&mut target_rx);
+        drain_json(&mut web_rx);
+
+        // Admin olmayan Discord oyuncusu ve web kullanıcısı sessizce yok sayılır
+        assert!(world.handle_admin_bj_kaldir(&target_pid, &target_pid, t0).is_empty());
+        assert!(world.handle_admin_bj_kaldir(&web_pid, &target_pid, t0).is_empty());
+        assert_eq!(world.players[&target_pid].blackjack, Some(1));
+        assert!(drain_json(&mut target_rx).is_empty());
+        assert!(drain_json(&mut web_rx).is_empty());
+
+        // Admin kaldırır -> koltuk boşalır, hedefe bj_hata gider
+        let dels = world.handle_admin_bj_kaldir(&admin_pid, &target_pid, t0);
+        assert!(!dels.is_empty());
+        dispatch_deliveries(dels);
+        assert_eq!(world.players[&target_pid].blackjack, None);
+        assert_eq!(world.blackjack.seat_of(&target_pid), None);
+        let t_msgs = drain_json(&mut target_rx);
+        assert!(t_msgs
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "admin_kaldirdi"));
+        assert!(t_msgs.iter().any(|m| m["t"] == "bj_durum"));
+        assert!(t_msgs.iter().any(|m| m["t"] == "state"));
+    }
+
+    #[test]
+    fn blackjack_kopma_otomatik_dur_pencere_ve_discord_reconcile() {
+        use crate::blackjack::{BlackjackTiming, BJ_BAHIS_SURESI};
+        use blackjack_kural::{Ayakkabi, Ayarlar, Kart, Renk, Rutbe};
+
+        let t0 = Instant::now();
+        let mut world = World::new();
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                Kart::yeni(Renk::Maca, Rutbe::On),
+                Kart::yeni(Renk::Kupa, Rutbe::Dokuz),
+                Kart::yeni(Renk::Karo, Rutbe::Sekiz),
+                Kart::yeni(Renk::Sinek, Rutbe::On),
+                Kart::yeni(Renk::Maca, Rutbe::Dokuz),
+                Kart::yeni(Renk::Kupa, Rutbe::Dokuz),
+            ],
+            6,
+        );
+        world.blackjack =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+
+        let (p1, mut rx1, _k1) = join_discord(&mut world, "Disc1", "900000000000000011", t0);
+        let (p2, mut rx2, _k2) = join_discord(&mut world, "Disc2", "900000000000000012", t0);
+
+        place(&mut world, &p1, BLACKJACK_SEATS[0].stand_x, BLACKJACK_SEATS[0].stand_z);
+        place(&mut world, &p2, BLACKJACK_SEATS[1].stand_x, BLACKJACK_SEATS[1].stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&p1, 0, t0));
+        dispatch_deliveries(world.handle_bj_otur(&p2, 1, t0));
+        dispatch_deliveries(world.handle_bj_bahis(&p1, 100, t0));
+        dispatch_deliveries(world.handle_bj_bahis(&p2, 100, t0));
+
+        let t_deal = t0 + BJ_BAHIS_SURESI;
+        dispatch_deliveries(world.tick_blackjack(t_deal));
+        assert_eq!(world.blackjack.masa.sira().map(|s| s.koltuk), Some(0));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        // p1 sırasında kopar -> otomatik dur, sıra p2'ye geçer, koltuğu korunur
+        let cid1 = world.players[&p1].conn_id.expect("cid1");
+        let t_disc = t_deal + Duration::from_secs(1);
+        dispatch_deliveries(world.mark_disconnected(&p1, cid1, t_disc));
+        assert_eq!(world.blackjack.masa.sira().map(|s| s.koltuk), Some(1));
+        assert_eq!(world.players[&p1].blackjack, Some(0));
+        assert_eq!(world.blackjack.seat_of(&p1), Some(0));
+
+        // 15+30 = 45 sn sonra p1 koltuktan kaldırılır (expire_disconnected daha önce silmez)
+        assert!(world.expire_disconnected(t_disc + Duration::from_secs(20)).is_empty());
+        dispatch_deliveries(world.tick_blackjack(t_disc + Duration::from_secs(45)));
+        assert_eq!(world.players[&p1].blackjack, None);
+        assert_eq!(world.blackjack.seat_of(&p1), None);
+
+        // p2 hâlâ koltukta; Discord katılımcı mutabakatı 2 ardışık eksikte yalnız p2'yi kaldırır
+        let t_rec = t_disc + Duration::from_secs(50);
+        let out1 = world.reconcile_discord_participants_with_confirm(
+            &["900000000000000011".to_owned()],
+            t_rec,
+            PARTICIPANT_MISSING_CONFIRM,
+        );
+        assert!(out1.deliveries.is_empty());
+        assert!(out1.recheck_after.is_some());
+        assert_eq!(world.blackjack.seat_of(&p2), Some(1));
+
+        let out2 = world.reconcile_discord_participants_with_confirm(
+            &["900000000000000011".to_owned()],
+            t_rec + PARTICIPANT_MISSING_CONFIRM,
+            PARTICIPANT_MISSING_CONFIRM,
+        );
+        // Kalan bağlı oyuncu yok (p1 kopuk, p2 kaldırıldı) -> teslimat boş olabilir; asıl kontrol koltuk/oyuncu.
+        let _ = out2;
+        assert_eq!(world.blackjack.seat_of(&p2), None);
+        assert!(!world.players.contains_key(&p2));
     }
 }

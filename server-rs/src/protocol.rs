@@ -1,3 +1,4 @@
+use blackjack_kural::{Hamle as BjHamle, KOLTUK_SAYISI as BJ_KOLTUK_SAYISI};
 use okey_kural::{Hamle, TasId};
 use serde::Serialize;
 use serde_json::Value;
@@ -138,6 +139,30 @@ pub enum ClientMsg {
     AdminBotKaldir {
         masa: usize,
     },
+    /// Blackjack masasında koltuğa oturma (`{ t: "bj_otur", koltuk }`)
+    BjOtur {
+        koltuk: usize,
+    },
+    /// Blackjack masasından kalkma (`{ t: "bj_kalk" }`)
+    BjKalk,
+    /// Blackjack bahis koyma (`{ t: "bj_bahis", miktar }`)
+    BjBahis {
+        miktar: u64,
+    },
+    /// Blackjack oyuncu hamlesi (`{ t: "bj_hamle", hamle: "KartCek"|"Dur"|"IkiyeKatla"|"Bol" }`)
+    BjHamle {
+        hamle: BjHamle,
+    },
+    /// Blackjack sigorta kararı (`{ t: "bj_sigorta", al }`)
+    BjSigorta {
+        al: bool,
+    },
+    /// Blackjack fiş bittiğinde yeniden dolum (`{ t: "bj_doldur" }`)
+    BjDoldur,
+    /// Admin: oyuncuyu blackjack koltuğundan kaldırma (`{ t: "admin_bj_kaldir", oyuncu }`)
+    AdminBjKaldir {
+        oyuncu: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -178,6 +203,11 @@ pub struct SeatRef {
 }
 
 #[derive(Serialize)]
+pub struct BlackjackSeatRef {
+    pub koltuk: usize,
+}
+
+#[derive(Serialize)]
 pub struct PlayerSnapshot {
     pub id: String,
     pub name: String,
@@ -196,6 +226,9 @@ pub struct PlayerSnapshot {
     /// Yancı olarak oturduğu masa ve izlediği oyuncu koltuğu
     #[serde(skip_serializing_if = "Option::is_none")]
     pub yanci: Option<SeatRef>,
+    /// Blackjack masasında oturduğu koltuk (`{ koltuk }`); oturmuyorsa gönderilmez
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blackjack: Option<BlackjackSeatRef>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -461,9 +494,80 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             let masa = parse_index(obj.get("masa")?, table_count)?;
             Some(ClientMsg::AdminBotKaldir { masa })
         }
+        "bj_otur" => {
+            if !has_only_keys(obj, &["t", "koltuk"]) {
+                return None;
+            }
+            let koltuk = parse_index(obj.get("koltuk")?, BJ_KOLTUK_SAYISI)?;
+            Some(ClientMsg::BjOtur { koltuk })
+        }
+        "bj_kalk" => {
+            if !has_only_keys(obj, &["t"]) {
+                return None;
+            }
+            Some(ClientMsg::BjKalk)
+        }
+        "bj_bahis" => {
+            if !has_only_keys(obj, &["t", "miktar"]) {
+                return None;
+            }
+            let miktar = parse_u64(obj.get("miktar")?)?;
+            Some(ClientMsg::BjBahis { miktar })
+        }
+        "bj_hamle" => {
+            if !has_only_keys(obj, &["t", "hamle"]) {
+                return None;
+            }
+            let hamle = match obj.get("hamle")?.as_str()? {
+                "KartCek" => BjHamle::KartCek,
+                "Dur" => BjHamle::Dur,
+                "IkiyeKatla" => BjHamle::IkiyeKatla,
+                "Bol" => BjHamle::Bol,
+                _ => return None,
+            };
+            Some(ClientMsg::BjHamle { hamle })
+        }
+        "bj_sigorta" => {
+            if !has_only_keys(obj, &["t", "al"]) {
+                return None;
+            }
+            let al = obj.get("al")?.as_bool()?;
+            Some(ClientMsg::BjSigorta { al })
+        }
+        "bj_doldur" => {
+            if !has_only_keys(obj, &["t"]) {
+                return None;
+            }
+            Some(ClientMsg::BjDoldur)
+        }
+        "admin_bj_kaldir" => {
+            if !has_only_keys(obj, &["t", "oyuncu"]) {
+                return None;
+            }
+            let oyuncu = parse_player_id(obj.get("oyuncu")?)?;
+            Some(ClientMsg::AdminBjKaldir { oyuncu })
+        }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
     }
+}
+
+/// JSON nesnesinin yalnızca izinli alan anahtarlarını içerdiğini doğrular (bilinmeyen alan reddi).
+fn has_only_keys(obj: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    obj.keys().all(|k| allowed.contains(&k.as_str()))
+}
+
+/// Negatif olmayan 64-bit tam sayı doğrulaması (bahis miktarı vb.; taşma ve kesir reddedilir).
+fn parse_u64(val: &Value) -> Option<u64> {
+    if let Some(i) = val.as_u64() {
+        return Some(i);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= 9_007_199_254_740_991.0 {
+            return Some(f as u64);
+        }
+    }
+    None
 }
 
 /// Negatif olmayan 32-bit tam sayı doğrulaması (ping kimliği vb.)
@@ -934,6 +1038,7 @@ mod tests {
             koltuk: None,
             salon: None,
             yanci: None,
+            blackjack: None,
             away: false,
             bot: false,
             avatar: None,
@@ -949,5 +1054,111 @@ mod tests {
         };
         let bot_json = serde_json::to_value(&bot_snap).expect("bot snapshot JSON");
         assert_eq!(bot_json["bot"], true);
+    }
+
+    #[test]
+    fn blackjack_mesajlari_ayristirilir_ve_bilinmeyen_alan_tip_reddedilir() {
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_otur","koltuk":0}"#, 4, 2),
+            Some(ClientMsg::BjOtur { koltuk: 0 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_otur","koltuk":4}"#, 4, 2),
+            Some(ClientMsg::BjOtur { koltuk: 4 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"bj_otur","koltuk":5}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_otur","koltuk":-1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_otur","koltuk":"0"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_otur","koltuk":0,"ekstra":1}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_kalk"}"#, 4, 2),
+            Some(ClientMsg::BjKalk)
+        ));
+        assert!(parse_client_msg(r#"{"t":"bj_kalk","fazla":true}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_bahis","miktar":100}"#, 4, 2),
+            Some(ClientMsg::BjBahis { miktar: 100 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"bj_bahis","miktar":-10}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_bahis","miktar":10.5}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_bahis","miktar":"100"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_bahis","miktar":100,"ek":0}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_hamle","hamle":"KartCek"}"#, 4, 2),
+            Some(ClientMsg::BjHamle {
+                hamle: BjHamle::KartCek
+            })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_hamle","hamle":"Dur"}"#, 4, 2),
+            Some(ClientMsg::BjHamle {
+                hamle: BjHamle::Dur
+            })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_hamle","hamle":"IkiyeKatla"}"#, 4, 2),
+            Some(ClientMsg::BjHamle {
+                hamle: BjHamle::IkiyeKatla
+            })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_hamle","hamle":"Bol"}"#, 4, 2),
+            Some(ClientMsg::BjHamle {
+                hamle: BjHamle::Bol
+            })
+        ));
+        assert!(parse_client_msg(r#"{"t":"bj_hamle","hamle":"Teslim"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_hamle","hamle":1}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_hamle","hamle":"Dur","x":1}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_sigorta","al":true}"#, 4, 2),
+            Some(ClientMsg::BjSigorta { al: true })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_sigorta","al":false}"#, 4, 2),
+            Some(ClientMsg::BjSigorta { al: false })
+        ));
+        assert!(parse_client_msg(r#"{"t":"bj_sigorta","al":"evet"}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"bj_sigorta","al":true,"x":1}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_doldur"}"#, 4, 2),
+            Some(ClientMsg::BjDoldur)
+        ));
+        assert!(parse_client_msg(r#"{"t":"bj_doldur","x":1}"#, 4, 2).is_none());
+
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_bj_kaldir","oyuncu":"p2"}"#, 4, 2),
+            Some(ClientMsg::AdminBjKaldir { ref oyuncu }) if oyuncu == "p2"
+        ));
+        assert!(parse_client_msg(r#"{"t":"admin_bj_kaldir","oyuncu":""}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_bj_kaldir","oyuncu":"p2","x":1}"#, 4, 2).is_none());
+
+        let bj_snap = PlayerSnapshot {
+            id: "p1".to_owned(),
+            name: "Ali".to_owned(),
+            color: "#d9534f".to_owned(),
+            x: -17.65,
+            z: 1.5,
+            ry: -1.571,
+            anim: "sit",
+            tea_given: 0,
+            seat: None,
+            koltuk: None,
+            salon: None,
+            yanci: None,
+            blackjack: Some(BlackjackSeatRef { koltuk: 2 }),
+            away: false,
+            bot: false,
+            avatar: None,
+            discord_id: None,
+            engelli: false,
+        };
+        let bj_json = serde_json::to_value(&bj_snap).expect("bj snapshot JSON");
+        assert_eq!(bj_json["blackjack"], serde_json::json!({ "koltuk": 2 }));
     }
 }

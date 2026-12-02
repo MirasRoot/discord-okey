@@ -1,3 +1,4 @@
+mod blackjack;
 mod bot;
 mod dev_dagitim;
 mod discord;
@@ -452,6 +453,7 @@ async fn tick_all_rooms(
             let mut world = world_arc.lock().await;
             let mut out = world.bot_tick(now);
             out.extend(world.tick_okey(now));
+            out.extend(world.tick_blackjack(now));
             out.extend(world.expire_disconnected(now));
             out.extend(world.build_state_deliveries());
             (out, world.is_empty())
@@ -1015,7 +1017,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         )
                                     }
                                     ClientMsg::KatilimciDegisti => {
-                                        (true, world.has_active_okey_game(), Vec::new())
+                                        (true, world.has_active_game(), Vec::new())
                                     }
                                     ClientMsg::AdminKaldir { hedef } => (
                                         true,
@@ -1054,6 +1056,41 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
                                         false,
                                         world.handle_admin_bot_kaldir(pid, masa, now),
                                     ),
+                                    ClientMsg::BjOtur { koltuk } => (
+                                        true,
+                                        false,
+                                        world.handle_bj_otur(pid, koltuk, now),
+                                    ),
+                                    ClientMsg::BjKalk => (
+                                        true,
+                                        false,
+                                        world.handle_bj_kalk(pid, now),
+                                    ),
+                                    ClientMsg::BjBahis { miktar } => (
+                                        true,
+                                        false,
+                                        world.handle_bj_bahis(pid, miktar, now),
+                                    ),
+                                    ClientMsg::BjHamle { hamle } => (
+                                        true,
+                                        false,
+                                        world.handle_bj_hamle(pid, hamle, now),
+                                    ),
+                                    ClientMsg::BjSigorta { al } => (
+                                        true,
+                                        false,
+                                        world.handle_bj_sigorta(pid, al, now),
+                                    ),
+                                    ClientMsg::BjDoldur => (
+                                        true,
+                                        false,
+                                        world.handle_bj_doldur(pid, now),
+                                    ),
+                                    ClientMsg::AdminBjKaldir { oyuncu } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_bj_kaldir(pid, &oyuncu, now),
+                                    ),
                                 }
                             }
                         };
@@ -1085,10 +1122,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, client_ip: IpAddr) {
     if let (Some(world_arc), Some(pid)) = (room_world.as_ref(), player_id.as_deref()) {
         let (should_check, deliveries) = {
             let mut world = world_arc.lock().await;
-            let was_active_okey =
-                world.is_current_conn(pid, conn_id) && world.is_active_okey_participant(pid);
+            let was_active_game =
+                world.is_current_conn(pid, conn_id) && world.is_in_active_game(pid);
             let deliveries = world.mark_disconnected(pid, conn_id, Instant::now());
-            (was_active_okey, deliveries)
+            (was_active_game, deliveries)
         };
         for d in deliveries {
             deliver(d);
@@ -1228,7 +1265,7 @@ fn spawn_participant_check(
         loop {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
-                let has_active_game = world_arc.lock().await.has_active_okey_game();
+                let has_active_game = world_arc.lock().await.has_active_game();
                 let run_mode = {
                     let mut map = checks.lock().await;
                     let Some(entry) = map.get_mut(&room_key) else {
@@ -1258,7 +1295,7 @@ fn spawn_participant_check(
             }
 
             let mut follow_up: Option<(Duration, bool)> = None;
-            let has_active_game = world_arc.lock().await.has_active_okey_game();
+            let has_active_game = world_arc.lock().await.has_active_game();
             if has_active_game {
                 match discord
                     .fetch_instance_participants_detailed(&instance_id)
