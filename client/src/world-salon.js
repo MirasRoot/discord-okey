@@ -15,33 +15,51 @@ import { registerSceneTexture } from './world-textures.js';
 
 let cachedYakindaPlaqueMat = null;
 
+// Levha ölçüleri (m): yürüyüş kamerasından (6-9 m) okunacak büyüklükte
+const PLAQUE_W = 0.72;
+const PLAQUE_H = 0.22;
+
 function makeYakindaPlaqueCanvas() {
-  const w = 256;
-  const h = 96;
+  const w = 512;
+  const h = 160;
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   const g = c.getContext('2d');
   if (g) {
+    // Açık pirinç zemin (koyu harfle yüksek kontrast)
     const grad = g.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, '#d6ad58');
-    grad.addColorStop(0.5, '#be903b');
-    grad.addColorStop(1, '#9d7229');
+    grad.addColorStop(0, '#ecc874');
+    grad.addColorStop(0.5, '#d9b05a');
+    grad.addColorStop(1, '#bf9440');
     g.fillStyle = grad;
     g.fillRect(0, 0, w, h);
 
-    g.strokeStyle = '#3b2412';
-    g.lineWidth = 5;
+    g.strokeStyle = '#2a170a';
+    g.lineWidth = 9;
     g.strokeRect(5, 5, w - 10, h - 10);
-    g.strokeStyle = 'rgba(255, 240, 198, 0.45)';
-    g.lineWidth = 2;
-    g.strokeRect(11, 11, w - 22, h - 22);
+    g.strokeStyle = 'rgba(255, 244, 210, 0.55)';
+    g.lineWidth = 3;
+    g.strokeRect(16, 16, w - 32, h - 32);
 
-    g.fillStyle = '#24140a';
-    g.font = 'bold 42px Georgia, "Times New Roman", serif';
+    // Kalın, alanı dolduran koyu harfler (genişliğe sığacak şekilde ölçeklenir)
+    const text = 'YAKINDA';
+    const maxW = w - 64;
+    let size = 112;
+    g.font = `900 ${size}px "Arial Black", "Segoe UI Black", Arial, sans-serif`;
+    const mw = g.measureText(text).width;
+    if (mw > maxW) {
+      size = Math.floor((size * maxW) / mw);
+      g.font = `900 ${size}px "Arial Black", "Segoe UI Black", Arial, sans-serif`;
+    }
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    g.fillText('YAKINDA', w / 2, h / 2 + 2);
+    g.lineJoin = 'round';
+    g.strokeStyle = '#140a04';
+    g.lineWidth = 4;
+    g.strokeText(text, w / 2, h / 2 + 4);
+    g.fillStyle = '#140a04';
+    g.fillText(text, w / 2, h / 2 + 4);
   }
   return c;
 }
@@ -52,10 +70,14 @@ function getYakindaPlaqueMaterial() {
     wrapS: THREE.ClampToEdgeWrapping,
     wrapT: THREE.ClampToEdgeWrapping,
   });
+  // Mat (ışıltısız) yüzey; loş salonda da okunsun diye dokunun kendisinden hafif öz ışıma
   cachedYakindaPlaqueMat = new THREE.MeshStandardMaterial({
     map: tex,
-    roughness: 0.48,
-    metalness: 0.35,
+    emissive: 0xffffff,
+    emissiveMap: tex,
+    emissiveIntensity: 0.24,
+    roughness: 0.62,
+    metalness: 0.1,
   });
   return cachedYakindaPlaqueMat;
 }
@@ -186,14 +208,19 @@ export function addYakindaOrtusu(ctx, station) {
     B.add('velvet', cylGeo(0.022, 0.022, len + 0.016, 8), C.velvet, (x0 + x1) / 2, (y0 + y1) / 2, 0, 0, 0, rz);
   }
 
-  // Kordon ortasında küçük pirinç "YAKINDA" levhası (ön ve arka yüz)
-  const plaqueY = hookY - sag - 0.075;
-  B.box('metal', 0.34, 0.13, 0.016, 0, plaqueY, 0, C.brass);
-  for (const hx of [-0.11, 0.11]) {
-    B.cyl('metal', 0.006, 0.006, 0.04, 6, hx, plaqueY + 0.075, 0, C.brassDark);
+  // Kordon ortasında pirinç "YAKINDA" levhası (ön ve arka yüz); askılar kordona kadar uzanır
+  const plaqueY = hookY - sag - 0.03 - PLAQUE_H / 2;
+  const plaqueTop = plaqueY + PLAQUE_H / 2;
+  B.box('metal', PLAQUE_W + 0.03, PLAQUE_H + 0.03, 0.016, 0, plaqueY, 0, C.brassDark);
+  const hookX = Math.min(PLAQUE_W * 0.36, halfSpan * 0.8);
+  for (const hx of [-hookX, hookX]) {
+    const t = hx / halfSpan;
+    const ropeY = hookY - sag * (1 - t * t);
+    const len = Math.max(0.02, ropeY - plaqueTop + 0.012);
+    B.cyl('metal', 0.006, 0.006, len, 6, hx, plaqueTop + len / 2, 0, C.brassDark);
   }
-  B.planeUV('yakindaPlaque', 0.31, 0.105, 0, plaqueY, 0.0095, 0xffffff);
-  B.planeUV('yakindaPlaque', 0.31, 0.105, 0, plaqueY, -0.0095, 0xffffff, 0, Math.PI, 0);
+  B.planeUV('yakindaPlaque', PLAQUE_W, PLAQUE_H, 0, plaqueY, 0.0095, 0xffffff);
+  B.planeUV('yakindaPlaque', PLAQUE_W, PLAQUE_H, 0, plaqueY, -0.0095, 0xffffff, 0, Math.PI, 0);
 
   B.pop();
 
