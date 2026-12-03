@@ -66,9 +66,12 @@ import {
   OKEY_TABLES,
   PLANTER_SPOTS,
   PLAYER_RADIUS,
+  SIDE_TABLES,
   SPAWN_ZONE,
   STATION_ACTIVE,
+  TV_SOFAS,
   TV_SPOT,
+  TV_TABLE,
   WALL_HEIGHT,
   WALL_INNER,
   WALL_X,
@@ -93,6 +96,8 @@ import {
 } from './client/src/efektler.js';
 import * as worldTextures from './client/src/world-textures.js';
 const { makeTileable } = worldTextures;
+import { C as WORLD_COLORS, createWorldMaterials } from './client/src/world-materials.js';
+import { KAHVEHANE_RUGS, RUG_Y, buildKahvehane } from './client/src/world-kahvehane.js';
 import { buildTableRules } from './client/src/okey-kurallar.js';
 
 let passed = 0;
@@ -2327,8 +2332,6 @@ test('Mekân 4 M3: silinen dokulara ve carpetTexture fonksiyonuna referans kalma
     'cini_kusak',
     'afis_cay',
     'tabela_zemin',
-    'kilim_kirmizi',
-    'kilim_lacivert',
     'carpetTexture',
     'makeTextSign',
   ];
@@ -2649,6 +2652,119 @@ test('Mekân 4 tavan: sarkan öğe yakınlığı (vantilatör üstü gizler, uza
   assert.equal(isCameraNearHanging(hanging, { x: 2.2, y: 2.8, z: 0.1 }), true);
   assert.equal(isCameraNearHanging(hanging, { x: NaN, y: 4, z: 0 }), false);
   assert.equal(isCameraNearHanging([], { x: 6, y: 4.2, z: 1.5 }), false);
+});
+
+// --- 21) Mekân 4 kahvehane yer halıları (varlık, malzeme, yerleşim, yataylık) ---
+test('Mekân 4 halılar: kilim varlıkları, malzemeleri ve oda içi yerleşimi doğru', () => {
+  // 1) WebP varlık dosyaları diskte mevcut ve TILEABLE_SCENE_ASSETS dışında
+  for (const rel of ['./client/src/assets/sahne/kilim_kirmizi.webp', './client/src/assets/sahne/kilim_lacivert.webp']) {
+    const stat = fs.statSync(new URL(rel, import.meta.url));
+    assert.ok(stat.size > 0, `${rel} boş olmamalı`);
+  }
+  const texturesSrc = fs.readFileSync(new URL('./client/src/world-textures.js', import.meta.url), 'utf8');
+  const tileableMatch = texturesSrc.match(/const\s+TILEABLE_SCENE_ASSETS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(tileableMatch, 'TILEABLE_SCENE_ASSETS bulunamadı');
+  for (const key of ['kilim_kirmizi', 'kilim_lacivert']) {
+    assert.ok(texturesSrc.includes(`${key}:`), `world-textures.js içinde ${key} eksik`);
+    assert.equal(tileableMatch[1].includes(`'${key}'`), false, `${key} TILEABLE_SCENE_ASSETS içine eklenmemeli`);
+  }
+
+  // 2) Yerleşim sınırları: tüm halılar kahvehane içinde, iç duvardan uzak (x >= -4), Emmi/salon dışı ve çakışmasız
+  assert.equal(KAHVEHANE_RUGS.length, 5, '2 aktif okey + TV + tavla + sokak kapısı = 5 halı olmalı');
+  for (let i = 0; i < OKEY_TABLES.length; i++) {
+    assert.equal(KAHVEHANE_RUGS[i].x, OKEY_TABLES[i].x);
+    assert.equal(KAHVEHANE_RUGS[i].z, OKEY_TABLES[i].z);
+  }
+  const boxes = KAHVEHANE_RUGS.map((r) => ({
+    minX: r.x - r.w / 2,
+    maxX: r.x + r.w / 2,
+    minZ: r.z - r.d / 2,
+    maxZ: r.z + r.d / 2,
+    ...r,
+  }));
+  for (const b of boxes) {
+    assert.ok(b.minX >= -4.0, `halı x<-4 iç duvar kemer bölgesine girmemeli: minX=${b.minX}`);
+    assert.ok(b.maxX <= WALL_X, `halı doğu duvarı dışında: maxX=${b.maxX}`);
+    assert.ok(b.minZ >= -WALL_Z && b.maxZ <= WALL_Z, `halı kuzey/güney duvarı dışında: ${b.minZ}..${b.maxZ}`);
+    const entersEmmi = b.maxX > 13.3 && b.minZ < -5.0;
+    assert.equal(entersEmmi, false, `halı Emmi köşesine girmemeli: (${b.x}, ${b.z})`);
+  }
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const overlap = a.minX < b.maxX && a.maxX > b.minX && a.minZ < b.maxZ && a.maxZ > b.minZ;
+      assert.equal(overlap, false, `halılar çakışmamalı: ${i} ve ${j}`);
+    }
+  }
+  const tvRug = boxes.find((b) => b.x === TV_SPOT.x && b.z === -9.1);
+  assert.ok(tvRug && tvRug.key === 'kilimLacivert', 'TV köşesi halısı lacivert olmalı');
+  assert.ok(TV_TABLE.x >= tvRug.minX && TV_TABLE.x <= tvRug.maxX);
+  assert.ok(TV_TABLE.z >= tvRug.minZ && TV_TABLE.z <= tvRug.maxZ);
+  for (const sf of TV_SOFAS) {
+    assert.ok(sf.x >= tvRug.minX && sf.x <= tvRug.maxX, `TV kanepesi X halı üstünde olmalı: ${sf.x}`);
+  }
+  const tavlaRug = boxes.find((b) => b.x === 16.0 && b.z === 8.1);
+  assert.ok(tavlaRug && tavlaRug.key === 'kilimKirmizi');
+  for (const st of SIDE_TABLES) {
+    assert.ok(st.x >= tavlaRug.minX && st.x <= tavlaRug.maxX);
+    assert.ok(st.z >= tavlaRug.minZ && st.z <= tavlaRug.maxZ);
+  }
+
+  // 3) Malzeme özellikleri + StaticBatch çıktısı (eğilmemiş düzlem, y=0.012, cast yok, receive var)
+  const hadDocument = 'document' in globalThis;
+  const origDocument = globalThis.document;
+  globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: () => null }) };
+  try {
+    const mats = createWorldMaterials();
+    for (const [matKey, mat] of [
+      ['kilimKirmizi', mats.kilimKirmizi],
+      ['kilimLacivert', mats.kilimLacivert],
+    ]) {
+      assert.ok(mat, `${matKey} malzemesi tanımlı olmalı`);
+      assert.equal(mat.roughness, 0.95);
+      assert.equal(mat.map.wrapS, THREE.ClampToEdgeWrapping);
+      assert.equal(mat.map.wrapT, THREE.ClampToEdgeWrapping);
+      assert.ok(Math.abs(mat.map.repeat.x - 0.95) < 1e-9);
+      assert.ok(Math.abs(mat.map.repeat.y - 0.99) < 1e-9);
+      assert.ok(Math.abs(mat.map.offset.x - 0.025) < 1e-9);
+      assert.ok(Math.abs(mat.map.offset.y - 0.005) < 1e-9);
+      assert.equal(mats.batch[matKey]?.material, mat);
+      assert.equal(mats.batch[matKey]?.receive, true);
+      assert.equal(Boolean(mats.batch[matKey]?.cast), false);
+    }
+
+    const scene = new THREE.Scene();
+    buildKahvehane({
+      scene,
+      wallGroup: new THREE.Group(),
+      ceilingGroup: new THREE.Group(),
+      mats,
+      C: WORLD_COLORS,
+      fans: [],
+      hanging: [],
+    });
+    const rugMeshes = scene.children.filter(
+      (obj) => obj.isMesh && (obj.material === mats.kilimKirmizi || obj.material === mats.kilimLacivert)
+    );
+    assert.equal(rugMeshes.length, 2, '2 halı malzemesi için toplam 2 birleşik mesh üretilmeli');
+    let totalVerts = 0;
+    for (const mesh of rugMeshes) {
+      assert.equal(mesh.castShadow, false);
+      assert.equal(mesh.receiveShadow, true);
+      const pos = mesh.geometry.attributes.position;
+      const norm = mesh.geometry.attributes.normal;
+      totalVerts += pos.count;
+      for (let i = 0; i < pos.count; i++) {
+        assert.ok(Math.abs(pos.getY(i) - RUG_Y) < 1e-6, `halı tepe y=${pos.getY(i)} != ${RUG_Y}`);
+        assert.ok(Math.abs(norm.getX(i)) < 1e-6 && Math.abs(norm.getY(i) - 1) < 1e-6 && Math.abs(norm.getZ(i)) < 1e-6);
+      }
+    }
+    assert.equal(totalVerts, KAHVEHANE_RUGS.length * 4, 'her halı 4 köşeli tek düzlem olmalı');
+  } finally {
+    if (hadDocument) globalThis.document = origDocument;
+    else delete globalThis.document;
+  }
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

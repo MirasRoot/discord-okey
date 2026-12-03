@@ -180,6 +180,24 @@ export function createWorldMaterials() {
     roughness: 0.96,
   });
 
+  // Kahvehane yer halıları: uçlardaki beyaz saçak UV ile kırpılır, kenarlıklar tam oturur
+  function createFloorRugMaterial(assetName, fallbackColor) {
+    return new THREE.MeshStandardMaterial({
+      map: sceneTexture(assetName, {
+        wrapS: THREE.ClampToEdgeWrapping,
+        wrapT: THREE.ClampToEdgeWrapping,
+        repeatX: 0.95,
+        repeatY: 0.99,
+        offsetX: 0.025,
+        offsetY: 0.005,
+        fallbackColor,
+      }),
+      roughness: 0.95,
+    });
+  }
+  const kilimKirmizi = createFloorRugMaterial('kilim_kirmizi', '#9e2f25');
+  const kilimLacivert = createFloorRugMaterial('kilim_lacivert', '#1f2f4a');
+
   const hat = new THREE.MeshStandardMaterial({
     map: sceneTexture('hat_levha', {
       wrapS: THREE.ClampToEdgeWrapping,
@@ -241,6 +259,8 @@ export function createWorldMaterials() {
     tableWood: { material: tableWood, cast: true, receive: true },
     feltGreen: { material: feltGreen, cast: true, receive: true },
     sedir: { material: sedir, cast: true, receive: true },
+    kilimKirmizi: { material: kilimKirmizi, receive: true },
+    kilimLacivert: { material: kilimLacivert, receive: true },
   };
 
   // Duvar toplu çizim belirtimleri (gölge vermez — dış ve iç duvar oda içine geniş gölge düşürmez)
@@ -290,6 +310,8 @@ export function createWorldMaterials() {
     feltGreen,
     sedir,
     duvarKilim,
+    kilimKirmizi,
+    kilimLacivert,
     hat,
     tabloBogaz,
     tabloGalata,

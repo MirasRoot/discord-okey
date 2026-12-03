@@ -233,6 +233,23 @@ function addCamekanliDolap(B, C, cx, w, h, d, z0) {
   });
 }
 
+export const RUG_Y = 0.012;
+
+// Kahvehane yer halıları: aktif okey masaları + TV köşesi (eski acd03d1 4.6×3.1 lacivert +3.5 X kayma) + tavla köşesi + sokak kapısı paspası
+export const KAHVEHANE_RUGS = [
+  ...OKEY_TABLES.map((tbl, i) => ({
+    key: i % 2 === 0 ? 'kilimKirmizi' : 'kilimLacivert',
+    x: tbl.x,
+    z: tbl.z,
+    w: 6.4,
+    d: 4.1,
+    ry: 0,
+  })),
+  { key: 'kilimLacivert', x: TV_SPOT.x, z: -9.1, w: 4.6, d: 3.1, ry: 0 },
+  { key: 'kilimKirmizi', x: 16.0, z: 8.1, w: 6.4, d: 4.1, ry: 0 },
+  { key: 'kilimKirmizi', x: 6.0, z: 10.55, w: 3.0, d: 1.9, ry: 0 },
+];
+
 // Kahvehane bölümü (doğu kanat, x -4.8..21): okey masaları, çay ocağı, TV, kanepeler, tavla, temel dekor
 export function buildKahvehane(ctx) {
   const { scene, wallGroup, ceilingGroup, mats, C, fans } = ctx;
@@ -242,6 +259,13 @@ export function buildKahvehane(ctx) {
   const CB = new StaticBatch();
   const H = WALL_HEIGHT;
   const WAINSCOT = 1.15;
+
+  // --- 0) Yer halıları (push(ry) -> planeUV(rx=-PI/2) -> pop ile Euler sırası yatay kalır, y=0.012) ---
+  for (const rug of KAHVEHANE_RUGS) {
+    B.push(rug.x, RUG_Y, rug.z, rug.ry);
+    B.planeUV(rug.key, rug.w, rug.d, 0, 0, 0, 0xffffff, -Math.PI / 2, 0, 0);
+    B.pop();
+  }
 
   // --- 1) Okey masaları + hasır oturaklı ahşap sandalyeler + yancı tabureleri + dekor grupları ---
   const okeyDecorGroups = new Map();

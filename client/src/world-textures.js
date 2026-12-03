@@ -3,6 +3,8 @@ import * as THREE from 'three';
 // Gemini sahne dokuları (Vite statik URL analizi + saf Node uyumu için sabit dizge)
 const SCENE_ASSET_URLS = {
   parke: new URL('./assets/sahne/parke.webp', import.meta.url).href,
+  kilim_kirmizi: new URL('./assets/sahne/kilim_kirmizi.webp', import.meta.url).href,
+  kilim_lacivert: new URL('./assets/sahne/kilim_lacivert.webp', import.meta.url).href,
   masa_ahsap: new URL('./assets/sahne/masa_ahsap.webp', import.meta.url).href,
   kece_yesil: new URL('./assets/sahne/kece_yesil.webp', import.meta.url).href,
   tablo_bogaz: new URL('./assets/sahne/tablo_bogaz.webp', import.meta.url).href,
