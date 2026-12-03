@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import {
+  ARCH_APEX_Y,
+  ARCH_CENTER_Z,
+  ARCH_SPRING_Y,
   DIVIDER_HALF_T,
   DIVIDER_X,
-  DOOR_H,
   DOOR_Z_MAX,
   DOOR_Z_MIN,
   OKEY_TABLES,
@@ -560,24 +562,23 @@ export function buildKahvehane(ctx) {
       WB.box('matte', 0.01, 0.09, 0.018, face + 0.03, yy - yh / 2 - 0.045, z, C.cream);
     }
 
-    // Kapı kasası oymalı alınlık (kahvehane yüzü, kasanın üstünde): kademeli taç + oyma rozetler
-    const doorCz = (DOOR_Z_MIN + DOOR_Z_MAX) / 2;
-    const doorW = DOOR_Z_MAX - DOOR_Z_MIN;
-    const ax = face + 0.05; // -4.75 (en arka yüz -4.775: x >= -4.78)
-    WB.box('gloss', 0.05, 0.2, doorW + 0.36, ax, DOOR_H + 0.25, doorCz, C.woodDark);
-    WB.box('gloss', 0.06, 0.05, doorW + 0.44, ax + 0.005, DOOR_H + 0.375, doorCz, C.woodMed);
-    WB.box('gloss', 0.05, 0.1, doorW * 0.5, ax, DOOR_H + 0.45, doorCz, C.woodDark);
-    WB.box('gloss', 0.055, 0.04, doorW * 0.56, ax + 0.005, DOOR_H + 0.515, doorCz, C.woodMed);
-    for (const oz of [-doorW / 2 - 0.05, 0, doorW / 2 + 0.05]) {
-      const r = oz === 0 ? 0.07 : 0.05;
-      WB.add('matte', cylGeo(r, r, 0.02, 12), C.woodMed, ax + 0.03, DOOR_H + 0.25, doorCz + oz, 0, 0, Math.PI / 2);
-      WB.add('matte', cylGeo(r * 0.55, r * 0.55, 0.024, 10), C.woodDeep, ax + 0.034, DOOR_H + 0.25, doorCz + oz, 0, 0, Math.PI / 2);
+    // Kemer tacı + kilit taşı + üzengi başlıkları ve kaideleri (kahvehane yüzü)
+    const ax = face + 0.045; // -4.755 (en arka yüz x >= -4.78)
+    WB.box('gloss', 0.06, 0.24, 0.24, ax, ARCH_APEX_Y + 0.05, ARCH_CENTER_Z, C.woodMed);
+    WB.box('gloss', 0.07, 0.05, 0.30, ax + 0.005, ARCH_APEX_Y + 0.19, ARCH_CENTER_Z, C.woodDark);
+    WB.box('gloss', 0.066, 0.16, 0.15, ax + 0.005, ARCH_APEX_Y + 0.05, ARCH_CENTER_Z, C.woodDeep);
+    WB.add('metal', sphereGeo(0.026, 8, 6), C.brass, ax + 0.042, ARCH_APEX_Y + 0.05, ARCH_CENTER_Z);
+    // Spandrel köşelik rozetleri (kemer kavsi dışında, korniş altında)
+    for (const sz of [-1.48, 1.48]) {
+      WB.add('matte', cylGeo(0.065, 0.065, 0.024, 12), C.woodMed, face + 0.02, ARCH_APEX_Y - 0.18, ARCH_CENTER_Z + sz, 0, 0, Math.PI / 2);
+      WB.add('matte', cylGeo(0.036, 0.036, 0.028, 10), C.woodDeep, face + 0.024, ARCH_APEX_Y - 0.18, ARCH_CENTER_Z + sz, 0, 0, Math.PI / 2);
+      WB.add('metal', sphereGeo(0.016, 8, 6), C.brass, face + 0.04, ARCH_APEX_Y - 0.18, ARCH_CENTER_Z + sz);
     }
-    WB.add('metal', sphereGeo(0.022, 8, 6), C.brass, ax + 0.05, DOOR_H + 0.25, doorCz);
-    // kasa dikmesi başlıkları ve kaideleri
+    // Üzengi başlıkları ve dikme kaideleri
     for (const pz of [DOOR_Z_MIN - 0.05, DOOR_Z_MAX + 0.05]) {
-      WB.box('gloss', 0.04, 0.08, 0.17, face + 0.065, DOOR_H - 0.06, pz, C.woodMed);
-      WB.box('gloss', 0.04, 0.12, 0.15, face + 0.065, 0.06, pz, C.woodMed);
+      WB.box('gloss', 0.05, 0.08, 0.17, face + 0.05, ARCH_SPRING_Y - 0.04, pz, C.woodMed);
+      WB.box('gloss', 0.055, 0.03, 0.20, face + 0.053, ARCH_SPRING_Y + 0.015, pz, C.woodDark);
+      WB.box('gloss', 0.05, 0.12, 0.15, face + 0.05, 0.06, pz, C.woodMed);
     }
   }
 

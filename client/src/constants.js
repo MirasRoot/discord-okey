@@ -12,14 +12,18 @@ export const MAP_SIZE = 44;
 export const WALL_HEIGHT = 4.4;
 export const PLAYER_RADIUS = 0.42;
 
-// Kahvehane (doğu) ile oyun salonu (batı) arasındaki kapılı iç duvar — server-rs/src/world.rs ile eşleşir
+// Kahvehane (doğu) ile oyun salonu (batı) arasındaki kemerli iç duvar — server-rs/src/world.rs ile eşleşir
 export const DIVIDER_X = -5.0;
 export const DIVIDER_HALF_T = 0.2; // kalınlık 0.4 m (x -5.2..-4.8)
-export const DOOR_Z_MIN = 0.7;
-export const DOOR_Z_MAX = 2.3; // kapı genişliği 1.6 m (z 0.7..2.3)
-export const DOOR_H = 2.4; // kapı yüksekliği 2.4 m (lento y 2.4..4.4)
+export const DOOR_Z_MIN = -0.3;
+export const DOOR_Z_MAX = 3.3; // kemerli geçiş genişliği 3.6 m (z -0.3..3.3, merkez 1.5)
+export const ARCH_CENTER_Z = (DOOR_Z_MIN + DOOR_Z_MAX) / 2; // 1.5
+export const ARCH_RADIUS = (DOOR_Z_MAX - DOOR_Z_MIN) / 2; // 1.8
+export const ARCH_SPRING_Y = 2.2; // kemer üzengi yüksekliği (yarım daire buradan başlar)
+export const ARCH_APEX_Y = 4.0; // kemer tepe yüksekliği (2.2 + 1.8 = 4.0 m, tavan 4.4 m)
+export const DOOR_H = ARCH_SPRING_Y; // geriye uyum + sunucu paritesi (üzengi seviyesi 2.2 m)
 
-// İç duvarın 3 AABB parçası (kuzey parça, güney parça, kapı üstü lento) — kamera/çizim kaynağı
+// İç duvarın 3 parçası (kuzey parça, güney parça, kemer spandrel AABB) — kamera/çizim kaynağı
 export const INTERIOR_WALLS = [
   {
     minX: DIVIDER_X - DIVIDER_HALF_T,
@@ -40,10 +44,11 @@ export const INTERIOR_WALLS = [
   {
     minX: DIVIDER_X - DIVIDER_HALF_T,
     maxX: DIVIDER_X + DIVIDER_HALF_T,
-    minY: DOOR_H,
+    minY: ARCH_SPRING_Y,
     maxY: WALL_HEIGHT,
     minZ: DOOR_Z_MIN,
     maxZ: DOOR_Z_MAX,
+    isArchSpandrel: true,
   },
 ];
 
@@ -227,7 +232,7 @@ export const BOX_COLLIDERS = [
   ...OKEY_TABLES.map((t) => ({ x: t.x, z: t.z, halfW: 1.5, halfD: 1.5 })),
   { x: SEMAVER_COUNTER.x, z: SEMAVER_COUNTER.z, halfW: 2.4, halfD: 0.75 },
   ...Object.values(GAME_ZONES).map(({ x, z, halfW, halfD }) => ({ x, z, halfW, halfD })),
-  // İç duvar (kuzey ve güney parçalar; kapı z 0.7..2.3 açık)
+  // İç duvar (kuzey ve güney parçalar; kemerli geçiş z -0.3..3.3 açık)
   { x: DIVIDER_X, z: (-WALL_Z + DOOR_Z_MIN) / 2, halfW: DIVIDER_HALF_T, halfD: (DOOR_Z_MIN + WALL_Z) / 2 },
   { x: DIVIDER_X, z: (DOOR_Z_MAX + WALL_Z) / 2, halfW: DIVIDER_HALF_T, halfD: (WALL_Z - DOOR_Z_MAX) / 2 },
   // Emmi köşesi (server-rs/src/world.rs OTHER_STATIC_BOXES sonundaki 5 kutu)
