@@ -154,7 +154,7 @@ export function clampCameraXZToRoom(pos) {
 
 // Saf: kamera konumu bir sarkan tavan öğesine (vantilatör kanadı, avize, hoparlör) çarpacak kadar yakın mı
 export function isCameraNearHanging(hanging, pos, pad = 0.45, yPad = 0.25) {
-  if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
+  if (!Array.isArray(hanging) || !pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y) || !Number.isFinite(pos.z)) return false;
   for (const h of hanging) {
     const dx = pos.x - h.x;
     const dz = pos.z - h.z;

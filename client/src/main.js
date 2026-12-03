@@ -2009,7 +2009,8 @@ function updateCamera(me, dt) {
     // Omuz pivotu duvar tarafına düşüp kamera pivota kadar çekildiyse (salonda iç duvara yaslanma),
     // oyuncu merkezinden aynı açıyla dene; daha uzun mesafe veriyorsa pivotu merkeze al (kamera kafa içine çökmesin)
     const shoulderDist = desiredCamPos.distanceTo(shoulderOrigin);
-    if (shoulderDist < activeCamDist * 0.5) {
+    // Eşik yalnız gerçek çökmede tetiklenir (geniş %50 eşiği uzak duvarda bile merkez pivota atlatıp titretiyordu)
+    if (shoulderDist < Math.min(activeCamDist * 0.5, CAM_CLOSE_LIFT_START)) {
       altCamPos.set(
         camOrigin.x + Math.sin(camYaw) * horizDist,
         camOrigin.y + Math.sin(camPitch) * activeCamDist,
