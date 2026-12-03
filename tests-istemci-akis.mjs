@@ -48,6 +48,10 @@ import {
   sanitizeSettings,
 } from './client/src/settings.js';
 import {
+  ARCH_APEX_Y,
+  ARCH_CENTER_Z,
+  ARCH_RADIUS,
+  ARCH_SPRING_Y,
   ATARI_SPOT,
   BLACKJACK_SEAT_SPOTS,
   BOX_COLLIDERS,
@@ -85,7 +89,10 @@ import {
   CAM_WALL_X,
   CAM_WALL_Z,
   clampCameraXZToRoom,
-  constrainCameraToRoom, isCameraNearHanging } from './client/src/kamera-kisit.js';
+  constrainCameraToRoom,
+  isCameraNearHanging,
+  stepStandingCamera,
+} from './client/src/kamera-kisit.js';
 import { createRemoteInterp } from './client/src/interp.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
@@ -2045,17 +2052,22 @@ test('Mekân 4: constants.js ve server-rs/src/world.rs harita/duvar/koltuk/kutu 
   approx(SPAWN_ZONE.maxZ, numConst('SPAWN_Z_MAX'), 'SPAWN_ZONE.maxZ');
   approx(SPAWN_ZONE.ry, Math.PI, 'SPAWN_ZONE.ry');
 
-  // 3) İç duvar ve kapı sabitleri + INTERIOR_WALLS (3 AABB)
+  // 3) İç duvar ve kemerli geçiş sabitleri + INTERIOR_WALLS (3 parça)
   approx(DIVIDER_X, numConst('DIVIDER_X'), 'DIVIDER_X');
   approx(DIVIDER_HALF_T, numConst('DIVIDER_HALF_T'), 'DIVIDER_HALF_T');
   approx(DOOR_Z_MIN, numConst('DOOR_Z_MIN'), 'DOOR_Z_MIN');
   approx(DOOR_Z_MAX, numConst('DOOR_Z_MAX'), 'DOOR_Z_MAX');
   approx(DOOR_H, numConst('DOOR_H'), 'DOOR_H');
+  approx(ARCH_SPRING_Y, numConst('ARCH_SPRING_Y'), 'ARCH_SPRING_Y');
+  approx(ARCH_APEX_Y, numConst('ARCH_APEX_Y'), 'ARCH_APEX_Y');
+  approx(ARCH_CENTER_Z, (DOOR_Z_MIN + DOOR_Z_MAX) / 2, 'ARCH_CENTER_Z');
+  approx(ARCH_RADIUS, (DOOR_Z_MAX - DOOR_Z_MIN) / 2, 'ARCH_RADIUS');
   assert.equal(INTERIOR_WALLS.length, 3);
   assert.strictEqual(WALLS_INTERIOR_WALLS, INTERIOR_WALLS);
   approx(INTERIOR_WALLS[0].maxZ, DOOR_Z_MIN, 'INTERIOR_WALLS[0].maxZ');
   approx(INTERIOR_WALLS[1].minZ, DOOR_Z_MAX, 'INTERIOR_WALLS[1].minZ');
-  approx(INTERIOR_WALLS[2].minY, DOOR_H, 'INTERIOR_WALLS[2].minY');
+  approx(INTERIOR_WALLS[2].minY, ARCH_SPRING_Y, 'INTERIOR_WALLS[2].minY');
+  assert.equal(INTERIOR_WALLS[2].isArchSpandrel, true);
 
   // 4) Okey masaları (TABLE_DEFS)
   const tableBlock = worldRs.match(/const\s+TABLE_DEFS:\s*\[TableDef;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/);
@@ -2157,13 +2169,13 @@ test('Mekân 4: crossesDivider istemci-sunucu örnek segment tablosuyla eşleşi
     [-6.0, 5.0, -4.0, 5.0, true],
     [-4.0, 1.5, -6.0, 1.5, false],
     [-6.0, 1.5, -4.0, 1.5, false],
-    [-4.0, 0.7, -6.0, 0.7, false],
-    [-4.0, 2.3, -6.0, 2.3, false],
-    [-4.0, 0.69, -6.0, 0.69, true],
-    [-4.0, 2.31, -6.0, 2.31, true],
+    [-4.0, -0.3, -6.0, -0.3, false],
+    [-4.0, 3.3, -6.0, 3.3, false],
+    [-4.0, -0.31, -6.0, -0.31, true],
+    [-4.0, 3.31, -6.0, 3.31, true],
     [-4.0, 0.0, -6.0, 3.0, false],
-    [-4.0, -1.0, -6.0, 2.0, true],
-    [-4.0, 1.0, -6.0, 4.0, true],
+    [-4.0, -2.0, -6.0, 1.0, true],
+    [-4.0, 2.0, -6.0, 5.0, true],
     [-3.0, -3.0, -4.0, 5.0, false],
     [-7.0, -3.0, -6.0, 5.0, false],
     [-4.38, -3.0, -5.0, -3.0, true],
@@ -2448,36 +2460,181 @@ test('Mekân 4 kamera: kapı açıklığından bakan ışın kesilmez, kapı kas
   assert.equal(hitDoorBack, false);
   assert.deepEqual(posDoorBack, { x: -2.5, y: 2.0, z: 1.5 });
 
-  // Kapı kasasının şişirilmiş bölgesine (z = 0.85 < DOOR_Z_MIN + 0.25 = 0.95) çarpan ışın
-  const posJamb = { x: -8.0, y: 1.6, z: 0.85 };
-  const hitJamb = constrainCameraToRoom({ x: -3.0, y: 1.6, z: 0.85 }, posJamb);
-  assert.equal(hitJamb, true);
-  assert.ok(posJamb.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+  // Kemer dikmesinin şişirilmiş bölgesine (z = -0.15 < DOOR_Z_MIN + 0.25 = -0.05 ve z = 3.15 > DOOR_Z_MAX - 0.25 = 3.05) çarpan ışınlar
+  const posJambNorth = { x: -8.0, y: 1.6, z: -0.15 };
+  const hitJambNorth = constrainCameraToRoom({ x: -3.0, y: 1.6, z: -0.15 }, posJambNorth);
+  assert.equal(hitJambNorth, true);
+  assert.ok(posJambNorth.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+
+  const posJambSouth = { x: -8.0, y: 1.6, z: 3.15 };
+  const hitJambSouth = constrainCameraToRoom({ x: -3.0, y: 1.6, z: 3.15 }, posJambSouth);
+  assert.equal(hitJambSouth, true);
+  assert.ok(posJambSouth.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
 });
 
-test('Mekân 4 kamera: lento altından geçen ışın kesilmez, lento üstünden/içinden geçen kesilir', () => {
-  // Lento altı (y <= 2.10 < DOOR_H - 0.25 = 2.15): kesilmez
+test('Mekân 4 kamera: kemer tepesinden (y≈3.75) çarpışmasız geçer, spandrel kenar/üstünde kesilir', () => {
+  // Üzengi altı (y = 2.1): kesilmez
   const posUnder = { x: -6.5, y: 2.1, z: 1.5 };
-  const hitUnder = constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posUnder);
-  assert.equal(hitUnder, false);
-  assert.deepEqual(posUnder, { x: -6.5, y: 2.1, z: 1.5 });
+  assert.equal(constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posUnder), false);
 
-  // Lento üstü/hizası (y = 2.6 > DOOR_H = 2.4): kesilir ve içe çekilir
-  const posOver = { x: -8.0, y: 2.6, z: 1.5 };
-  const hitOver = constrainCameraToRoom({ x: -3.0, y: 2.6, z: 1.5 }, posOver);
-  assert.equal(hitOver, true);
-  assert.ok(Math.abs(posOver.x - -4.45) < 1e-9, `beklenen x=-4.45, gelen=${posOver.x}`);
+  // Kemer tepesi yakını (z = 1.5, y = 3.70 < ARCH_APEX_Y - 0.25 = 3.75): çarpışmasız geçer
+  const posArchApex = { x: -8.0, y: 3.7, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.7, z: 1.5 }, posArchApex), false);
+  assert.deepEqual(posArchApex, { x: -8.0, y: 3.7, z: 1.5 });
 
-  // Kapıdan çapraz yükselip lentonun şişirilmiş alt yüzüne (y = 2.15) çarpan ışın
-  const posDiag = { x: -6.0, y: 2.6, z: 1.5 };
-  const hitDiag = constrainCameraToRoom({ x: -4.0, y: 1.6, z: 1.5 }, posDiag);
+  // Kemer tepesinden çapraz yükselen ışın (spandrel altından 3.70 ile geçer): kesilmez
+  const posArchDiagClear = { x: -6.5, y: 3.7, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posArchDiagClear), false);
+
+  // Kemer tepesi üstü (z = 1.5, y = 3.85 > 3.75): spandrele çarpar ve içe çekilir
+  const posOverApex = { x: -8.0, y: 3.85, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.85, z: 1.5 }, posOverApex), true);
+  assert.ok(Math.abs(posOverApex.x - -4.45) < 1e-9, `beklenen x=-4.45, gelen=${posOverApex.x}`);
+
+  // Spandrel kenarı: z = 0.2'de şişirilmiş kemer sınırı y = 2.2 + sqrt(1.55^2 - 1.3^2) ≈ 3.044
+  const posShoulderClear = { x: -8.0, y: 2.9, z: 0.2 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 2.9, z: 0.2 }, posShoulderClear), false);
+
+  const posShoulderHitN = { x: -8.0, y: 3.2, z: 0.2 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.2, z: 0.2 }, posShoulderHitN), true);
+  assert.ok(posShoulderHitN.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+
+  const posShoulderHitS = { x: -8.0, y: 3.2, z: 2.8 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.2, z: 2.8 }, posShoulderHitS), true);
+  assert.ok(posShoulderHitS.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+
+  // Kemer merkezinden çapraz yükselip kemer kavsine (y=3.75) çarpan ışın
+  const posDiagHit = { x: -5.6, y: 4.2, z: 1.5 };
+  const hitDiag = constrainCameraToRoom({ x: -4.0, y: 1.6, z: 1.5 }, posDiagHit);
   assert.equal(hitDiag, true);
-  assert.ok(posDiag.y < DOOR_H - CAM_WALL_PAD, `lento altı korunmalı: y=${posDiag.y}`);
-  assert.ok(Math.abs(posDiag.y - 2.13) < 1e-9, `beklenen y=2.13, gelen=${posDiag.y}`);
+  assert.ok(posDiagHit.y < ARCH_APEX_Y - CAM_WALL_PAD, `kemer kavsi altı korunmalı: y=${posDiagHit.y}`);
 
-  // Yakın mesafe baş üstü yükselme sınırı lentonun şişirilmiş alt yüzünün altında ve kafa tepesinin üstünde
+  // Yakın mesafe baş üstü yükselme sınırı üzengi alt yüzünün altında ve kafa tepesinin üstünde
   assert.ok(CAM_LINTEL_MAX_Y < DOOR_H - CAM_WALL_PAD);
   assert.ok(CAM_LINTEL_MAX_Y > 1.79);
+});
+
+test('Mekân 4 kamera: origin pad içindeyken t=0 kilidi oluşmaz, gerçek duvar çekirdeği korunur', () => {
+  // 1) Duvar pad'i içinde başlayıp açık alana çıkan ışın kilitlenmez
+  const posEscape = { x: -2.0, y: 1.6, z: -2.0 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 1.6, z: -2.0 }, posEscape), false);
+  assert.equal(posEscape.x, -2.0);
+
+  // 2) Kapı dikmesi pad köşesinden kemer açıklığına çapraz geçen ışın kilitlenmez
+  const posCornerDoor = { x: -6.0, y: 1.6, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 1.6, z: -0.06 }, posCornerDoor), false);
+  assert.deepEqual(posCornerDoor, { x: -6.0, y: 1.6, z: 1.5 });
+
+  // 3) Pad içinden gerçek duvar çekirdeğine yönelen ışın duvarı aşmaz
+  const posIntoWall = { x: -8.0, y: 1.6, z: -2.0 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 1.6, z: -2.0 }, posIntoWall), true);
+  assert.ok(posIntoWall.x > DIVIDER_X + DIVIDER_HALF_T, `gerçek duvar korunmalı: x=${posIntoWall.x}`);
+
+  // 4) Spandrel pad içinde başlayıp dışarı veya açıklığa yönelen ışın kilitlenmez
+  const posSpandrelOut = { x: -2.0, y: 3.9, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 3.9, z: 1.5 }, posSpandrelOut), false);
+  assert.equal(posSpandrelOut.x, -2.0);
+});
+
+test('Mekân 4 kamera: kemerli geçişten yürüyen oyuncuda ardışık karelerde kamera sıçraması yok', () => {
+  const dt = 1 / 60;
+  function runWalkthrough(fn, frames, maxAllowedCamDelta, maxAllowedTgtDelta, label) {
+    const p0 = fn(0);
+    const state = {
+      cameraPos: {
+        x: p0.me.x + Math.sin(p0.yaw) * Math.cos(p0.pitch) * p0.dist,
+        y: 1.6 + Math.sin(p0.pitch) * p0.dist,
+        z: p0.me.z + Math.cos(p0.yaw) * Math.cos(p0.pitch) * p0.dist,
+      },
+      camTarget: { x: p0.me.x, y: 1.6, z: p0.me.z },
+      activeCamDist: p0.dist,
+      shoulderScale: 1,
+    };
+    for (let k = 0; k < 30; k++) {
+      const s = fn(0);
+      stepStandingCamera(state, s.me, s.yaw, s.pitch, s.dist, dt);
+    }
+    let maxCamDelta = 0;
+    let maxTgtDelta = 0;
+    for (let i = 1; i <= frames; i++) {
+      const prevCam = { ...state.cameraPos };
+      const prevTgt = { ...state.camTarget };
+      const s = fn(i * dt);
+      stepStandingCamera(state, s.me, s.yaw, s.pitch, s.dist, dt);
+      const camDelta = Math.hypot(
+        state.cameraPos.x - prevCam.x,
+        state.cameraPos.y - prevCam.y,
+        state.cameraPos.z - prevCam.z
+      );
+      const tgtDelta = Math.hypot(
+        state.camTarget.x - prevTgt.x,
+        state.camTarget.y - prevTgt.y,
+        state.camTarget.z - prevTgt.z
+      );
+      if (camDelta > maxCamDelta) maxCamDelta = camDelta;
+      if (tgtDelta > maxTgtDelta) maxTgtDelta = tgtDelta;
+
+      // Oda ve katı iç duvar çekirdeği sınırları hiç ihlal edilmemeli
+      assert.ok(
+        Math.abs(state.cameraPos.x) <= CAM_WALL_X + 1e-9 &&
+          Math.abs(state.cameraPos.z) <= CAM_WALL_Z + 1e-9 &&
+          state.cameraPos.y <= CAM_CEILING_Y + 1e-9,
+        `${label} kare ${i} oda sınırı aşıldı: ${JSON.stringify(state.cameraPos)}`
+      );
+      const inSolidDivider =
+        state.cameraPos.x >= DIVIDER_X - DIVIDER_HALF_T &&
+        state.cameraPos.x <= DIVIDER_X + DIVIDER_HALF_T &&
+        (state.cameraPos.z <= DOOR_Z_MIN ||
+          state.cameraPos.z >= DOOR_Z_MAX ||
+          (state.cameraPos.y >= ARCH_SPRING_Y &&
+            Math.hypot(state.cameraPos.z - ARCH_CENTER_Z, state.cameraPos.y - ARCH_SPRING_Y) >= ARCH_RADIUS));
+      assert.equal(inSolidDivider, false, `${label} kare ${i} katı iç duvara girdi`);
+    }
+    assert.ok(
+      maxCamDelta <= maxAllowedCamDelta,
+      `${label} max kamera kare deltası aşıldı: ${maxCamDelta.toFixed(4)} > ${maxAllowedCamDelta}`
+    );
+    assert.ok(
+      maxTgtDelta <= maxAllowedTgtDelta,
+      `${label} max hedef kare deltası aşıldı: ${maxTgtDelta.toFixed(4)} > ${maxAllowedTgtDelta}`
+    );
+  }
+
+  runWalkthrough(
+    (t) => ({ me: { x: 2 - t * 6.8, z: 1.5 }, yaw: Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.45,
+    0.25,
+    'merkez K->S'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: -12 + t * 6.8, z: 1.5 }, yaw: -Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.45,
+    0.25,
+    'merkez S->K'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: 2 - t * 6.8, z: 0.25 }, yaw: Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.75,
+    0.25,
+    'kuzey kenar z=0.25'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: 2 - t * 6.8, z: 2.75 }, yaw: Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.45,
+    0.25,
+    'güney kenar z=2.75'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: -1 - t * 5.0, z: 0.2 + t * 1.2 }, yaw: Math.PI / 2 - 0.23, pitch: 0.48, dist: 8.4 }),
+    140,
+    0.45,
+    0.25,
+    'çapraz geçiş'
+  );
 });
 
 test('Mekân 4 kamera: tavan düzlemi, dış duvarlar ve en küçük t seçimi doğru çalışır', () => {

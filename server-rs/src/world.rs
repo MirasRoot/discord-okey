@@ -36,10 +36,14 @@ const SPAWN_Z_MIN: f64 = 2.5; // doğma alanı Z ∈ [2.5, 4.0], kuzeye bakış 
 const SPAWN_Z_MAX: f64 = 4.0;
 const DIVIDER_X: f64 = -5.0; // kahvehane / oyun salonu iç duvar merkezi (constants.js DIVIDER_X)
 const DIVIDER_HALF_T: f64 = 0.2; // iç duvar yarı kalınlığı (0.4 m, x -5.2..-4.8)
-const DOOR_Z_MIN: f64 = 0.7; // iç duvar kapı açıklığı Z alt sınırı
-const DOOR_Z_MAX: f64 = 2.3; // iç duvar kapı açıklığı Z üst sınırı
+const DOOR_Z_MIN: f64 = -0.3; // iç duvar kemerli geçiş açıklığı Z alt sınırı
+const DOOR_Z_MAX: f64 = 3.3; // iç duvar kemerli geçiş açıklığı Z üst sınırı (3.6 m, merkez z=1.5)
 #[allow(dead_code)]
-const DOOR_H: f64 = 2.4; // kapı yüksekliği (constants.js DOOR_H ile parite)
+const ARCH_SPRING_Y: f64 = 2.2; // kemer üzengi yüksekliği (constants.js ARCH_SPRING_Y ile parite)
+#[allow(dead_code)]
+const ARCH_APEX_Y: f64 = 4.0; // kemer tepe yüksekliği (constants.js ARCH_APEX_Y ile parite)
+#[allow(dead_code)]
+const DOOR_H: f64 = 2.2; // kemer üzengi yüksekliği (constants.js DOOR_H ile parite)
 pub const TICK_MS: u64 = 40; // 1000 / 25 = 25 Hz
 pub const MAX_MSG_BYTES: usize = 1024;
 pub const MAX_MSG_PER_SEC: usize = 30;
@@ -278,8 +282,8 @@ const OTHER_STATIC_BOXES: [StaticBox; 12] = [
     sbox(-12.5, 7.0, 1.15, 1.15),   // poker yuvası (oyun salonu)
     sbox(-19.0, 1.5, 0.8, 1.3),     // blackjack yuvası (oyun salonu)
     sbox(-18.3, -7.5, 0.8, 1.4),    // rulet yuvası (oyun salonu)
-    sbox(-5.0, -5.65, 0.2, 6.35),   // iç duvar kuzey parçası (z -12.0..0.7)
-    sbox(-5.0, 7.15, 0.2, 4.85),    // iç duvar güney parçası (z 2.3..12.0)
+    sbox(-5.0, -6.15, 0.2, 5.85),   // iç duvar kuzey parçası (z -12.0..-0.3)
+    sbox(-5.0, 7.65, 0.2, 4.35),    // iç duvar güney parçası (z 3.3..12.0)
     sbox(16.5, -10.2, 0.45, 0.45),  // Emmi köşesi yuvarlak masalar (sedir önü)
     sbox(18.8, -10.2, 0.45, 0.45),
     sbox(19.5, -6.6, 0.4, 0.7),     // Emmi köşesi siyah cam masa
@@ -9002,10 +9006,10 @@ mod tests {
         let (attacker, _rxa) = join_plain(&mut world, "Vuran", t);
         let (victim, _rxv) = join_plain(&mut world, "Hedef", t);
 
-        // 1) İç duvar güney parçası (OTHER_STATIC_BOXES[6]: x=-5.0, z=7.15, half_w=0.2, half_d=4.85 -> KD köşe (-4.8, 2.3))
+        // 1) İç duvar güney parçası (OTHER_STATIC_BOXES[6]: x=-5.0, z=7.65, half_w=0.2, half_d=4.35 -> KD köşe (-4.8, 3.3))
         // kuzeydoğu yuvarlatılmış köşesinden batı-güneybatı yönüne itme -> tünel geçişi olmamalı
-        place(&mut world, &attacker, -3.54, 1.72);
-        place(&mut world, &victim, -4.50, 2.00);
+        place(&mut world, &attacker, -3.54, 2.72);
+        place(&mut world, &victim, -4.50, 3.00);
         assert!(world.handle_punch(&attacker, &victim, t).is_some());
         let (x1, z1) = (world.players[&victim].x, world.players[&victim].z);
         assert_outside_all_boxes_and_in_bounds(&world, x1, z1, "iç duvar köşe itmesi");
@@ -9032,10 +9036,10 @@ mod tests {
         );
 
         // 3) Köşe bölgesinden kutudan uzağa (kuzeydoğuya) itme -> tam itme mesafesi korunur
-        let (x3, z3) = resolve_punch_push(&world.tables, -4.50, 2.00, -3.60, 0.80);
+        let (x3, z3) = resolve_punch_push(&world.tables, -4.50, 3.00, -3.60, 1.80);
         assert_outside_all_boxes_and_in_bounds(&world, x3, z3, "köşeden dışa itme");
         assert!((x3 - (-3.60)).abs() < 1e-9);
-        assert!((z3 - 0.80).abs() < 1e-9);
+        assert!((z3 - 1.80).abs() < 1e-9);
 
         // 4) Harita sınırını aşan çapraz itmede hedef kırpması kesişimden sonra yapılır:
         // (sx+2.90, -10.5) -> (sx+2.70, -12.5) ışını semaver doğu yüzü x=sx+2.82'ye z=-11.3'te çarpar
@@ -9201,13 +9205,13 @@ mod tests {
             (-6.0, 5.0, -4.0, 5.0, true),     // güney duvarından batı->doğu dik geçiş
             (-4.0, 1.5, -6.0, 1.5, false),    // kapı ortasından doğu->batı
             (-6.0, 1.5, -4.0, 1.5, false),    // kapı ortasından batı->doğu
-            (-4.0, 0.7, -6.0, 0.7, false),    // kapı kuzey sınırı (DOOR_Z_MIN)
-            (-4.0, 2.3, -6.0, 2.3, false),    // kapı güney sınırı (DOOR_Z_MAX)
-            (-4.0, 0.69, -6.0, 0.69, true),   // kapı kuzey sınırının hemen dışı
-            (-4.0, 2.31, -6.0, 2.31, true),   // kapı güney sınırının hemen dışı
+            (-4.0, -0.3, -6.0, -0.3, false),  // kapı kuzey sınırı (DOOR_Z_MIN)
+            (-4.0, 3.3, -6.0, 3.3, false),    // kapı güney sınırı (DOOR_Z_MAX)
+            (-4.0, -0.31, -6.0, -0.31, true), // kapı kuzey sınırının hemen dışı
+            (-4.0, 3.31, -6.0, 3.31, true),   // kapı güney sınırının hemen dışı
             (-4.0, 0.0, -6.0, 3.0, false),    // çapraz segment, x=-5'te z=1.5 (kapıdan geçer)
-            (-4.0, -1.0, -6.0, 2.0, true),    // çapraz segment, x=-5'te z=0.5 (kuzey duvar)
-            (-4.0, 1.0, -6.0, 4.0, true),     // çapraz segment, x=-5'te z=2.5 (güney duvar)
+            (-4.0, -2.0, -6.0, 1.0, true),    // çapraz segment, x=-5'te z=-0.5 (kuzey duvar)
+            (-4.0, 2.0, -6.0, 5.0, true),     // çapraz segment, x=-5'te z=3.5 (güney duvar)
             (-3.0, -3.0, -4.0, 5.0, false),   // her iki uç doğuda (kahvehane)
             (-7.0, -3.0, -6.0, 5.0, false),   // her iki uç batıda (oyun salonu)
             (-4.38, -3.0, -5.0, -3.0, true),  // doğudan duvar orta düzlemine (kapı dışı)
@@ -9241,7 +9245,7 @@ mod tests {
         let west_face = DIVIDER_X - DIVIDER_HALF_T - PLAYER_RADIUS; // -5.62
 
         // 1) Tek paketle (dt=0.25, max_dist=2.85 > 1.24 duvar kalınlığı) kapı dışında hiçbir z'den aşılamaz
-        for z in [-10.0, -5.0, 0.0, 0.6, 2.4, 5.0, 10.0] {
+        for z in [-10.0, -5.0, -1.0, -0.4, 3.4, 4.0, 5.0, 10.0] {
             // Doğu -> batı
             place(&mut world, &pid, east_face, z);
             t += Duration::from_millis(250);
@@ -9359,11 +9363,11 @@ mod tests {
         let mut t = Instant::now();
         let (pid, _rx) = join_plain(&mut world, "KoseGezgin", t);
 
-        // Kuzey kasa köşesine (z=0.7, genişletilmiş z=1.12) ve güney kasa köşesine (z=2.3, genişletilmiş z=1.88)
+        // Kuzey kasa köşesine (z=-0.3, genişletilmiş z=0.12) ve güney kasa köşesine (z=3.3, genişletilmiş z=2.88)
         // 4 cm sürtünerek ileri-geri geçiş: her adımda kutu dışı, tek yönlü akıcı ilerleme, sıkışma/sıçrama yok
         for (start_z, target_z, label) in [
-            (1.12, 1.08, "kuzey kasa köşesi"),
-            (1.88, 1.92, "güney kasa köşesi"),
+            (0.12, 0.08, "kuzey kasa köşesi"),
+            (2.88, 2.92, "güney kasa köşesi"),
         ] {
             place(&mut world, &pid, -4.2, start_z);
             for _ in 0..14 {

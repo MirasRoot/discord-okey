@@ -25,6 +25,7 @@ import {
   CAM_LINTEL_MAX_Y,
   clampCameraXZToRoom,
   constrainCameraToRoom,
+  stepStandingCamera,
 } from './kamera-kisit.js';
 import { createEfektler } from './efektler.js';
 import { createIkram } from './ikram.js';
@@ -455,9 +456,12 @@ let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
 const camTarget = new THREE.Vector3(OKEY_TABLE.x, 1.1, OKEY_TABLE.z);
-const camOrigin = new THREE.Vector3();
-const shoulderOrigin = new THREE.Vector3();
-const altCamPos = new THREE.Vector3();
+const standingCamState = {
+  cameraPos: { x: 0, y: 0, z: 0 },
+  camTarget: { x: 0, y: 0, z: 0 },
+  activeCamDist: 8.4,
+  shoulderScale: 1,
+};
 const desiredLookAt = new THREE.Vector3();
 const desiredCamPos = new THREE.Vector3();
 const seatedCamPos = new THREE.Vector3();
@@ -2033,6 +2037,10 @@ function updateCamera(me, dt) {
     seatZoomKey = '';
   }
 
+  if (!me || me.salon !== null || me.seat !== null || me.yanci !== null || okeyUI.isSpectating()) {
+    standingCamState.shoulderScale = 1;
+  }
+
   if (!me) {
     // Giriş ekranı arkasında yavaş dönen manzara kamerası
     camYaw += dt * 0.12;
@@ -2179,79 +2187,24 @@ function updateCamera(me, dt) {
     camera.position.lerp(desiredCamPos, damp);
     constrainCameraToRoom(camTarget, camera.position);
   } else {
-    // Ayakta yürürken sağ omuz üstü takip kamerası (crosshair kendi kafanın üstüne düşmez)
-    const rightX = Math.cos(camYaw);
-    const rightZ = -Math.sin(camYaw);
-    const shoulderY = 1.35 + CAM_SHOULDER_UP;
-    camOrigin.set(me.x, shoulderY, me.z);
-    desiredLookAt.set(
-      me.x + rightX * CAM_SHOULDER_RIGHT,
-      shoulderY,
-      me.z + rightZ * CAM_SHOULDER_RIGHT
-    );
-    constrainCameraToRoom(camOrigin, desiredLookAt);
-    clampCameraXZToRoom(desiredLookAt);
-    shoulderOrigin.copy(desiredLookAt);
-    activeCamDist += (camDistance - activeCamDist) * damp;
-
-    const horizDist = Math.cos(camPitch) * activeCamDist;
-    desiredCamPos.set(
-      shoulderOrigin.x + Math.sin(camYaw) * horizDist,
-      shoulderOrigin.y + Math.sin(camPitch) * activeCamDist,
-      shoulderOrigin.z + Math.cos(camYaw) * horizDist
-    );
-    // Kamera çarpışması: dış/iç duvarların gerisine veya tavanın üstüne geçmez, hedefe doğru yaklaşır
-    constrainCameraToRoom(shoulderOrigin, desiredCamPos);
-    // Omuz pivotu duvar tarafına düşüp kamera pivota kadar çekildiyse (salonda iç duvara yaslanma),
-    // oyuncu merkezinden aynı açıyla dene; daha uzun mesafe veriyorsa pivotu merkeze al (kamera kafa içine çökmesin)
-    const shoulderDist = desiredCamPos.distanceTo(shoulderOrigin);
-    // Eşik yalnız gerçek çökmede tetiklenir (geniş %50 eşiği uzak duvarda bile merkez pivota atlatıp titretiyordu)
-    if (shoulderDist < Math.min(activeCamDist * 0.5, CAM_CLOSE_LIFT_START)) {
-      altCamPos.set(
-        camOrigin.x + Math.sin(camYaw) * horizDist,
-        camOrigin.y + Math.sin(camPitch) * activeCamDist,
-        camOrigin.z + Math.cos(camYaw) * horizDist
-      );
-      constrainCameraToRoom(camOrigin, altCamPos);
-      if (altCamPos.distanceTo(camOrigin) > shoulderDist + 0.3) {
-        desiredCamPos.copy(altCamPos);
-        shoulderOrigin.copy(camOrigin);
-        desiredLookAt.copy(camOrigin);
-      }
-    }
-
-    // Duvara/kapı kasasına yaslanınca kamera kafa içine girmesin: yakın mesafede baş üstüne çıkar (lento altına kısıtlı)
-    const constrainedHoriz = Math.hypot(desiredCamPos.x - me.x, desiredCamPos.z - me.z);
-    if (constrainedHoriz < CAM_CLOSE_LIFT_START) {
-      const rawT = clamp(
-        (CAM_CLOSE_LIFT_START - constrainedHoriz) / (CAM_CLOSE_LIFT_START - CAM_CLOSE_LIFT_FULL),
-        0,
-        1
-      );
-      const liftT = rawT * rawT * (3 - 2 * rawT);
-      if (desiredCamPos.y < STAND_CLOSE_MIN_Y) {
-        desiredCamPos.y += (STAND_CLOSE_MIN_Y - desiredCamPos.y) * liftT;
-      }
-      // Yakın mesafede bakış yönü (camYaw, camPitch) korunur
-      const cosP = Math.cos(camPitch);
-      const lookAhead = 4.0;
-      const fwdLookX = desiredCamPos.x - Math.sin(camYaw) * cosP * lookAhead;
-      const fwdLookY = desiredCamPos.y - Math.sin(camPitch) * lookAhead;
-      const fwdLookZ = desiredCamPos.z - Math.cos(camYaw) * cosP * lookAhead;
-      desiredLookAt.x += (fwdLookX - desiredLookAt.x) * liftT;
-      desiredLookAt.y += (fwdLookY - desiredLookAt.y) * liftT;
-      desiredLookAt.z += (fwdLookZ - desiredLookAt.z) * liftT;
-    }
-
-    camTarget.lerp(desiredLookAt, damp);
-    camera.position.lerp(desiredCamPos, damp);
-    // Lerp sonrası gerçek kamera konumuna aynı kısıt: içe çekme anlık, uzaklaşma lerp
-    constrainCameraToRoom(shoulderOrigin, camera.position);
-    clampCameraXZToRoom(camera.position);
-
-    if (Math.hypot(camera.position.x - me.x, camera.position.z - me.z) < CAM_CLOSE_LIFT_FULL) {
-      if (camera.position.y < STAND_CLOSE_MIN_Y) camera.position.y = STAND_CLOSE_MIN_Y;
-    }
+    // Ayakta yürürken sağ omuz üstü takip kamerası (sürekli omuz ölçeği + yumuşak içe çekme: kamera-kisit.js)
+    standingCamState.cameraPos.x = camera.position.x;
+    standingCamState.cameraPos.y = camera.position.y;
+    standingCamState.cameraPos.z = camera.position.z;
+    standingCamState.camTarget.x = camTarget.x;
+    standingCamState.camTarget.y = camTarget.y;
+    standingCamState.camTarget.z = camTarget.z;
+    standingCamState.activeCamDist = activeCamDist;
+    stepStandingCamera(standingCamState, me, camYaw, camPitch, camDistance, dt, {
+      shoulderRight: CAM_SHOULDER_RIGHT,
+      shoulderY: 1.35 + CAM_SHOULDER_UP,
+      closeMinY: STAND_CLOSE_MIN_Y,
+      closeLiftStart: CAM_CLOSE_LIFT_START,
+      closeLiftFull: CAM_CLOSE_LIFT_FULL,
+    });
+    camera.position.set(standingCamState.cameraPos.x, standingCamState.cameraPos.y, standingCamState.cameraPos.z);
+    camTarget.set(standingCamState.camTarget.x, standingCamState.camTarget.y, standingCamState.camTarget.z);
+    activeCamDist = standingCamState.activeCamDist;
   }
 
   if (Math.abs(camera.fov - targetFov) > 0.02) {
