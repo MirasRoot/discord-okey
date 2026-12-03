@@ -21,7 +21,7 @@ import {
   WALL_Z,
 } from './constants.js';
 import { crossesDivider } from './walls.js';
-import { StaticBatch } from './world-batch.js';
+import { StaticBatch, boxGeo } from './world-batch.js';
 import { buildEmmi } from './world-emmi.js';
 import { buildKahvehane } from './world-kahvehane.js';
 import { C, createWorldMaterials } from './world-materials.js';
