@@ -21,22 +21,29 @@ import {
 import { arkaUV, FIS_STILI, fisUV, getKartAtlasi, kartUV } from './blackjack-kart.js';
 
 export const KECE_Y = 0.855;
-export const KART_W = 0.072;
-export const KART_H = 0.1;
-export const FIS_R = 0.02;
-export const FIS_H = 0.005;
-export const HALKA_R = 0.86; // bahis halkası merkezlerinin yarıçapı
-export const KART_R = 0.64; // oyuncu kartlarının yarıçapı
-export const SIGORTA_R = 0.5;
+export const KART_W = 0.118;
+export const KART_H = 0.165;
+export const FIS_R = 0.032;
+export const FIS_H = 0.007;
+export const HALKA_R = 0.96; // bahis halkası merkezlerinin yarıçapı
+export const KART_R = 0.77; // oyuncu kartlarının başlangıç yarıçapı
+export const SIGORTA_R = 0.61;
 export const KOLTUK_YAYI = (120 * Math.PI) / 180;
 
-export const KRUPIYE_KART_X = -0.36;
-const KRUPIYE_KART_Z0 = -0.12;
-const KRUPIYE_KART_ADIM = 0.05;
-export const AYAKKABI_POS = { x: -0.2, y: 0, z: -0.55 };
-const AYAKKABI_AGZI = { x: -0.295, y: 0.055, z: -0.55 };
-const ISKARTA_POS = { x: -0.2, y: 0.03, z: 0.55 };
-const RAF_POS = { x: -0.16, y: 0, z: 0 };
+export const KRUPIYE_KART_X = -0.35;
+const KRUPIYE_KART_Z0 = -0.18;
+const KRUPIYE_KART_ADIM = 0.122;
+const MAX_EL_KART = 22;
+export const AYAKKABI_POS = { x: -0.2, y: 0, z: 0.76 };
+const AYAKKABI_YAW = -0.45;
+const AYAKKABI_AGZI = {
+  x: AYAKKABI_POS.x - 0.1 * Math.cos(AYAKKABI_YAW),
+  y: 0.05,
+  z: AYAKKABI_POS.z + 0.1 * Math.sin(AYAKKABI_YAW),
+};
+const ISKARTA_POS = { x: -0.2, y: 0.024, z: -0.76 };
+const ISKARTA_YAW = 0.45;
+const RAF_POS = { x: -0.17, y: 0, z: 0 };
 const RAF_UST = 0.016;
 const RAF_YIGIN_Z = [-0.21, -0.07, 0.07, 0.21];
 const RAF_YIGIN_ADET = 10;
@@ -85,26 +92,58 @@ export function koltukNoktasi(i, r, yanal = 0, koltukSayisi = KOLTUK_SAYISI) {
 
 function elYanal(h, nEller) {
   if (nEller <= 1) return 0;
-  return h === 0 ? 0.06 : -0.06;
+  return h === 0 ? -0.09 : 0.09;
 }
 
 export function oyuncuKartKonumu(i, h, nEller, j, koltukSayisi = KOLTUK_SAYISI) {
-  const p = koltukNoktasi(i, KART_R + j * 0.008, elYanal(h, nEller) - 0.012 + j * 0.024, koltukSayisi);
-  return { x: p.x, y: 0.0005 + j * 0.0007, z: p.z, yaw: p.yaw };
+  const split = nEller > 1;
+  const baseYanal = elYanal(h, nEller) + (split ? 0 : -0.02);
+  const stepYanal = split ? 0.026 : 0.036;
+  const stepUp = split ? 0.018 : 0.024;
+  const p = koltukNoktasi(i, KART_R - j * stepUp, baseYanal + j * stepYanal, koltukSayisi);
+  return { x: p.x, y: 0.0018 + j * 0.0012, z: p.z, yaw: p.yaw };
 }
 
 export function krupiyeKartKonumu(j) {
   return {
     x: KRUPIYE_KART_X,
-    y: 0.0005 + j * 0.0007,
+    y: 0.0018 + j * 0.0012,
     z: KRUPIYE_KART_Z0 + j * KRUPIYE_KART_ADIM,
-    yaw: Math.PI / 2,
+    yaw: -Math.PI / 2,
   };
 }
 
 function bahisYiginKonumu(i, h, nEller, koltukSayisi) {
-  const p = koltukNoktasi(i, HALKA_R, nEller > 1 ? (h === 0 ? 0.045 : -0.045) : 0, koltukSayisi);
+  const p = koltukNoktasi(i, HALKA_R, nEller > 1 ? (h === 0 ? -0.055 : 0.055) : 0, koltukSayisi);
   return { x: p.x, y: 0, z: p.z };
+}
+
+/**
+ * Masanın tamamını kadraja dolduran yüksek masa üstü blackjack kamera pozu.
+ */
+export function getBlackjackCameraPose({
+  flatX = 0,
+  tableZ = 0,
+  topY = KECE_Y,
+  seatZ = tableZ,
+  aspect = 16 / 9,
+  outPos,
+  outLook,
+} = {}) {
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9;
+  const aspectBoost = a < 1.55 ? Math.min(8, Math.max(0, (1.55 - a) * 16)) : 0;
+  const fov = 50 + aspectBoost;
+  const sZ = Number.isFinite(seatZ) ? seatZ : tableZ;
+  const dz = Math.max(-0.1, Math.min(0.1, (sZ - tableZ) * 0.06));
+  const px = flatX + 1.78;
+  const py = topY + 1.325; // topY = 0.855 -> y = 2.18
+  const pz = tableZ + dz;
+  const lx = flatX + 0.66;
+  const ly = topY + 0.02;
+  const lz = tableZ + dz * 0.35;
+  if (outPos) outPos.set(px, py, pz);
+  if (outLook) outLook.set(lx, ly, lz);
+  return { fov, pos: { x: px, y: py, z: pz }, look: { x: lx, y: ly, z: lz } };
 }
 
 function uvAyarla(geo, rect) {
@@ -117,6 +156,116 @@ function uvAyarla(geo, rect) {
     uv.setXY(i, lerp(rect.u0, rect.u1, base[i * 2]), lerp(rect.v0, rect.v1, base[i * 2 + 1]));
   }
   uv.needsUpdate = true;
+}
+
+function createFeltOverlayTexture(koltukSayisi) {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+  const W = 2048;
+  const H = 1024;
+  const R_MAX = 1.18;
+  const S = H / R_MAX; // piksel / metre
+  const cx = W / 2;
+  const cy = 0;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext && canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const yayCiz = (rM, maxAci, strokeStyle, lineWidth) => {
+    ctx.beginPath();
+    ctx.arc(cx, cy, rM * S, Math.PI / 2 - maxAci, Math.PI / 2 + maxAci);
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  };
+
+  const kavisliYazi = (metin, rM, font, fillStyle, harfBosluk = 5) => {
+    const chars = Array.from(metin);
+    ctx.font = font;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const widths = chars.map((ch) => ctx.measureText(ch).width);
+    const totalW = widths.reduce((acc, w) => acc + w, 0) + harfBosluk * Math.max(0, chars.length - 1);
+    const rPx = rM * S;
+    let theta = -(totalW / rPx) * 0.5;
+    for (let k = 0; k < chars.length; k++) {
+      const w = widths[k];
+      const mid = theta + (w * 0.5) / rPx;
+      ctx.save();
+      ctx.translate(cx + rPx * Math.sin(mid), cy + rPx * Math.cos(mid));
+      ctx.rotate(-mid);
+      ctx.fillStyle = fillStyle;
+      ctx.fillText(chars[k], 0, 0);
+      ctx.restore();
+      theta += (w + harfBosluk) / rPx;
+    }
+  };
+
+  // Dış çevre süs yayı (kadife kol dayama içi)
+  yayCiz(1.095, (82 * Math.PI) / 180, 'rgba(234, 217, 173, 0.42)', 3);
+
+  // Üst kural yayları ve Türkçe masa yazıları
+  yayCiz(0.455, (64 * Math.PI) / 180, 'rgba(234, 217, 173, 0.46)', 2.5);
+  yayCiz(0.56, (68 * Math.PI) / 180, 'rgba(234, 217, 173, 0.42)', 2.5);
+  kavisliYazi('BLACKJACK 3:2 ÖDER', 0.494, '800 32px Georgia, "Times New Roman", serif', '#f3dfa4', 5);
+  kavisliYazi("KRUPİYE 17'DE DURUR", 0.536, '700 22px "Segoe UI", system-ui, sans-serif', '#efe4c8', 4);
+
+  // Sigorta şeridi (koyu zümrüt bant + altın sınırlar + kavisli yazı)
+  const sigMax = (70 * Math.PI) / 180;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 0.646 * S, Math.PI / 2 - sigMax, Math.PI / 2 + sigMax);
+  ctx.arc(cx, cy, 0.576 * S, Math.PI / 2 + sigMax, Math.PI / 2 - sigMax, true);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(6, 34, 18, 0.44)';
+  ctx.fill();
+  yayCiz(0.576, sigMax, 'rgba(214, 180, 96, 0.62)', 2.5);
+  yayCiz(0.646, sigMax, 'rgba(214, 180, 96, 0.62)', 2.5);
+  kavisliYazi('SİGORTA 2:1 ÖDER', 0.613, '800 24px "Segoe UI", system-ui, sans-serif', '#f2dc9b', 5);
+
+  // 5 koltuk için bahis çemberi ve kart yerleşim çerçeveleri
+  for (let i = 0; i < koltukSayisi; i++) {
+    const phi = koltukAcisi(i, koltukSayisi);
+    const bx = cx + HALKA_R * S * Math.sin(phi);
+    const by = cy + HALKA_R * S * Math.cos(phi);
+    ctx.save();
+    ctx.translate(bx, by);
+    ctx.rotate(-phi);
+
+    // Dış koyu madalyon + çift altın/krem halka
+    ctx.beginPath();
+    ctx.arc(0, 0, 0.088 * S, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(6, 34, 18, 0.36)';
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(243, 230, 196, 0.78)';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(0, 0, 0.064 * S, 0, Math.PI * 2);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(214, 180, 96, 0.58)';
+    ctx.stroke();
+
+    // Merkezde ince eşkenar dörtgen amblem
+    const d = 0.018 * S;
+    ctx.beginPath();
+    ctx.moveTo(0, -d);
+    ctx.lineTo(d, 0);
+    ctx.lineTo(0, d);
+    ctx.lineTo(-d, 0);
+    ctx.closePath();
+    ctx.strokeStyle = 'rgba(214, 180, 96, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  return canvas;
 }
 
 export function createBlackjackTable3D({
@@ -167,80 +316,138 @@ export function createBlackjackTable3D({
   isaret.name = 'bj-kece-isaretleri';
   root.add(isaret);
 
+  let overlayTex = null;
+  const overlayCanvas = createFeltOverlayTexture(N);
+  if (overlayCanvas) {
+    overlayTex = new THREE.CanvasTexture(overlayCanvas);
+    if (THREE.SRGBColorSpace) overlayTex.colorSpace = THREE.SRGBColorSpace;
+    overlayTex.anisotropy = 8;
+    const overlayGeo = g(new THREE.PlaneGeometry(2.36, 1.18));
+    overlayGeo.rotateX(-Math.PI / 2);
+    overlayGeo.rotateY(-Math.PI / 2);
+    const overlayMat = m(
+      new THREE.MeshBasicMaterial({
+        map: overlayTex,
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+        toneMapped: false,
+      })
+    );
+    const overlayMesh = new THREE.Mesh(overlayGeo, overlayMat);
+    overlayMesh.position.set(-0.59, 0.001, 0);
+    overlayMesh.renderOrder = 1;
+    overlayMesh.name = 'bj-cuha-overlay';
+    isaret.add(overlayMesh);
+  }
+
   const halkalar = [];
-  const halkaGeo = g(new THREE.RingGeometry(0.058, 0.066, 48));
+  const halkaGeo = g(new THREE.RingGeometry(0.068, 0.083, 48));
   halkaGeo.rotateX(-Math.PI / 2);
   for (let i = 0; i < N; i++) {
     const p = koltukNoktasi(i, HALKA_R, 0, N);
     const mat = halkaMat(0xf3e6c4, 0.55);
     const mesh = new THREE.Mesh(halkaGeo, mat);
-    mesh.position.set(p.x, 0.0008, p.z);
+    mesh.position.set(p.x, 0.0014, p.z);
+    mesh.renderOrder = 2;
     mesh.name = `bj-halka-${i}`;
     isaret.add(mesh);
     halkalar.push(mesh);
   }
 
   {
-    const yayGeo = g(new THREE.RingGeometry(SIGORTA_R - 0.004, SIGORTA_R + 0.004, 64, 1, Math.PI - (7 * Math.PI) / 18, (7 * Math.PI) / 9));
-    yayGeo.rotateX(-Math.PI / 2);
-    const yay = new THREE.Mesh(yayGeo, halkaMat(0xc9a24a, 0.45));
-    yay.position.y = 0.0007;
-    yay.name = 'bj-sigorta-yayi';
-    isaret.add(yay);
-
-    // Krupiye kart alanı çerçevesi
-    const x0 = KRUPIYE_KART_X - KART_H / 2 - 0.015;
-    const x1 = KRUPIYE_KART_X + KART_H / 2 + 0.015;
-    const z0 = KRUPIYE_KART_Z0 - KART_W / 2 - 0.015;
-    const z1 = KRUPIYE_KART_Z0 + 5 * KRUPIYE_KART_ADIM + KART_W / 2 + 0.015;
+    // Krupiye kart alanı ince çerçevesi (sigorta yayı overlay'de çizili olduğu için ayrı 3D halka konmaz)
+    const x0 = KRUPIYE_KART_X - KART_H / 2 - 0.014;
+    const x1 = KRUPIYE_KART_X + KART_H / 2 + 0.014;
+    const z0 = KRUPIYE_KART_Z0 - KART_W / 2 - 0.016;
+    const z1 = KRUPIYE_KART_Z0 + 3 * KRUPIYE_KART_ADIM + KART_W / 2 + 0.016;
     const pts = [
-      new THREE.Vector3(x0, 0.0009, z0),
-      new THREE.Vector3(x1, 0.0009, z0),
-      new THREE.Vector3(x1, 0.0009, z1),
-      new THREE.Vector3(x0, 0.0009, z1),
+      new THREE.Vector3(x0, 0.0012, z0),
+      new THREE.Vector3(x1, 0.0012, z0),
+      new THREE.Vector3(x1, 0.0012, z1),
+      new THREE.Vector3(x0, 0.0012, z1),
     ];
     const cerceveGeo = g(new THREE.BufferGeometry().setFromPoints(pts));
     const cerceve = new THREE.LineLoop(
       cerceveGeo,
-      m(new THREE.LineBasicMaterial({ color: 0xf3e6c4, transparent: true, opacity: 0.5 }))
+      m(new THREE.LineBasicMaterial({ color: 0xf3e6c4, transparent: true, opacity: 0.28 }))
     );
     cerceve.name = 'bj-krupiye-alani';
     isaret.add(cerceve);
   }
 
-  // --- Kart ayakkabısı ---
+  const akrilikMat = m(
+    new THREE.MeshStandardMaterial({
+      color: 0xd9f2fb,
+      transparent: true,
+      opacity: 0.3,
+      roughness: 0.14,
+      metalness: 0.08,
+      depthWrite: false,
+    })
+  );
+  const akrilikKenarMat = m(
+    new THREE.MeshBasicMaterial({
+      color: 0xe6f8ff,
+      transparent: true,
+      opacity: 0.55,
+      depthWrite: false,
+    })
+  );
+  const tabanMat = m(new THREE.MeshStandardMaterial({ color: 0x161311, roughness: 0.65 }));
+  const desteMat = m(new THREE.MeshStandardMaterial({ color: 0xe9e2d2, roughness: 0.55 }));
+
+  // --- Şeffaf akrilik kart dağıtıcı (shoe) — sağ üst ---
   {
     const ayakkabi = new THREE.Group();
     ayakkabi.name = 'bj-ayakkabi';
     ayakkabi.position.set(AYAKKABI_POS.x, AYAKKABI_POS.y, AYAKKABI_POS.z);
-    const govdeMat = m(new THREE.MeshStandardMaterial({ color: 0x5a1712, roughness: 0.55, metalness: 0.05 }));
-    const govde = new THREE.Mesh(g(new THREE.BoxGeometry(0.14, 0.08, 0.11)), govdeMat);
-    govde.position.set(0.01, 0.04, 0);
-    govde.name = 'bj-ayakkabi-govde';
-    ayakkabi.add(govde);
-    const ust = new THREE.Mesh(
-      g(new THREE.BoxGeometry(0.144, 0.006, 0.114)),
-      m(new THREE.MeshStandardMaterial({ color: 0xc9a24a, roughness: 0.35, metalness: 0.6 }))
-    );
-    ust.position.set(0.01, 0.083, 0);
-    ust.name = 'bj-ayakkabi-ust';
-    ayakkabi.add(ust);
-    // Eğik ağız yatağı + alt destek: kart gövdeye yaslı, boşluksuz oturur
-    const destek = new THREE.Mesh(g(new THREE.BoxGeometry(0.06, 0.036, 0.106)), govdeMat);
-    destek.position.set(-0.082, 0.018, 0);
-    destek.name = 'bj-ayakkabi-destek';
-    ayakkabi.add(destek);
-    const agizYatak = new THREE.Mesh(
-      g(new THREE.BoxGeometry(0.102, 0.012, 0.096)),
-      m(new THREE.MeshStandardMaterial({ color: 0x1a1412, roughness: 0.65 }))
-    );
-    agizYatak.position.set(-0.0865, 0.0386, 0);
+    ayakkabi.rotation.y = AYAKKABI_YAW;
+
+    const taban = new THREE.Mesh(g(new THREE.BoxGeometry(0.28, 0.006, 0.138)), tabanMat);
+    taban.position.set(0.005, 0.003, 0);
+    taban.name = 'bj-ayakkabi-taban';
+    ayakkabi.add(taban);
+
+    // İçerideki kart destesi ve itici blok
+    const deste = new THREE.Mesh(g(new THREE.BoxGeometry(0.13, 0.106, KART_W - 0.004)), desteMat);
+    deste.position.set(0.008, 0.059, 0);
+    deste.rotation.z = 0.12;
+    deste.name = 'bj-ayakkabi-deste';
+    ayakkabi.add(deste);
+
+    const itici = new THREE.Mesh(g(new THREE.BoxGeometry(0.032, 0.108, KART_W - 0.008)), tabanMat);
+    itici.position.set(0.095, 0.06, 0);
+    itici.name = 'bj-ayakkabi-itici';
+    ayakkabi.add(itici);
+
+    // Şeffaf akrilik yan duvarlar, arka duvar ve üst kapak
+    for (const sz of [-0.064, 0.064]) {
+      const yan = new THREE.Mesh(g(new THREE.BoxGeometry(0.26, 0.13, 0.005)), akrilikMat);
+      yan.position.set(0.008, 0.071, sz);
+      ayakkabi.add(yan);
+      const cizgi = new THREE.Mesh(g(new THREE.BoxGeometry(0.26, 0.004, 0.006)), akrilikKenarMat);
+      cizgi.position.set(0.008, 0.136, sz);
+      ayakkabi.add(cizgi);
+    }
+    const arkaDuvar = new THREE.Mesh(g(new THREE.BoxGeometry(0.005, 0.13, 0.132)), akrilikMat);
+    arkaDuvar.position.set(0.136, 0.071, 0);
+    ayakkabi.add(arkaDuvar);
+    const ustKapak = new THREE.Mesh(g(new THREE.BoxGeometry(0.22, 0.005, 0.132)), akrilikMat);
+    ustKapak.position.set(0.028, 0.135, 0);
+    ayakkabi.add(ustKapak);
+
+    // Eğik ağız yatağı + ağızda görünen kart arkası
+    const agizYatak = new THREE.Mesh(g(new THREE.BoxGeometry(0.14, 0.008, KART_W - 0.008)), tabanMat);
+    agizYatak.position.set(-0.074, 0.064, 0);
     agizYatak.rotation.set(0, 0, Math.PI - 2.25);
     agizYatak.name = 'bj-ayakkabi-yatak';
     ayakkabi.add(agizYatak);
-    // Ağızda görünen eğik kart arkası: kısa kenar Z boyunca, normal (-0.78, +0.63, 0) oyunculara ve yukarı bakar
+
     const agiz = new THREE.Mesh(arkaGeo, kartArkaMat);
-    agiz.position.set(-0.092, 0.043, 0);
+    agiz.position.set(-0.08, 0.068, 0);
     agiz.rotation.order = 'ZYX';
     agiz.rotation.set(0, Math.PI / 2, -2.25);
     agiz.name = 'bj-ayakkabi-agzi';
@@ -248,15 +455,62 @@ export function createBlackjackTable3D({
     root.add(ayakkabi);
   }
 
+  // --- Şeffaf akrilik atık kutusu (discard tray) — sol üst ---
+  {
+    const iskarta = new THREE.Group();
+    iskarta.name = 'bj-iskarta';
+    iskarta.position.set(ISKARTA_POS.x, 0, ISKARTA_POS.z);
+    iskarta.rotation.y = ISKARTA_YAW;
+
+    const taban = new THREE.Mesh(g(new THREE.BoxGeometry(0.185, 0.006, 0.138)), tabanMat);
+    taban.position.set(0, 0.003, 0);
+    iskarta.add(taban);
+
+    const yigin = new THREE.Mesh(g(new THREE.BoxGeometry(KART_H - 0.004, 0.016, KART_W - 0.004)), desteMat);
+    yigin.position.set(0, 0.014, 0);
+    iskarta.add(yigin);
+
+    const ustKart = new THREE.Mesh(arkaGeo, kartArkaMat);
+    ustKart.position.set(0, 0.0225, 0);
+    ustKart.rotation.order = 'ZYX';
+    ustKart.rotation.set(0, -Math.PI / 2, Math.PI);
+    iskarta.add(ustKart);
+
+    for (const sz of [-0.064, 0.064]) {
+      const yan = new THREE.Mesh(g(new THREE.BoxGeometry(0.18, 0.095, 0.005)), akrilikMat);
+      yan.position.set(0, 0.053, sz);
+      iskarta.add(yan);
+      const cizgi = new THREE.Mesh(g(new THREE.BoxGeometry(0.18, 0.004, 0.006)), akrilikKenarMat);
+      cizgi.position.set(0, 0.1, sz);
+      iskarta.add(cizgi);
+    }
+    const arkaDuvar = new THREE.Mesh(g(new THREE.BoxGeometry(0.005, 0.095, 0.132)), akrilikMat);
+    arkaDuvar.position.set(0.088, 0.053, 0);
+    iskarta.add(arkaDuvar);
+
+    root.add(iskarta);
+  }
+
   // --- Fiş rafı ---
   {
-    const raf = new THREE.Mesh(
-      g(new THREE.BoxGeometry(0.13, RAF_UST, 0.56)),
-      m(new THREE.MeshStandardMaterial({ color: 0x1a1412, roughness: 0.6 }))
-    );
-    raf.position.set(RAF_POS.x, RAF_UST / 2, RAF_POS.z);
-    raf.name = 'bj-fis-rafi';
-    root.add(raf);
+    const rafGrup = new THREE.Group();
+    rafGrup.name = 'bj-fis-rafi';
+    rafGrup.position.set(RAF_POS.x, 0, RAF_POS.z);
+    const raf = new THREE.Mesh(g(new THREE.BoxGeometry(0.14, RAF_UST, 0.58)), tabanMat);
+    raf.position.y = RAF_UST / 2;
+    rafGrup.add(raf);
+    const pirincMat = m(new THREE.MeshStandardMaterial({ color: 0xc9a24a, roughness: 0.35, metalness: 0.6 }));
+    for (const sx of [-0.072, 0.072]) {
+      const cit = new THREE.Mesh(g(new THREE.BoxGeometry(0.006, RAF_UST + 0.006, 0.588)), pirincMat);
+      cit.position.set(sx, (RAF_UST + 0.006) / 2, 0);
+      rafGrup.add(cit);
+    }
+    for (const sz of [-0.291, 0.291]) {
+      const cit = new THREE.Mesh(g(new THREE.BoxGeometry(0.148, RAF_UST + 0.006, 0.006)), pirincMat);
+      cit.position.set(0, (RAF_UST + 0.006) / 2, sz);
+      rafGrup.add(cit);
+    }
+    root.add(rafGrup);
   }
 
   // --- Fiş InstancedMesh'leri (değer başına bir tane) ---
@@ -280,7 +534,7 @@ export function createBlackjackTable3D({
       mesh.count = 0;
       // Tüm masa ve toplama alanını kapsayan sabit bounding sphere: frustum culling açık kalır, kenarda kaybolmaz
       mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(-0.5, 0.1, 0), 1.6);
-      mesh.boundingBox = new THREE.Box3(new THREE.Vector3(-1.4, -0.05, -1.2), new THREE.Vector3(0.1, 0.35, 1.2));
+      mesh.boundingBox = new THREE.Box3(new THREE.Vector3(-1.4, -0.05, -1.3), new THREE.Vector3(0.1, 0.35, 1.3));
       mesh.frustumCulled = true;
       root.add(mesh);
       fisMeshleri.set(deger, mesh);
@@ -358,6 +612,8 @@ export function createBlackjackTable3D({
   // Kart animasyonları sıraya girer; her adımın başlangıç dönüşümü adım başlarken yakalanır
   // (yarıda kalan animasyonun üstüne yeni hedef gelince kart sıçramaz).
   function kartAnim(k, hedef, { gecikme = 0, sure = TASI_SURE_MS, acik = k.acik, kaldir = 0, gizliBekle = false } = {}) {
+    // Arka plan/yavaş karelerde kuyruk sınırsız büyümesin ve bas zamanı ileri kaymasın (aktif adım 0 korunur)
+    if (k.kuyruk.length >= 4) k.kuyruk.length = 1;
     const son = k.kuyruk.length ? k.kuyruk[k.kuyruk.length - 1] : null;
     const bas = Math.max(simdi + gecikme, son ? son.bas + son.sure : -Infinity);
     k.kuyruk.push({
@@ -409,13 +665,19 @@ export function createBlackjackTable3D({
   }
 
   function kartlariGuncelle(gv) {
+    const sekmeGizli = typeof document !== 'undefined' && Boolean(document.hidden);
+    // Arka plan sekmesinde rAF/tick durduğunda eski topla:* kartlarının sınırsız birikmesini önle (eskiden sil)
+    const toplananKartlar = Array.from(kartlar.values()).filter((k) => k.durum === 'toplaniyor');
+    const silKart = sekmeGizli ? toplananKartlar.length : Math.max(0, toplananKartlar.length - 24);
+    for (let idx = 0; idx < silKart; idx++) kartKaldir(toplananKartlar[idx]);
+
     const hedefler = new Map();
-    gv.krupiye.kartlar.forEach((kart, j) => {
+    gv.krupiye.kartlar.slice(0, MAX_EL_KART).forEach((kart, j) => {
       hedefler.set(`k:${j}`, { kart, konum: krupiyeKartKonumu(j), sira: j * 100 + 90 });
     });
     for (let i = 0; i < N; i++) {
       const kol = gv.koltuklar[i];
-      const eller = kol ? kol.eller : [];
+      const eller = kol ? kol.eller.slice(0, 4) : [];
       // Bölme: tek elin ikinci kartı yeni elin ilk kartı olur (yeni kart gibi uçmaz, kayar)
       if (oncekiElSayisi[i] === 1 && eller.length === 2) {
         const eski = kartlar.get(`s${i}:h0:c1`);
@@ -427,7 +689,7 @@ export function createBlackjackTable3D({
       }
       oncekiElSayisi[i] = eller.length;
       eller.forEach((el, h) => {
-        el.kartlar.forEach((kart, j) => {
+        el.kartlar.slice(0, MAX_EL_KART).forEach((kart, j) => {
           hedefler.set(`s${i}:h${h}:c${j}`, {
             kart,
             konum: oyuncuKartKonumu(i, h, eller.length, j, N),
@@ -437,17 +699,21 @@ export function createBlackjackTable3D({
       });
     }
 
-    // Kalkanlar: ıskartaya toplanır
+    // Kalkanlar: sekme gizliyse anında temizlenir, görünürse ıskartaya toplanır
     let toplamaSira = 0;
     for (const k of Array.from(kartlar.values())) {
       if (hedefler.has(k.key) || k.durum === 'toplaniyor') continue;
+      if (sekmeGizli) {
+        kartKaldir(k);
+        continue;
+      }
       k.durum = 'toplaniyor';
       // Yeni elde aynı anahtar tekrar kullanılabilsin diye toplanan kart ayrı anahtara taşınır
       kartlar.delete(k.key);
       toplamaSayaci += 1;
       k.key = `topla:${toplamaSayaci}`;
       kartlar.set(k.key, k);
-      kartAnim(k, { ...ISKARTA_POS, yaw: 0 }, {
+      kartAnim(k, { ...ISKARTA_POS, yaw: ISKARTA_YAW - Math.PI / 2 }, {
         gecikme: toplamaSira * 35,
         sure: TOPLA_SURE_MS,
         acik: false,
@@ -487,7 +753,7 @@ export function createBlackjackTable3D({
     for (const [key, h] of yeniler) {
       const k = kartOlustur(key, h.kart);
       k.outer.position.set(AYAKKABI_AGZI.x, AYAKKABI_AGZI.y, AYAKKABI_AGZI.z);
-      k.outer.rotation.y = Math.PI / 2;
+      k.outer.rotation.y = AYAKKABI_YAW - Math.PI / 2;
       k.flip.rotation.z = Math.PI;
       k.acik = false;
       kartlar.set(key, k);
@@ -566,7 +832,12 @@ export function createBlackjackTable3D({
             const y = yiginOlustur(pKey, odemeFisler, rafUst);
             y.durum = 'odeme';
             yiginlar.set(pKey, y);
-            const p = koltukNoktasi(i, HALKA_R - 0.05, (kol.eller.length > 1 ? (h === 0 ? 0.045 : -0.045) : 0) + 0.035, N);
+            const p = koltukNoktasi(
+              i,
+              kol.eller.length > 1 ? HALKA_R + 0.072 : HALKA_R,
+              kol.eller.length > 1 ? (h === 0 ? -0.055 : 0.055) : 0.072,
+              N
+            );
             yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
             sira += 1;
           }
@@ -631,12 +902,24 @@ export function createBlackjackTable3D({
     }
     for (const key of toplananlar) hedefler.delete(key);
 
-    // Artık istenmeyen bahis / ödeme yığınları: oyuncuya (veya el ortasında kaybedilen sigorta krupiyeye) kayıp kaybolur
+    // Artık istenmeyen bahis / ödeme yığınları: sekme gizliyse anında temizlenir, tavan aşılınca en eskiler silinir
+    const sekmeGizli = typeof document !== 'undefined' && Boolean(document.hidden);
+    const toplananYiginlar = Array.from(yiginlar.values()).filter((y) => y.durum === 'toplaniyor');
+    const silYigin = sekmeGizli ? toplananYiginlar.length : Math.max(0, toplananYiginlar.length - 16);
+    for (let idx = 0; idx < silYigin; idx++) {
+      yiginlar.delete(toplananYiginlar[idx].key);
+      fisKirli = true;
+    }
     const rafUst = { x: RAF_POS.x, y: RAF_UST, z: RAF_POS.z };
     for (const y of Array.from(yiginlar.values())) {
       if (y.key.startsWith('raf:') || y.durum === 'toplaniyor') continue;
       if (y.durum === 'odeme' && gv.asama === 'Odeme') continue;
       if (hedefler.has(y.key)) continue;
+      if (sekmeGizli) {
+        yiginlar.delete(y.key);
+        fisKirli = true;
+        continue;
+      }
       if (y.key.endsWith(':ins') && gv.asama !== 'Odeme' && gv.asama !== 'Bahis') {
         yiginTopla(y, rafUst, { sure: 450, kaldir: 0.03 });
         continue;
@@ -761,6 +1044,10 @@ export function createBlackjackTable3D({
     }
     for (const geo of sahipGeo) geo.dispose();
     for (const mat of sahipMat) mat.dispose(); // paylaşılan atlas dokusu dispose edilmez
+    if (overlayTex) {
+      overlayTex.dispose();
+      overlayTex = null;
+    }
     sahipGeo.clear();
     sahipMat.clear();
   }

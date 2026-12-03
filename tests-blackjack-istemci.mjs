@@ -52,11 +52,20 @@ import {
   kartUV,
 } from './client/src/blackjack-kart.js';
 import {
+  AYAKKABI_POS,
   createBlackjackTable3D,
+  FIS_R,
+  getBlackjackCameraPose,
+  HALKA_R,
+  KART_H,
+  KART_W,
   KECE_Y,
   koltukAcisi,
   koltukNoktasi,
+  krupiyeKartKonumu,
+  oyuncuKartKonumu,
 } from './client/src/blackjack-masa3d.js';
+import { BLACKJACK_SEAT_SPOTS, GAME_ZONES } from './client/src/constants.js';
 import { BJ_MSG, createBlackjackUI } from './client/src/blackjack-ui.js';
 
 let passed = 0;
@@ -1191,6 +1200,175 @@ test("admin.js: blackjack koltuğundaki oyuncu için 'Blackjack\\'ten kaldır' b
     bjBtns[0].click();
     assert.deepEqual(sent, [{ t: 'admin_bj_kaldir', oyuncu: 'p2' }]);
   });
+});
+
+// --- 11) Masa düzeni: büyük kart/fiş, sağ-yukarı yelpaze, dik krupiye, kamera kadrajı ve çuha yazısı ---
+test('masa3d: kart/fiş boyutları, sağ-yukarı yelpaze, bölünmüş el ayrımı ve sağ/sol aksesuarlar', () => {
+  assert.ok(KART_W >= 0.11 && KART_H >= 0.16, 'kartlar masa üstünden okunaklı büyüklükte olmalı');
+  assert.ok(FIS_R >= 0.03, 'fişler belirgin yarıçapta olmalı');
+  assert.ok(AYAKKABI_POS.z > 0, 'ayakkabı yerel +z (oyuncu ekranında sağ üst) tarafında olmalı');
+
+  // Koltuk 2 (merkez, ux=-1, uz=0): her yeni kart sağa (+z) ve yukarı/krupiyeye (+x) kayar
+  const c0 = oyuncuKartKonumu(2, 0, 1, 0);
+  const c1 = oyuncuKartKonumu(2, 0, 1, 1);
+  const c2 = oyuncuKartKonumu(2, 0, 1, 2);
+  assert.ok(c1.z > c0.z && c2.z > c1.z, 'oyuncu kartları sağa kaymalı');
+  assert.ok(c1.x > c0.x && c2.x > c1.x, 'oyuncu kartları krupiyeye doğru yukarı kaymalı');
+  assert.ok(c1.y > c0.y && c2.y > c1.y, 'üstteki kart Z-fighting olmaması için hafifçe daha yüksek olmalı');
+
+  // Bölünmüş iki el (h=0 ve h=1) çakışmamalı
+  const s0 = oyuncuKartKonumu(2, 0, 2, 0);
+  const s1 = oyuncuKartKonumu(2, 1, 2, 0);
+  assert.ok(Math.abs(s1.z - s0.z) > KART_W, 'bölünmüş eller arasında çakışma olmamalı');
+
+  // Krupiye kartları oyunculara dik (yaw = -PI/2) ve yan yana dizilmeli
+  const k0 = krupiyeKartKonumu(0);
+  const k1 = krupiyeKartKonumu(1);
+  assert.ok(Math.abs(k0.yaw + Math.PI / 2) < 1e-9);
+  assert.ok(k1.z - k0.z >= KART_W);
+
+  const scene = new THREE.Scene();
+  const masa = createBlackjackTable3D({ THREE, scene, koltukSayisi: 5 });
+  const ayakkabi = masa.root.getObjectByName('bj-ayakkabi');
+  const iskarta = masa.root.getObjectByName('bj-iskarta');
+  assert.ok(ayakkabi && iskarta);
+  assert.ok(ayakkabi.position.z > 0 && iskarta.position.z < 0);
+  masa.dispose();
+});
+
+test('masa3d kamera pozu: tüm masa, 5 bahis çemberi ve krupiye kadrajda; HUD altı ve abajur dışı temiz', () => {
+  const flatX = GAME_ZONES.blackjack.x - GAME_ZONES.blackjack.halfW + 0.3;
+  const tableZ = GAME_ZONES.blackjack.z;
+  const topY = KECE_Y;
+
+  for (const aspect of [16 / 9, 4 / 3]) {
+    for (let seatIdx = 0; seatIdx < BLACKJACK_SEAT_SPOTS.length; seatIdx++) {
+      const seat = BLACKJACK_SEAT_SPOTS[seatIdx];
+      const pos = new THREE.Vector3();
+      const look = new THREE.Vector3();
+      const pose = getBlackjackCameraPose({
+        flatX,
+        tableZ,
+        topY,
+        seatZ: seat.z,
+        aspect,
+        outPos: pos,
+        outLook: look,
+      });
+      const cam = new THREE.PerspectiveCamera(pose.fov, aspect, 0.05, 100);
+      cam.position.copy(pos);
+      cam.lookAt(look);
+      cam.updateMatrixWorld();
+
+      const projectScreen = (wx, wy, wz) => {
+        const v = new THREE.Vector3(wx, wy, wz).project(cam);
+        return { sx: (v.x + 1) / 2, sy: (1 - v.y) / 2 };
+      };
+
+      // 5 bahis çemberinin tamamı yatayda [0.05, 0.95] içinde ve alt HUD bandının üstünde (sy <= 0.72) kalmalı
+      for (let i = 0; i < 5; i++) {
+        const p = koltukNoktasi(i, HALKA_R, 0, 5);
+        // main.js'de masa rotationY = Math.PI ile yerleşir: world = (flatX - lx, topY, tableZ - lz)
+        const sp = projectScreen(flatX - p.x, topY, tableZ - p.z);
+        assert.ok(sp.sx >= 0.05 && sp.sx <= 0.95, `aspect=${aspect} koltuk=${i} x taştı: ${sp.sx}`);
+        assert.ok(sp.sy >= 0.15 && sp.sy <= 0.72, `aspect=${aspect} koltuk=${i} HUD bölgesine girdi: ${sp.sy}`);
+      }
+
+      // Krupiye kart merkezi üst yarıda görünmeli
+      const kp = krupiyeKartKonumu(0);
+      const ks = projectScreen(flatX - kp.x, topY, tableZ - kp.z);
+      assert.ok(ks.sy >= 0.2 && ks.sy <= 0.55);
+
+      // Salon sarkıt abajurunun alt kenarı (x = -18.245, y = 2.165) kadrajın üstünde kalmalı
+      const pend = projectScreen(flatX + 1.255, 2.165, tableZ);
+      assert.ok(pend.sy < 0, `abajur üst kenardan kadraja girmemeli: sy=${pend.sy}`);
+    }
+  }
+});
+
+test('masa3d çuha overlay CanvasTexture Türkçe yazıları çizer ve dispose() dokuyu temizler', () => {
+  const drawnChars = [];
+  const origDoc = globalThis.document;
+  const hadDoc = 'document' in globalThis;
+  const makeMockCtx = () => ({
+    clearRect() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    bezierCurveTo() {},
+    arc() {},
+    fill() {},
+    stroke() {},
+    fillRect() {},
+    strokeRect() {},
+    save() {},
+    restore() {},
+    translate() {},
+    rotate() {},
+    clip() {},
+    measureText: (t) => ({ width: String(t).length * 14 }),
+    fillText(t) {
+      drawnChars.push(String(t));
+    },
+    strokeText() {},
+    font: '',
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    lineJoin: 'miter',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    setLineDash() {},
+  });
+
+  globalThis.document = {
+    createElement: (tag) => {
+      if (tag === 'canvas') {
+        return { width: 0, height: 0, getContext: () => makeMockCtx() };
+      }
+      return {};
+    },
+  };
+
+  try {
+    const scene = new THREE.Scene();
+    const masa = createBlackjackTable3D({ THREE, scene, koltukSayisi: 5 });
+    const overlay = masa.root.getObjectByName('bj-cuha-overlay');
+    assert.ok(overlay, 'bj-cuha-overlay nesnesi oluşturulmalı');
+    const tex = overlay.material?.map;
+    assert.ok(tex, 'overlay CanvasTexture bağlı olmalı');
+
+    let texDisposed = false;
+    const origDispose = tex.dispose.bind(tex);
+    tex.dispose = () => {
+      texDisposed = true;
+      origDispose();
+    };
+
+    const joined = drawnChars.join('');
+    assert.ok(joined.includes('BLACKJACK 3:2 ÖDER'));
+    assert.ok(joined.includes("KRUPİYE 17'DE DURUR"));
+    assert.ok(joined.includes('SİGORTA 2:1 ÖDER'));
+
+    masa.dispose();
+    assert.equal(texDisposed, true, 'dispose() overlay CanvasTexture kaynağını serbest bırakmalı');
+  } finally {
+    if (hadDoc) globalThis.document = origDoc;
+    else delete globalThis.document;
+  }
+});
+
+test('main.js ve world-salon.js: blackjack avatar gizleme, shoulderScale ve statik dekor koruması', () => {
+  const mainSrc = fs.readFileSync(new URL('./client/src/main.js', import.meta.url), 'utf8');
+  const visMatch = mainSrc.match(/function updateLocalAvatarVisibility\(me\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(visMatch && visMatch[0].includes('me.blackjack !== null'));
+  assert.ok(/if\s*\([^\n]*me\.blackjack !== null[^\n]*\)\s*\{\s*standingCamState\.shoulderScale\s*=\s*1;/.test(mainSrc));
+  assert.ok(mainSrc.includes('getBlackjackCameraPose('));
+
+  const salonSrc = fs.readFileSync(new URL('./client/src/world-salon.js', import.meta.url), 'utf8');
+  assert.ok(salonSrc.includes('if (!active)'), 'aktif blackjack masasında çakışan statik raf/halkalar gizlenmeli');
 });
 
 console.log(`OK (${passed} blackjack istemci testi geçti)`);

@@ -6,7 +6,7 @@ import {
   handleBlackjackServerMsg,
   wrapBlackjackSend,
 } from './blackjack-flow.js';
-import { createBlackjackTable3D } from './blackjack-masa3d.js';
+import { createBlackjackTable3D, getBlackjackCameraPose } from './blackjack-masa3d.js';
 import { createBlackjackUI } from './blackjack-ui.js';
 import { createCameraControls } from './camera-controls.js';
 import {
@@ -703,12 +703,12 @@ function tablePeerOpacity(p, viewTable, viewSeat, viewerIsYanci = false) {
 
 function updateLocalAvatarVisibility(me) {
   if (!me) return;
-  // Okey masasında (oyuncu veya yancı olarak) otururken kendi avatarım masa kamerasını kapatmasın diye gizlenir
-  if (me.seat !== null || me.yanci !== null) {
+  // Okey ve blackjack masasında otururken kendi avatarım masa kamerasını kapatmasın diye gizlenir
+  if (me.seat !== null || me.yanci !== null || me.blackjack !== null) {
     me.avatar.setVisibility(false);
     return;
   }
-  const isSitting = me.salon !== null || me.blackjack !== null;
+  const isSitting = me.salon !== null;
   const headY = isSitting ? HEAD_CENTER_SIT : HEAD_CENTER_STAND;
   const dx = camera.position.x - me.x;
   const dy = camera.position.y - headY;
@@ -2037,7 +2037,7 @@ function updateCamera(me, dt) {
     seatZoomKey = '';
   }
 
-  if (!me || me.salon !== null || me.seat !== null || me.yanci !== null || okeyUI.isSpectating()) {
+  if (!me || me.salon !== null || me.seat !== null || me.yanci !== null || me.blackjack !== null || okeyUI.isSpectating()) {
     standingCamState.shoulderScale = 1;
   }
 
@@ -2080,23 +2080,22 @@ function updateCamera(me, dt) {
       if (camera.position.y < SIT_CLOSE_MIN_Y) camera.position.y = SIT_CLOSE_MIN_Y;
     }
   } else if (me.blackjack !== null && BLACKJACK_SEAT_SPOTS[me.blackjack]) {
-    // Blackjack taburesi: omzun biraz üstünden masanın ortasına (krupiye alanı) bakar
+    // Blackjack masası: oyuncu tarafının üstünden tüm yarım daire masaya (~49° açıyla) bakar
     const s = BLACKJACK_SEAT_SPOTS[me.blackjack];
-    const dx = s.x - BJ_TABLE_FLAT_X;
-    const dz = s.z - BJ_TABLE_Z;
-    const r = Math.hypot(dx, dz) || 1;
-    const ux = dx / r;
-    const uz = dz / r;
-    // Oyuncunun sağ omzu yönü (forward = (-ux, 0, -uz), right = forward × up = (uz, 0, -ux))
-    const rx = uz;
-    const rz = -ux;
-
-    seatedLookAt.set(BJ_TABLE_FLAT_X + 0.45, BJ_TABLE_TOP_Y + 0.02, BJ_TABLE_Z);
-    desiredCamPos.set(s.x + ux * 0.62 + rx * 0.2, 2.12, s.z + uz * 0.62 + rz * 0.2);
+    const bjPose = getBlackjackCameraPose({
+      flatX: BJ_TABLE_FLAT_X,
+      tableZ: BJ_TABLE_Z,
+      topY: BJ_TABLE_TOP_Y,
+      seatZ: s.z,
+      aspect: camera.aspect,
+      outPos: desiredCamPos,
+      outLook: seatedLookAt,
+    });
+    targetFov = bjPose.fov;
     camForward.subVectors(seatedLookAt, desiredCamPos).normalize();
     camRight.crossVectors(camForward, camUp).normalize();
-    desiredCamPos.addScaledVector(camRight, parallaxX * 0.025);
-    desiredCamPos.y += parallaxY * 0.015;
+    desiredCamPos.addScaledVector(camRight, parallaxX * 0.02);
+    desiredCamPos.y += parallaxY * 0.012;
 
     constrainCameraToRoom(seatedLookAt, desiredCamPos);
     camera.position.lerp(desiredCamPos, damp);
@@ -2269,7 +2268,15 @@ function animate(now) {
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
     if (p.id !== myId) {
-      p.avatar.setVisibility(true, tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci));
+      if (
+        me &&
+        me.blackjack !== null &&
+        (p.blackjack !== null || Math.hypot(p.x - camera.position.x, p.z - camera.position.z) < 1.15)
+      ) {
+        p.avatar.setVisibility(false);
+      } else {
+        p.avatar.setVisibility(true, tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci));
+      }
     }
     p.avatar.update(dt, p.anim, p.speed);
   }

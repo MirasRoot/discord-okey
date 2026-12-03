@@ -28,8 +28,8 @@ export const FIS_STILI = {
   500: { taban: '#6a2f8e', serit: '#f0d78c', yazi: '#ffffff', ic: '#7b3ea0', tabanHex: 0x6a2f8e },
 };
 
-const KIRMIZI = '#c0262d';
-const SIYAH = '#1b1b1f';
+const KIRMIZI = '#c81e28';
+const SIYAH = '#141418';
 const KAHVE_KIRMIZI = '#8e1f1a';
 const LACIVERT = '#1c2f5c';
 const KREM = '#f3e6c4';
@@ -136,15 +136,19 @@ function koseCiz(ctx, x, y, rutbe, renk, renkCss) {
   ctx.fillStyle = renkCss;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'top';
-  ctx.font = `800 ${rutbe === 10 ? 30 : 36}px Georgia, "Times New Roman", serif`;
-  ctx.fillText(RUTBE_KISA[rutbe], x + 19, y + 8, 30);
-  takimSimgesiCiz(ctx, renk, x + 19, y + 60, 22, renkCss);
+  ctx.font = `900 ${rutbe === 10 ? 34 : 40}px "Segoe UI", Arial, sans-serif`;
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = renkCss;
+  ctx.strokeText(RUTBE_KISA[rutbe], x + 21, y + 7, 34);
+  ctx.fillText(RUTBE_KISA[rutbe], x + 21, y + 7, 34);
+  takimSimgesiCiz(ctx, renk, x + 21, y + 63, 25, renkCss);
 }
 
 function resimliKartCiz(ctx, x, y, rutbe, renk, renkCss) {
-  const fx = x + 36;
+  const fx = x + 40;
   const fy = y + 30;
-  const fw = KART_PX_W - 72;
+  const fw = KART_PX_W - 80;
   const fh = KART_PX_H - 60;
   const kirmizi = renkCss === KIRMIZI;
   // İç çerçeve + çapraz çizgi deseni
@@ -215,8 +219,8 @@ function kartYuzuCiz(ctx, rutbe, renkIdx) {
   yuvarlakDikdortgen(ctx, x, y, w, h, 12);
   ctx.fillStyle = '#fdfaf2';
   ctx.fill();
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = '#b9ae98';
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = '#7d7361';
   ctx.stroke();
 
   koseCiz(ctx, x, y, rutbe, renk, renkCss);
@@ -231,13 +235,13 @@ function kartYuzuCiz(ctx, rutbe, renkIdx) {
     resimliKartCiz(ctx, x, y, rutbe, renk, renkCss);
   } else if (rutbe === 1) {
     ctx.beginPath();
-    ctx.arc(x + w / 2, y + h / 2, 38, 0, Math.PI * 2);
-    ctx.lineWidth = 2;
+    ctx.arc(x + w / 2, y + h / 2, 42, 0, Math.PI * 2);
+    ctx.lineWidth = 2.5;
     ctx.strokeStyle = renkCss;
     ctx.stroke();
-    takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 62, renkCss);
+    takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 68, renkCss);
   } else {
-    takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 62, renkCss);
+    takimSimgesiCiz(ctx, renk, x + w / 2, y + h / 2, 72, renkCss);
   }
 }
 
@@ -382,6 +386,6 @@ export function getKartAtlasi(THREE) {
   atlasCiz(ctx);
   atlasTex = new THREE.CanvasTexture(canvas);
   if (THREE.SRGBColorSpace) atlasTex.colorSpace = THREE.SRGBColorSpace;
-  atlasTex.anisotropy = 4;
+  atlasTex.anisotropy = 8;
   return atlasTex;
 }
