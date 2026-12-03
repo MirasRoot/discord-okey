@@ -1315,9 +1315,11 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     if (disposed || !visible || !e) return;
     if (e.ctrlKey || e.altKey || e.metaKey) return;
     if (isEditableTarget(e.target)) return;
-    if (e.key === 'Escape' && rulesOpen) {
-      if (typeof e.preventDefault === 'function') e.preventDefault();
-      setRulesOpen(false);
+    if (rulesOpen) {
+      if (e.key === 'Escape') {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        setRulesOpen(false);
+      }
       return;
     }
     const hamle = kisayolHamlesi(e.key, sonDugmeler);

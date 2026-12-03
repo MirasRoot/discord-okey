@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { createAdminPanel } from './admin.js';
 import { createAvatar } from './avatar.js';
-import { handleBlackjackServerMsg, wrapBlackjackSend } from './blackjack-flow.js';
+import {
+  createBlackjackResumeGuard,
+  handleBlackjackServerMsg,
+  wrapBlackjackSend,
+} from './blackjack-flow.js';
 import { createBlackjackTable3D } from './blackjack-masa3d.js';
 import { createBlackjackUI } from './blackjack-ui.js';
 import { createCameraControls } from './camera-controls.js';
@@ -803,6 +807,7 @@ const net = createNetClient({
     ui.setReconnecting(false);
   },
   onDisconnected() {
+    blackjackResumeGuard.cancel();
     pendingPingId = null;
     currentPingMs = null;
     pendingLocalTeas.length = 0;
@@ -816,6 +821,7 @@ const net = createNetClient({
     }
   },
   onReplaced() {
+    blackjackResumeGuard.cancel();
     pendingPingId = null;
     currentPingMs = null;
     pendingLocalTeas.length = 0;
@@ -874,6 +880,18 @@ const blackjackUI = createBlackjackUI({
   bindKeyboard: false,
 });
 blackjackUI.hide();
+
+function resetBlackjackClientState() {
+  blackjackLeaving.fill(false);
+  bjHudVisible = false;
+  blackjackUI.update(null, null);
+  blackjackUI.hide();
+  if (bjTable3D) bjTable3D.update(null, null);
+}
+
+const blackjackResumeGuard = createBlackjackResumeGuard({
+  onClear: resetBlackjackClientState,
+});
 
 function syncBlackjackHudVisibility(me) {
   const shouldShow = Boolean(me && me.blackjack !== null);
@@ -1186,7 +1204,9 @@ function handleServerMessage(msg) {
     pendingPingId = null;
     lastPingSentAt = -Infinity;
     if (isResume) {
-      // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle
+      // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle;
+      // sunucudan bj_durum gelmezse bayat blackjack durumunu temizlemek için koruyucu kur.
+      blackjackResumeGuard.arm();
       myId = msg.id;
       let me = players.get(myId);
       if (!me) {
@@ -1219,6 +1239,7 @@ function handleServerMessage(msg) {
       return;
     }
 
+    blackjackResumeGuard.cancel();
     clearAllPlayers();
     pendingLocalTeas.length = 0;
     currentPingMs = null;
@@ -1227,10 +1248,7 @@ function handleServerMessage(msg) {
     if (adminPanel) adminPanel.setAdmin(false);
     if (tvController) tvController.setAdmin(false);
     okeyUI.resetOnDisconnect();
-    bjHudVisible = false;
-    blackjackUI.update(null, null);
-    blackjackUI.hide();
-    if (bjTable3D) bjTable3D.update(null, null);
+    resetBlackjackClientState();
     myId = msg.id;
     const me = addPlayer({
       id: msg.id,
@@ -1484,6 +1502,7 @@ function handleServerMessage(msg) {
       ui: blackjackUI,
       showToast: (message, variant) => ui.showToast(message, variant),
       onGorunum: (gorunum) => {
+        blackjackResumeGuard.cancel();
         const list = Array.isArray(gorunum?.koltuklar) ? gorunum.koltuklar : [];
         for (let i = 0; i < blackjackLeaving.length; i++) {
           blackjackLeaving[i] = Boolean(list[i] && list[i].ayrildi);
@@ -1651,7 +1670,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyQ') {
-    if (okeyUI.hasOpenModal()) {
+    if (okeyUI.hasOpenModal() || blackjackUI.isRulesOpen()) {
       return;
     }
     if (me.blackjack !== null) {

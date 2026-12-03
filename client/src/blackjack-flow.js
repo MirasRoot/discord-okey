@@ -609,3 +609,37 @@ export function handleBlackjackServerMsg(
   }
   return false;
 }
+
+/**
+ * `welcome` (`resumed: true`) sonrası sunucudan `bj_durum` gelmezse bayat istemci
+ * blackjack durumunu temizlemek için tek seferlik koruyucu zamanlayıcı oluşturur.
+ */
+export function createBlackjackResumeGuard({
+  onClear,
+  delayMs = 1500,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  let timerId = null;
+
+  function cancel() {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  }
+
+  function arm() {
+    cancel();
+    timerId = setTimer(() => {
+      timerId = null;
+      if (typeof onClear === 'function') onClear();
+    }, delayMs);
+  }
+
+  return {
+    arm,
+    cancel,
+    isPending: () => timerId !== null,
+  };
+}

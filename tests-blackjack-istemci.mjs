@@ -11,6 +11,7 @@ import {
   BJ_AYAR,
   BJ_KURAL_MADDELERI,
   BJ_NASIL_OYNANIR,
+  createBlackjackResumeGuard,
   createClockAnchor,
   durumEtiketi,
   elDegeri,
@@ -22,11 +23,13 @@ import {
   gorunumuNormalizeEt,
   gorunurDugmeler,
   HAMLE,
+  handleBlackjackServerMsg,
   kartDegeri,
   kartMetni,
   kisayolHamlesi,
   KOLTUK_SAYISI,
   koltukBul,
+  koltukOturulabilirMi,
   netMetni,
   normalizeKart,
   normalizeRenk,
@@ -37,6 +40,7 @@ import {
   siradakiEl,
   sonucEtiketi,
 } from './client/src/blackjack-flow.js';
+import { createAdminPanel } from './client/src/admin.js';
 import {
   arkaUV,
   ATLAS_H,
@@ -784,6 +788,409 @@ test('blackjack-ui: BJ_MSG sabitleri, başsız update/kısayol ve innerHTML yasa
 
   const uiKaynak = fs.readFileSync(new URL('./client/src/blackjack-ui.js', import.meta.url), 'utf8');
   assert.equal(/\binnerHTML\b/.test(uiKaynak), false, 'blackjack-ui.js innerHTML kullanmamalı');
+});
+
+function withFakeDom(fn) {
+  function createEl(tag, isFragment = false) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: isFragment ? '#DOCUMENT-FRAGMENT' : String(tag).toUpperCase(),
+      isFragment,
+      id: '',
+      type: '',
+      title: '',
+      textContent: '',
+      value: '',
+      disabled: false,
+      tabIndex: 0,
+      scrollTop: 0,
+      dataset: {},
+      style: {},
+      parentElement: null,
+      children,
+      get childNodes() {
+        return children;
+      },
+      get parentNode() {
+        return el.parentElement;
+      },
+      get className() {
+        return Array.from(classes).join(' ');
+      },
+      set className(val) {
+        classes.clear();
+        for (const c of String(val || '').split(/\s+/)) {
+          if (c) classes.add(c);
+        }
+      },
+      classList: {
+        add(...names) {
+          for (const n of names) if (n) classes.add(n);
+        },
+        remove(...names) {
+          for (const n of names) classes.delete(n);
+        },
+        toggle(name, force) {
+          const next = force === undefined ? !classes.has(name) : Boolean(force);
+          if (next) classes.add(name);
+          else classes.delete(name);
+          return next;
+        },
+        contains(name) {
+          return classes.has(name);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      appendChild(node) {
+        if (!node) return node;
+        if (node.isFragment) {
+          for (const ch of [...node.children]) el.appendChild(ch);
+          return node;
+        }
+        if (node.parentElement) node.parentElement.removeChild(node);
+        node.parentElement = el;
+        children.push(node);
+        return node;
+      },
+      removeChild(node) {
+        const idx = children.indexOf(node);
+        if (idx >= 0) {
+          children.splice(idx, 1);
+          node.parentElement = null;
+        }
+        return node;
+      },
+      replaceChildren(...nodes) {
+        for (const ch of children) ch.parentElement = null;
+        children.length = 0;
+        for (const n of nodes) el.appendChild(n);
+      },
+      contains(node) {
+        let cur = node;
+        while (cur) {
+          if (cur === el) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelectorAll(selector) {
+        const out = [];
+        const match = (node) => {
+          if (selector === 'select[data-seat-key]') {
+            return node.tagName === 'SELECT' && 'seatKey' in node.dataset;
+          }
+          if (selector === 'select[data-bot-masa]') {
+            return node.tagName === 'SELECT' && 'botMasa' in node.dataset;
+          }
+          if (selector.startsWith('.')) {
+            return selector
+              .slice(1)
+              .split('.')
+              .every((c) => node.classList.contains(c));
+          }
+          return node.tagName === selector.toUpperCase();
+        };
+        const walk = (node) => {
+          for (const ch of node.children) {
+            if (match(ch)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(selector) {
+        return el.querySelectorAll(selector)[0] || null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      click() {
+        if (el.disabled) return;
+        for (const fn of [...(listeners.get('click') || [])]) {
+          fn({ target: el, preventDefault() {}, stopPropagation() {} });
+        }
+      },
+    };
+    return el;
+  }
+
+  const head = createEl('head');
+  const body = createEl('body');
+  const fakeDoc = {
+    head,
+    body,
+    activeElement: null,
+    createElement: (tag) => createEl(tag),
+    createElementNS: (_ns, tag) => createEl(tag),
+    createDocumentFragment: () => createEl('#fragment', true),
+    getElementById: (id) =>
+      head.children.find((e) => e.id === id) || body.children.find((e) => e.id === id) || null,
+  };
+  const fakeWin = { addEventListener() {}, removeEventListener() {} };
+
+  const hadDoc = 'document' in globalThis;
+  const origDoc = globalThis.document;
+  const hadWin = 'window' in globalThis;
+  const origWin = globalThis.window;
+  globalThis.document = fakeDoc;
+  globalThis.window = fakeWin;
+  try {
+    return fn({ document: fakeDoc, body });
+  } finally {
+    if (hadDoc) globalThis.document = origDoc;
+    else delete globalThis.document;
+    if (hadWin) globalThis.window = origWin;
+    else delete globalThis.window;
+  }
+}
+
+// --- 8) Kurallar paneli açıkken klavye kilidi (UI + main.js KeyQ) ---
+test('blackjack-ui: rulesOpen iken yalnız Escape işler, H/S/D/P/Q engellenir ve main.js KeyQ bj_kalk göndermez', () => {
+  const gonderilen = [];
+  const ui = createBlackjackUI({ send: (m) => gonderilen.push(m), bindKeyboard: false });
+  const cift8 = [
+    { rutbe: 8, renk: 'Maca' },
+    { rutbe: 8, renk: 'Kupa' },
+  ];
+  ui.update(
+    makeGorunum({
+      asama: 'OyuncuSirasi',
+      sira: { koltuk: 0, el: 0 },
+      koltuklar: [
+        makeKoltuk({
+          fis: 500,
+          bahis: 100,
+          eller: [{ kartlar: cift8, toplam: 16, yumusak: false, durum: 'Oynuyor', bahis: 100 }],
+        }),
+      ],
+    }),
+    0
+  );
+
+  ui.toggleRules();
+  assert.equal(ui.isRulesOpen(), true);
+
+  for (const key of ['h', 'H', 's', 'd', 'p', 'q', 'Q', 'Enter']) {
+    let prevented = false;
+    ui.handleKeyDown({ key, preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, false, `rulesOpen iken ${key} preventDefault yapmamalı`);
+  }
+  assert.deepEqual(gonderilen, [], 'rulesOpen iken hiçbir oyun hamlesi gönderilmemeli');
+  assert.equal(ui.isRulesOpen(), true);
+
+  let escPrevented = false;
+  ui.handleKeyDown({ key: 'Escape', preventDefault: () => { escPrevented = true; } });
+  assert.equal(escPrevented, true);
+  assert.equal(ui.isRulesOpen(), false);
+
+  // Panel kapandıktan sonra kısayollar yeniden çalışır
+  ui.handleKeyDown({ key: 'h' });
+  assert.deepEqual(gonderilen, [{ type: 'bj_hamle', hamle: 'KartCek' }]);
+  ui.dispose();
+
+  // main.js içinde KeyQ kurallar paneli açıkken bj_kalk göndermeden çıkmalı
+  const mainSrc = fs.readFileSync(new URL('./client/src/main.js', import.meta.url), 'utf8');
+  const keyQBlock = mainSrc.match(/if\s*\(e\.code === 'KeyQ'\)\s*\{[\s\S]*?net\.send\(\{\s*t:\s*'bj_kalk'\s*\}\);[\s\S]*?\}/);
+  assert.ok(keyQBlock, 'main.js KeyQ bloğu bulunamadı');
+  assert.ok(
+    keyQBlock[0].includes('blackjackUI.isRulesOpen()') &&
+      keyQBlock[0].indexOf('blackjackUI.isRulesOpen()') <
+        keyQBlock[0].indexOf("net.send({ t: 'bj_kalk' })"),
+    'KeyQ bloğunda blackjackUI.isRulesOpen() kontrolü bj_kalk öncesinde olmalı'
+  );
+});
+
+// --- 9) Oturum devamında (isResume) bayat blackjack durumu koruyucusu ---
+test('blackjack-flow: createBlackjackResumeGuard bj_durum gelmezse temizler, gelirse iptal olur', () => {
+  const scheduled = new Map();
+  let nextId = 1;
+  let clearCount = 0;
+  const guard = createBlackjackResumeGuard({
+    delayMs: 1500,
+    onClear: () => {
+      clearCount += 1;
+    },
+    setTimer: (fn, ms) => {
+      const id = nextId++;
+      scheduled.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: (id) => {
+      scheduled.delete(id);
+    },
+  });
+
+  // 1) bj_durum gelmezse zamanlayıcı dolunca bayat durum temizlenir
+  guard.arm();
+  assert.equal(guard.isPending(), true);
+  assert.equal(scheduled.size, 1);
+  const firstEntry = [...scheduled.values()][0];
+  assert.equal(firstEntry.ms, 1500);
+  scheduled.clear();
+  firstEntry.fn();
+  assert.equal(clearCount, 1);
+  assert.equal(guard.isPending(), false);
+
+  // 2) bj_durum gelirse cancel() çağrılır ve temizleme yapılmaz
+  guard.arm();
+  assert.equal(guard.isPending(), true);
+  guard.cancel();
+  assert.equal(guard.isPending(), false);
+  assert.equal(scheduled.size, 0);
+  assert.equal(clearCount, 1);
+
+  // 3) main.js içinde isResume dalı guard'ı kurar, onGorunum iptal eder, resumed:false sıfırlar
+  const mainSrc = fs.readFileSync(new URL('./client/src/main.js', import.meta.url), 'utf8');
+  assert.ok(mainSrc.includes('blackjackResumeGuard.arm()'));
+  assert.ok(mainSrc.includes('blackjackResumeGuard.cancel()'));
+  assert.ok(mainSrc.includes('resetBlackjackClientState()'));
+});
+
+// --- 10) El ortasında ayrılan koltuk (ayrildi / leavingSeats) ve admin_bj_kaldir istemci testleri ---
+test('ayrildi / leavingSeats: akış, 3D masa halkası ve UI leavingSeats rozeti doğru çalışır', () => {
+  const gAyrildi = makeGorunum({
+    asama: 'OyuncuSirasi',
+    sira: { koltuk: 1, el: 0 },
+    krupiye: { kartlar: [{ rutbe: 7, renk: 'Karo' }, null], toplam: 7 },
+    koltuklar: [
+      makeKoltuk({
+        id: 'p1',
+        ad: 'Ali',
+        fis: 900,
+        bahis: 100,
+        ayrildi: true,
+        eller: [
+          {
+            kartlar: [
+              { rutbe: 10, renk: 'Maca' },
+              { rutbe: 9, renk: 'Kupa' },
+            ],
+            toplam: 19,
+            yumusak: false,
+            durum: 'Durdu',
+            bahis: 100,
+          },
+        ],
+      }),
+      makeKoltuk({
+        id: 'p2',
+        ad: 'Veli',
+        fis: 900,
+        bahis: 100,
+        eller: [
+          {
+            kartlar: [
+              { rutbe: 8, renk: 'Sinek' },
+              { rutbe: 8, renk: 'Karo' },
+            ],
+            toplam: 16,
+            yumusak: false,
+            durum: 'Oynuyor',
+            bahis: 100,
+          },
+        ],
+      }),
+    ],
+  });
+
+  // 1) Akış: ayrildi koltuk oturulabilir değil, koltukBul ayrılanı döndürmez, düğmeler kapalı
+  assert.equal(koltukBul(gAyrildi, 'p1'), null);
+  assert.equal(koltukBul(gAyrildi, 'p2'), 1);
+  assert.equal(koltukOturulabilirMi(gAyrildi, 0), false);
+  assert.equal(koltukOturulabilirMi(gAyrildi, 2), true);
+  assert.equal(Object.values(gorunurDugmeler(gAyrildi, 0)).some(Boolean), false);
+
+  const leavingFlags = [false, false, false, false, false];
+  handleBlackjackServerMsg(
+    { t: 'bj_durum', gorunum: gAyrildi, benim_koltugum: 1 },
+    {
+      onGorunum: (gorunum) => {
+        for (let i = 0; i < leavingFlags.length; i++) {
+          leavingFlags[i] = Boolean(gorunum?.koltuklar?.[i]?.ayrildi);
+        }
+      },
+    }
+  );
+  assert.deepEqual(leavingFlags, [true, false, false, false, false]);
+
+  // 2) 3D Masa: ayrildi:true koltuğun halkası soluk (#9c8f7a, opacity 0.25) ve kartları masada kalır
+  const scene = new THREE.Scene();
+  const masa = createBlackjackTable3D({ THREE, scene, koltukSayisi: 5 });
+  masa.update(gAyrildi, 1);
+  const halka0 = masa.root.getObjectByName('bj-halka-0');
+  assert.ok(halka0);
+  assert.equal(halka0.material.color.getHex(), 0x9c8f7a);
+  assert.equal(halka0.material.opacity, 0.25);
+  assert.equal(masa.durum().kartSayisi, 6);
+  masa.dispose();
+
+  // 3) UI DOM render: leavingSeats rozeti (ETIKET.ayrildi) render edilir, sonraki elde temizlenir
+  withFakeDom(({ body }) => {
+    const ui = createBlackjackUI({ bindKeyboard: false });
+    ui.update(
+      {
+        ...gAyrildi,
+        asama: 'Odeme',
+        koltuklar: [
+          { ...gAyrildi.koltuklar[0], son_net: 100 },
+          gAyrildi.koltuklar[1],
+          { ...makeKoltuk({ id: 'p3', ad: 'Can', ayrildi: true, eller: [] }) },
+          null,
+          null,
+        ],
+      },
+      1
+    );
+    const pills = body.querySelectorAll('.bj-hand-pill.leaving');
+    assert.equal(pills.length, 2);
+    assert.equal(pills[0].children[0].textContent, 'Ali: 19 · +100 fiş');
+    assert.equal(pills[0].children[1].textContent, ETIKET.ayrildi);
+    assert.equal(pills[1].children[0].textContent, 'Can');
+    assert.equal(pills[1].children[1].textContent, ETIKET.ayrildi);
+
+    ui.update(makeGorunum({ asama: 'Bahis', koltuklar: [null, gAyrildi.koltuklar[1]] }), 1);
+    assert.equal(body.querySelectorAll('.bj-hand-pill.leaving').length, 0);
+    ui.dispose();
+  });
+});
+
+test("admin.js: blackjack koltuğundaki oyuncu için 'Blackjack\\'ten kaldır' butonu admin_bj_kaldir gönderir", () => {
+  withFakeDom(() => {
+    const sent = [];
+    const players = [
+      { id: 'p1', name: 'Admin', seat: null, yanci: null, blackjack: null, salon: null, away: false, bot: false },
+      { id: 'p2', name: 'Hedef', seat: null, yanci: null, blackjack: 2, salon: null, away: false, bot: false },
+    ];
+    const panel = createAdminPanel({
+      send: (msg) => sent.push(msg),
+      getPlayers: () => players,
+      getMyId: () => 'p1',
+      getBlockedIds: () => [],
+      getTableInfo: (id) => ({ id, hasSession: false, ongoing: false, dusmus: [false, false, false, false] }),
+      tableCount: 1,
+    });
+    panel.setAdmin(true);
+    panel.sync();
+
+    const buttons = panel.element.querySelectorAll('button');
+    const bjBtns = buttons.filter((b) => b.textContent === "Blackjack'ten kaldır");
+    assert.equal(bjBtns.length, 1, 'yalnız blackjack koltuğunda oturan oyuncu için buton görünmeli');
+    bjBtns[0].click();
+    assert.deepEqual(sent, [{ t: 'admin_bj_kaldir', oyuncu: 'p2' }]);
+  });
 });
 
 console.log(`OK (${passed} blackjack istemci testi geçti)`);

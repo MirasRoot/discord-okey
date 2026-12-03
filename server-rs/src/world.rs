@@ -1082,10 +1082,8 @@ impl World {
                 {
                     deliveries.push(d);
                 }
-            } else if self.blackjack.has_seated_players() || self.blackjack.is_odeme_beklemede() {
-                if let Some(d) = self.build_blackjack_single_delivery(None, tx.clone(), now) {
-                    deliveries.push(d);
-                }
+            } else if let Some(d) = self.build_blackjack_single_delivery(None, tx.clone(), now) {
+                deliveries.push(d);
             }
             return Some((existing_id, deliveries));
         }
@@ -10414,5 +10412,141 @@ mod tests {
         let _ = out2;
         assert_eq!(world.blackjack.seat_of(&p2), None);
         assert!(!world.players.contains_key(&p2));
+    }
+
+    #[test]
+    fn blackjack_resume_masa_bosalmissa_bos_durum_gonderir() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let (kick_tx1, _kick_rx1) = oneshot::channel();
+        let cid1 = world.next_conn_id();
+        let (pid1, del1) = world
+            .handle_join(cid1, Some("Ali"), None, None, None, tx1, kick_tx1, t0)
+            .expect("katılım başarılı olmalı");
+        let w1: Value = serde_json::from_str(&del1[0].payload).expect("welcome JSON");
+        let resume = w1["resume"].as_str().expect("resume").to_owned();
+        drain_json(&mut rx1);
+
+        // Oyuncu oturur, sonra bağlantısı kopar ve süre dolunca koltuktan kaldırılır (masa tamamen boşalır)
+        let s0 = BLACKJACK_SEATS[0];
+        place(&mut world, &pid1, s0.stand_x, s0.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&pid1, 0, t0));
+        assert!(world.has_active_blackjack_game());
+        drain_json(&mut rx1);
+
+        let t_disc = t0 + Duration::from_secs(1);
+        dispatch_deliveries(world.mark_disconnected(&pid1, cid1, t_disc));
+        dispatch_deliveries(world.tick_blackjack(t_disc + Duration::from_secs(45)));
+        assert!(!world.blackjack.has_seated_players());
+        assert!(!world.blackjack.is_odeme_beklemede());
+        assert_eq!(world.players[&pid1].blackjack, None);
+
+        // Oyuncu resume jetonuyla geri bağlanınca masa boşalmış olsa bile boş bj_durum almalı
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let (kick_tx2, _kick_rx2) = oneshot::channel();
+        let cid2 = world.next_conn_id();
+        let (pid2, del2) = world
+            .handle_join(cid2, Some("Ali"), Some(&resume), None, None, tx2, kick_tx2, t_disc + Duration::from_secs(46))
+            .expect("resume başarılı olmalı");
+        assert_eq!(pid2, pid1);
+        dispatch_deliveries(del2);
+
+        let msgs = drain_json(&mut rx2);
+        let welcome2 = msgs.iter().find(|m| m["t"] == "welcome").expect("welcome bekleniyordu");
+        assert_eq!(welcome2["resumed"], true);
+        let bj_durum = msgs
+            .iter()
+            .find(|m| m["t"] == "bj_durum")
+            .expect("masa boşalmışken de resume ile bj_durum gönderilmeli");
+        assert!(bj_durum["benim_koltugum"].is_null());
+        assert_eq!(bj_durum["gorunum"]["asama"], "Bahis");
+        assert!(bj_durum["gorunum"]["krupiye"]["kartlar"].as_array().unwrap().is_empty());
+        assert!(bj_durum["gorunum"]["koltuklar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(Value::is_null));
+    }
+
+    #[test]
+    fn blackjack_admin_kaldir_el_ortasinda_ayrildi_ve_oturma_koltuk_bosaliyor() {
+        use crate::blackjack::{BlackjackTiming, BJ_BAHIS_SURESI, BJ_ODEME_BEKLEME};
+        use blackjack_kural::{Ayakkabi, Ayarlar, Kart, Renk, Rutbe};
+
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                Kart::yeni(Renk::Maca, Rutbe::On),    // p1 k1
+                Kart::yeni(Renk::Kupa, Rutbe::Dokuz), // p2 k1
+                Kart::yeni(Renk::Karo, Rutbe::Yedi),  // D açık
+                Kart::yeni(Renk::Sinek, Rutbe::Dokuz),// p1 k2 (19)
+                Kart::yeni(Renk::Maca, Rutbe::Dokuz), // p2 k2 (18)
+                Kart::yeni(Renk::Kupa, Rutbe::On),    // D kapalı (17)
+            ],
+            6,
+        );
+        world.blackjack =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+
+        let (admin_pid, mut admin_rx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (p1, mut rx1) = join_plain(&mut world, "Birinci", t0);
+        let (p2, mut rx2) = join_plain(&mut world, "Ikinci", t0);
+        let (p3, mut rx3) = join_plain(&mut world, "Ucuncu", t0);
+
+        let s0 = BLACKJACK_SEATS[0];
+        let s1 = BLACKJACK_SEATS[1];
+        place(&mut world, &p1, s0.stand_x, s0.stand_z);
+        place(&mut world, &p2, s1.stand_x, s1.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&p1, 0, t0));
+        dispatch_deliveries(world.handle_bj_otur(&p2, 1, t0));
+        dispatch_deliveries(world.handle_bj_bahis(&p1, 100, t0));
+        dispatch_deliveries(world.handle_bj_bahis(&p2, 100, t0));
+
+        let t_deal = t0 + BJ_BAHIS_SURESI;
+        dispatch_deliveries(world.tick_blackjack(t_deal));
+        assert_eq!(world.blackjack.masa.sira().map(|s| s.koltuk), Some(0));
+        drain_json(&mut admin_rx);
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+        drain_json(&mut rx3);
+
+        // El ortasında admin p1'i koltuk 0'dan kaldırır -> ayrildi: true, sıra p2'ye geçer
+        dispatch_deliveries(world.handle_admin_bj_kaldir(&admin_pid, &p1, t_deal));
+        assert_eq!(world.players[&p1].blackjack, None);
+        assert_eq!(world.blackjack.seat_of(&p1), None);
+        assert_eq!(world.blackjack.masa.sira().map(|s| s.koltuk), Some(1));
+
+        let m1 = drain_json(&mut rx1);
+        assert!(m1.iter().any(|m| m["t"] == "bj_hata" && m["kod"] == "admin_kaldirdi"));
+        let m2 = drain_json(&mut rx2);
+        let durum2 = m2
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "bj_durum")
+            .expect("p2 bj_durum bekleniyordu");
+        assert_eq!(durum2["gorunum"]["koltuklar"][0]["ayrildi"], true);
+        assert_eq!(durum2["gorunum"]["koltuklar"][0]["id"], p1);
+
+        // El bitmeden başka oyuncu koltuk 0'a oturmaya çalışırsa KoltukBosaliyor reddi alır
+        place(&mut world, &p3, s0.stand_x, s0.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&p3, 0, t_deal));
+        assert_eq!(world.players[&p3].blackjack, None);
+        let m3 = drain_json(&mut rx3);
+        assert!(m3
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "koltuk_bosaliyor"));
+
+        // El ve ödeme beklemesi bitince koltuk 0 boşalır ve p3 oturabilir
+        let t_end = t_deal + Duration::from_secs(1);
+        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, t_end));
+        dispatch_deliveries(world.tick_blackjack(t_end + BJ_ODEME_BEKLEME));
+        dispatch_deliveries(world.handle_bj_otur(&p3, 0, t_end + BJ_ODEME_BEKLEME));
+        assert_eq!(world.players[&p3].blackjack, Some(0));
     }
 }
