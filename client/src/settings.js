@@ -444,6 +444,7 @@ export function createSettingsPanel({
   onOpenChange = null,
   onVolumeInput = null,
   onPerfFallback = null,
+  onResetTeamScorePos = null,
   extraSectionEl = null,
   onSync = null,
   onFocusExtra = null,
@@ -511,6 +512,25 @@ export function createSettingsPanel({
   puanRow.appendChild(puanLabel);
   puanRow.appendChild(puanBtn);
   list.appendChild(puanRow);
+
+  // 1b) Takım puan paneli konumunu sıfırla
+  if (typeof onResetTeamScorePos === 'function') {
+    const resetPosRow = document.createElement('div');
+    resetPosRow.className = 'settings-row';
+    const resetPosLabel = document.createElement('span');
+    resetPosLabel.className = 'settings-label';
+    resetPosLabel.textContent = 'Takım puan paneli konumu';
+    const resetPosBtn = document.createElement('button');
+    resetPosBtn.type = 'button';
+    resetPosBtn.className = 'okey-btn';
+    resetPosBtn.textContent = 'Konumu Sıfırla';
+    resetPosBtn.addEventListener('click', () => {
+      onResetTeamScorePos();
+    });
+    resetPosRow.appendChild(resetPosLabel);
+    resetPosRow.appendChild(resetPosBtn);
+    list.appendChild(resetPosRow);
+  }
 
   // 2) Ses (Ana ses, Müzik, Efektler)
   addGroup('Ses');

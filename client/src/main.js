@@ -962,6 +962,9 @@ settingsPanel = createSettingsPanel({
   onPerfFallback(next) {
     perf.setPerfVisible(next);
   },
+  onResetTeamScorePos() {
+    if (okeyUI) okeyUI.resetTeamScorebookPosition();
+  },
 });
 
 const tableLamps = [];
