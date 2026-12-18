@@ -238,46 +238,182 @@ function orderTableMeldTiles(md, okey) {
   return ordered;
 }
 
-// Grupları 2xRACK_COLS yuvaya yerleştirir; sığarsa gruplar arasına 1 boşluk koyar
-function placeGroupsIntoRack(groups) {
+// Bölünmez grupları (seri/per/çift) bir yerleşim stratejisiyle sıralara koyar.
+// sequential: sıra indeksi yalnız ileri gider (grup sırası korunur); değilse ilk sığan sıra.
+// allowNoGap: boşluklu sığmayan grup, boşluksuz (yan bloğa yapışık) konabilir.
+// Dönüş: her sıra için { segs: [{ ids, gap }], used } ya da sığmazsa null. Grup asla iki sıraya bölünmez.
+function packAtomicGroups(atomics, rowCount, sequential, allowNoGap, tailSet) {
+  const rows = [];
+  for (let r = 0; r < rowCount; r++) rows.push({ segs: [], used: 0 });
+  let minRow = 0;
+  for (let gi = 0; gi < atomics.length; gi++) {
+    const g = atomics[gi];
+    let placed = false;
+    for (let pass = 0; pass < (allowNoGap ? 2 : 1) && !placed; pass++) {
+      for (let r = sequential ? minRow : 0; r < rowCount; r++) {
+        const row = rows[r];
+        const gap = row.used > 0 && pass === 0 ? 1 : 0;
+        if (row.used + gap + g.length > RACK_COLS) continue;
+        row.segs.push({ ids: g, gap, rank: tailSet && tailSet.has(g) ? 2 : 0 });
+        row.used += gap + g.length;
+        if (sequential) minRow = r;
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) return null;
+  }
+  return rows;
+}
+
+// Gevşek taşları (hiçbir gruba girmeyen) sıraların kalan yerine dağıtır; gerekirse sıralar
+// arasında bölünür. Önce her sırada gruplardan 1 boşlukla ayırmayı dener; sığmazsa
+// (allowNoGap) en az sayıda sırada boşluğu kaldırır ve o sıraya yalnız artanı koyar,
+// böylece en az blok bozulur. Sığmazsa false.
+function fillLooseTiles(rows, loose, allowNoGap) {
+  if (loose.length === 0) return true;
+  const masks = [];
+  for (let m = 0; m < 1 << rows.length; m++) masks.push(m); // bit r = 1 → r. sırada boşluk yok
+  const bitCount = (m) => m.toString(2).replace(/0/g, '').length;
+  masks.sort((a, b) => bitCount(a) - bitCount(b) || a - b);
+  for (const mask of masks) {
+    if (mask !== 0 && !allowNoGap) break;
+    const caps = rows.map((row, r) => {
+      const gap = row.used > 0 && !(mask & (1 << r)) ? 1 : 0;
+      return { gap, cap: Math.max(0, RACK_COLS - row.used - gap) };
+    });
+    const total = caps.reduce((acc, c) => acc + c.cap, 0);
+    if (total < loose.length) continue;
+    // Boşluklu sıralar önce dolar; boşluksuz sıra yalnız artanı alır
+    const order = rows
+      .map((_, r) => r)
+      .sort((a, b) => (caps[a].gap === 0 && rows[a].used > 0) - (caps[b].gap === 0 && rows[b].used > 0) || a - b);
+    const takes = new Array(rows.length).fill(0);
+    let left = loose.length;
+    for (const r of order) {
+      takes[r] = Math.min(caps[r].cap, left);
+      left -= takes[r];
+    }
+    let idx = 0;
+    for (let r = 0; r < rows.length; r++) {
+      if (takes[r] <= 0) continue;
+      rows[r].segs.push({ ids: loose.slice(idx, idx + takes[r]), gap: caps[r].gap, rank: 1 });
+      rows[r].used += caps[r].gap + takes[r];
+      idx += takes[r];
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Grupları 2xRACK_COLS yuvaya yerleştirir.
+ * - `atomics`: bölünmez bloklar (seri, per, çift, tek kalan okey). Asla iki sıraya bölünmez;
+ *   aralarına 1 boşluk konur ki ıstakada ayrı blok sayılsınlar.
+ * - `loose`: hiçbir gruba girmeyen taşlar; sıralar arasında bölünebilir, gruplardan boşlukla ayrılır.
+ * Strateji sırası: grup sırasını koruyan yerleşim → ilk sığan sıra → büyükten küçüğe →
+ * (sığmıyorsa) en az yapışıklıkla boşluksuz → son çare ardışık doldurma. Hiçbir taş kaybolmaz.
+ */
+function placeGroupsIntoRack(atomicsIn, looseIn = [], tailIn = []) {
   const slots = new Array(RACK_SIZE).fill(null);
-  const flatCount = groups.reduce((acc, g) => acc + g.length, 0);
+  const tails = tailIn.filter((g) => g.length > 0);
+  const tailSet = new Set(tails);
+  const atomics = atomicsIn.filter((g) => g.length > 0).concat(tails);
+  const loose = looseIn.slice();
+  const rowCount = Math.floor(RACK_SIZE / RACK_COLS);
+  const flatCount = atomics.reduce((acc, g) => acc + g.length, 0) + loose.length;
   if (flatCount === 0) return slots;
 
-  const nonEmpty = groups.filter((g) => g.length > 0);
-  // Önce satır sonlarına dikkat ederek 1 boşluklu yerleştirme dene
-  const spaced = new Array(RACK_SIZE).fill(null);
-  let cursor = 0;
-  let fitsSpaced = true;
+  const bySizeDesc = atomics
+    .map((g, i) => ({ g, i }))
+    .sort((a, b) => b.g.length - a.g.length || a.i - b.i)
+    .map((x) => x.g);
+  const strategies = [
+    [atomics, true, false],
+    [atomics, false, false],
+    [bySizeDesc, false, false],
+    [atomics, false, true],
+    [bySizeDesc, false, true],
+  ];
 
-  for (let gi = 0; gi < nonEmpty.length; gi++) {
-    const g = nonEmpty[gi];
-    const row = Math.floor(cursor / RACK_COLS);
-    const col = cursor % RACK_COLS;
-    if (row === 0 && col > 0 && col + g.length > RACK_COLS && g.length <= RACK_COLS) {
-      cursor = RACK_COLS; // 2. sıraya temiz geç
+  for (let si = 0; si < strategies.length; si++) {
+    const [order, sequential, allowNoGap] = strategies[si];
+    const rows = packAtomicGroups(order, rowCount, sequential, allowNoGap, tailSet);
+    if (!rows) continue;
+    if (!fillLooseTiles(rows, loose, allowNoGap)) continue;
+    for (let r = 0; r < rowCount; r++) {
+      let cursor = r * RACK_COLS;
+      // Görsel sıra: gruplar → gevşek taşlar → sona kalacak bloklar (ör. katkısız okey).
+      // Her segment kendi boşluğunu taşır; yer değişince yalnız ilk segmentin boşluğu takas edilir.
+      const orig = rows[r].segs;
+      const segs = orig.slice().sort((a, b) => a.rank - b.rank);
+      const gapOf = new Map(orig.map((sg) => [sg, sg.gap]));
+      if (segs.length > 0 && segs[0] !== orig[0]) {
+        gapOf.set(orig[0], gapOf.get(segs[0]));
+        gapOf.set(segs[0], 0);
+      }
+      for (let si = 0; si < segs.length; si++) {
+        const seg = segs[si];
+        cursor += gapOf.get(seg);
+        for (let i = 0; i < seg.ids.length; i++) slots[cursor++] = seg.ids[i];
+      }
     }
-    if (cursor + g.length > RACK_SIZE) {
-      fitsSpaced = false;
+    return slots;
+  }
+
+  // Sıkışık el (ör. 11 çift): grupları boşluksuz sıralara dağıt, kalan yuvaları soldan
+  // başlayarak bloklar arasına boşluk olarak koy. Grup yine iki sıraya bölünmez.
+  const compact = [];
+  const tileCount = [];
+  for (let r = 0; r < rowCount; r++) {
+    compact.push([]);
+    tileCount.push(0);
+  }
+  let compactOk = true;
+  for (const g of atomics) {
+    // En boş sıraya koy: sıralar dengelenir, her sırada boşluğa daha çok yer kalır
+    let r = -1;
+    for (let k = 0; k < rowCount; k++) {
+      if (tileCount[k] + g.length > RACK_COLS) continue;
+      if (r < 0 || tileCount[k] < tileCount[r]) r = k;
+    }
+    if (r < 0) {
+      compactOk = false;
       break;
     }
-    for (let i = 0; i < g.length; i++) {
-      spaced[cursor++] = g[i];
+    compact[r].push(g);
+    tileCount[r] += g.length;
+  }
+  if (compactOk) {
+    let li = 0;
+    for (let r = 0; r < rowCount && li < loose.length; r++) {
+      const take = Math.min(RACK_COLS - tileCount[r], loose.length - li);
+      if (take > 0) {
+        compact[r].push(loose.slice(li, li + take));
+        tileCount[r] += take;
+        li += take;
+      }
     }
-    if (gi + 1 < nonEmpty.length && cursor % RACK_COLS !== 0 && cursor < RACK_SIZE) {
-      cursor += 1;
+    if (li >= loose.length) {
+      for (let r = 0; r < rowCount; r++) {
+        let free = RACK_COLS - tileCount[r];
+        let cursor = r * RACK_COLS;
+        compact[r].forEach((seg, si) => {
+          if (si > 0 && free > 0) {
+            cursor += 1;
+            free -= 1;
+          }
+          for (let i = 0; i < seg.length; i++) slots[cursor++] = seg[i];
+        });
+      }
+      return slots;
     }
   }
 
-  if (fitsSpaced) return spaced;
-
-  // Sığmazsa boşluksuz ardışık yerleştir
+  // Son çare (2x15'e 22 taşta pratikte ulaşılmaz): ardışık doldur, taş kaybetme
   let idx = 0;
-  for (let gi = 0; gi < nonEmpty.length; gi++) {
-    const g = nonEmpty[gi];
-    for (let i = 0; i < g.length && idx < RACK_SIZE; i++) {
-      slots[idx++] = g[i];
-    }
+  for (const g of atomics.concat([loose])) {
+    for (let i = 0; i < g.length && idx < RACK_SIZE; i++) slots[idx++] = g[i];
   }
   return slots;
 }
@@ -559,10 +695,11 @@ export function sortRackAsSeri(handTiles, okey) {
     })
     .map((item) => item.ft.id);
 
-  if (leftovers.length > 0) groups.push(leftovers);
-  if (availJokers.length > 0) groups.push(availJokers.map((ft) => ft.id));
+  // Hiçbir seriye katılmayan okey(ler) kendi bloğunda (gevşek taşlarla yan yana gelip
+  // istemeden geçerli bir blok oluşturmasın)
+  const tail = availJokers.length > 0 ? [availJokers.map((ft) => ft.id)] : [];
 
-  return placeGroupsIntoRack(groups);
+  return placeGroupsIntoRack(groups, leftovers, tail);
 }
 
 export function sortRackAsCift(handTiles, okey) {
@@ -615,11 +752,10 @@ export function sortRackAsCift(handTiles, okey) {
     }
   }
   const restSingles = singles.filter((s) => !usedSingles.has(s)).map((s) => s.ids[0]);
-  if (restSingles.length > 0) groups.push(restSingles);
   // Eşleşmeyen okeyler tekli bloklar: iki okey yan yana 2'li blok (geçersiz çift) olmasın
   for (const id of leftoverJokers) groups.push([id]);
 
-  return placeGroupsIntoRack(groups);
+  return placeGroupsIntoRack(groups, restSingles);
 }
 
 /**

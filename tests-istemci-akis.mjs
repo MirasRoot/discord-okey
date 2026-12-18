@@ -1576,6 +1576,48 @@ test('sortRackAsCift: iki okey yan yana 2li blok olmaz, tek taşlarla çift olur
   assert.deepEqual(b2.flat().sort((a, b) => a - b), [1, 2, 3, 4, 7, 8]);
 });
 
+// --- 13b) Diz: sıkışık ıstakada gruplar yapışmaz, sıra sonundan bölünmez (2026-12-19) ---
+test('sortRackAsSeri: 22 taşlık yapılı elde seri/perler ayrı blok kalır, iki sıraya bölünmez', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Kirmizi', sayi: 12 };
+  let id = 1;
+  const run = (renk, a, b) => {
+    const out = [];
+    for (let s = a; s <= b; s++) out.push(normal(id++, renk, s));
+    return out;
+  };
+  // Eski yerleşim bu elde (boşluklu sığmayınca) tüm grupları boşluksuz yapıştırıyordu
+  const hand = [
+    ...run('Sari', 4, 6), ...run('Sari', 2, 7), ...run('Kirmizi', 6, 10),
+    normal(id++, 'Sari', 10), normal(id++, 'Mavi', 10), normal(id++, 'Siyah', 10),
+    normal(id++, 'Kirmizi', 9), normal(id++, 'Sari', 9), normal(id++, 'Mavi', 9),
+    normal(id++, 'Siyah', 6), normal(id++, 'Siyah', 1), normal(id++, 'Mavi', 13),
+  ];
+  const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
+  const slots = sortRackAsSeri(hand, okey);
+  assert.equal(slots.filter((x) => x !== null).length, hand.length);
+  const ev = evaluateRackBlocks(slots, tilesById, okey);
+  // 3 seri + 2 per geçerli blok olarak tanınmalı
+  assert.equal(ev.blocks.filter((b) => b.tur === 'Seri').length, 3);
+  assert.ok(ev.blocks.filter((b) => b.tur === 'Per').length >= 1);
+});
+
+test('sortRackAsCift: 8 çift + 6 tek taşta her çift ayrı 2li blok, tekler çiftlere yapışmaz', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Kirmizi', sayi: 1 };
+  const hand = [];
+  let id = 1;
+  const pairs = [['Sari', 2], ['Sari', 9], ['Mavi', 4], ['Mavi', 8], ['Siyah', 5], ['Siyah', 11], ['Kirmizi', 7], ['Kirmizi', 10]];
+  for (const [r, s] of pairs) hand.push(normal(id++, r, s), normal(id++, r, s));
+  for (const [r, s] of [['Sari', 13], ['Mavi', 1], ['Siyah', 3], ['Kirmizi', 4], ['Sari', 6], ['Mavi', 12]]) hand.push(normal(id++, r, s));
+  const slots = sortRackAsCift(hand, okey);
+  const blocks = extractRackBlocks(slots);
+  const pairBlocks = blocks.filter((b) => b.length === 2);
+  assert.equal(pairBlocks.length, 8);
+  for (const b of pairBlocks) assert.equal(b[1] - b[0], 1, `çift bozulmuş: ${b}`);
+  assert.equal(blocks.flat().length, hand.length);
+});
+
 // --- 14) Doku dikişi giderme (makeTileable) ---
 function meanHalfLumaDiff(img) {
   const { width: w, height: h, data } = img;
