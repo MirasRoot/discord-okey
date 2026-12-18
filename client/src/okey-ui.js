@@ -289,10 +289,24 @@ function fillLooseTiles(rows, loose, allowNoGap) {
       .map((_, r) => r)
       .sort((a, b) => (caps[a].gap === 0 && rows[a].used > 0) - (caps[b].gap === 0 && rows[b].used > 0) || a - b);
     const takes = new Array(rows.length).fill(0);
-    let left = loose.length;
-    for (const r of order) {
-      takes[r] = Math.min(caps[r].cap, left);
-      left -= takes[r];
+    // Tek sıraya sığıyorsa bölme: gevşek taşlar tek blok halinde, en sondaki uygun sırada
+    // Sona kalacak blok (okey) hangi sıradaysa gevşek taşlar onun önünde dursun
+    let whole = rows.findIndex((row) => row.segs.some((sg) => sg.rank === 2));
+    if (whole >= 0 && caps[whole].cap < loose.length) whole = -1;
+    for (let r = rows.length - 1; whole < 0 && r >= 0; r--) {
+      if (caps[r].cap >= loose.length) {
+        whole = r;
+        break;
+      }
+    }
+    if (whole >= 0) {
+      takes[whole] = loose.length;
+    } else {
+      let left = loose.length;
+      for (const r of order) {
+        takes[r] = Math.min(caps[r].cap, left);
+        left -= takes[r];
+      }
     }
     let idx = 0;
     for (let r = 0; r < rows.length; r++) {

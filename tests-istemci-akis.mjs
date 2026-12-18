@@ -1590,8 +1590,8 @@ test('sortRackAsSeri: 22 taşlık yapılı elde seri/perler ayrı blok kalır, i
   const hand = [
     ...run('Sari', 4, 6), ...run('Sari', 2, 7), ...run('Kirmizi', 6, 10),
     normal(id++, 'Sari', 10), normal(id++, 'Mavi', 10), normal(id++, 'Siyah', 10),
-    normal(id++, 'Kirmizi', 9), normal(id++, 'Sari', 9), normal(id++, 'Mavi', 9),
-    normal(id++, 'Siyah', 6), normal(id++, 'Siyah', 1), normal(id++, 'Mavi', 13),
+    normal(id++, 'Sari', 9), normal(id++, 'Mavi', 9), normal(id++, 'Siyah', 9),
+    normal(id++, 'Siyah', 1), normal(id++, 'Mavi', 13),
   ];
   const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
   const slots = sortRackAsSeri(hand, okey);
@@ -1599,7 +1599,8 @@ test('sortRackAsSeri: 22 taşlık yapılı elde seri/perler ayrı blok kalır, i
   const ev = evaluateRackBlocks(slots, tilesById, okey);
   // 3 seri + 2 per geçerli blok olarak tanınmalı
   assert.equal(ev.blocks.filter((b) => b.tur === 'Seri').length, 3);
-  assert.ok(ev.blocks.filter((b) => b.tur === 'Per').length >= 1);
+  assert.equal(hand.length, 22);
+  assert.equal(ev.blocks.filter((b) => b.tur === 'Per').length, 2);
 });
 
 test('sortRackAsCift: 8 çift + 6 tek taşta her çift ayrı 2li blok, tekler çiftlere yapışmaz', () => {
