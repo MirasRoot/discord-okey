@@ -804,6 +804,23 @@
         display: none;
       }
 
+      #okey-scorebook.scorebook-draggable .scorebook-head {
+        touch-action: none;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: grab;
+      }
+
+      #okey-scorebook.scorebook-dragging,
+      #okey-scorebook.scorebook-dragging .scorebook-head {
+        cursor: grabbing;
+      }
+
+      #okey-scorebook.scorebook-draggable:focus-visible {
+        outline: 2px solid #ffd580;
+        outline-offset: 2px;
+      }
+
       #okey-scorebook.collapsed {
         width: auto;
         padding: 3px 6px 3px 12px;

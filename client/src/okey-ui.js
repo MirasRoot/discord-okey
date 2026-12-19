@@ -16,6 +16,7 @@ import {
 } from './okey-flow.js';
 import { createOkeyHUD } from './okey-hud.js';
 import { playOkeySound } from './okey-sound.js';
+import { attachTeamScorebookDrag } from './scorebook-drag.js';
 
 // Istaka boyutu tek kaynaktan (2x15 = 30 yuva; en fazla 22 taş + düzenleme boşlukları)
 import { RACK_COLS, RACK_SIZE } from './okey-tiles.js';
@@ -1054,6 +1055,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
   // Puan defteri katlama durumu (3D masada varsayılan katlı)
   let scorebookCollapsed = true;
   let lastScorebookSig = '';
+  const scorebookDrag = attachTeamScorebookDrag(scorebookEl);
 
   // İnce DOM HUD
   const hud = createOkeyHUD({
@@ -1835,6 +1837,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     if (!visible) {
       if (lastScorebookSig !== 'hidden') {
         lastScorebookSig = 'hidden';
+        scorebookDrag.setEnabled(false);
         scorebookEl.classList.add('hidden');
         scorebookEl.replaceChildren();
       }
@@ -1901,7 +1904,11 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     head.appendChild(toggleBtn);
     scorebookEl.appendChild(head);
 
-    if (scorebookCollapsed) return;
+    if (scorebookCollapsed) {
+      scorebookDrag.setEnabled(isTakimli);
+      scorebookDrag.syncBounds();
+      return;
+    }
 
     const body = document.createElement('div');
     body.className = 'scorebook-body';
@@ -2026,6 +2033,8 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
 
     scorebookEl.appendChild(body);
     ts.animatedRowCount = defter.el_gecmisi.length;
+    scorebookDrag.setEnabled(isTakimli);
+    scorebookDrag.syncBounds();
   }
 
   // --- Render: Lobi (4 sandalye dolmayı bekliyor) ---
@@ -3355,6 +3364,7 @@ export function createOkeyUI({ send, showToast, onStand, showScoreIndicator: ini
     getSpectatingTableId: () => spectatingTableId,
     setSpectating,
     setScoreIndicator,
+    resetTeamScorebookPosition: () => scorebookDrag.resetPosition(),
     isOpen,
     hasOpenModal,
     closeModal,
