@@ -1576,6 +1576,34 @@ test('sortRackAsCift: iki okey yan yana 2li blok olmaz, tek taşlarla çift olur
   assert.deepEqual(b2.flat().sort((a, b) => a - b), [1, 2, 3, 4, 7, 8]);
 });
 
+// --- 13c) Seri diz: seri/per çakışmasında en yüksek toplam (Miraç 2026-12-19) ---
+test('sortRackAsSeri: K11-12-13 + iki 13 varken 13 seriye değil 13lü pere gider (39 > 36)', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Sari', sayi: 1 };
+  const hand = [
+    normal(1, 'Kirmizi', 11), normal(2, 'Kirmizi', 12), normal(3, 'Kirmizi', 13),
+    normal(4, 'Mavi', 13), normal(5, 'Siyah', 13), normal(6, 'Sari', 4),
+  ];
+  const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
+  const ev = evaluateRackBlocks(sortRackAsSeri(hand, okey), tilesById, okey);
+  assert.equal(ev.total, 39);
+  assert.equal(ev.blocks.length, 1);
+  assert.equal(ev.blocks[0].tur, 'Per');
+
+  // K9-13 + iki 13: K9-12 serisi (42) + 13'lü per (39) = 81 > K9-13 (55)
+  const hand2 = [
+    normal(1, 'Kirmizi', 9), normal(2, 'Kirmizi', 10), normal(3, 'Kirmizi', 11),
+    normal(4, 'Kirmizi', 12), normal(5, 'Kirmizi', 13), normal(6, 'Mavi', 13), normal(7, 'Siyah', 13),
+  ];
+  const t2 = new Map(hand2.map((ft) => [ft.id, ft]));
+  assert.equal(evaluateRackBlocks(sortRackAsSeri(hand2, okey), t2, okey).total, 81);
+
+  // Okey per'i tamamlar: iki 13 + okey = 39
+  const hand3 = [normal(1, 'Mavi', 13), normal(2, 'Siyah', 13), normal(3, 'Sari', 1), normal(4, 'Kirmizi', 2)];
+  const t3 = new Map(hand3.map((ft) => [ft.id, ft]));
+  assert.equal(evaluateRackBlocks(sortRackAsSeri(hand3, okey), t3, okey).total, 39);
+});
+
 // --- 13b) Diz: sıkışık ıstakada gruplar yapışmaz, sıra sonundan bölünmez (2026-12-19) ---
 test('sortRackAsSeri: 22 taşlık yapılı elde seri/perler ayrı blok kalır, iki sıraya bölünmez', () => {
   const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
@@ -1597,8 +1625,9 @@ test('sortRackAsSeri: 22 taşlık yapılı elde seri/perler ayrı blok kalır, i
   const slots = sortRackAsSeri(hand, okey);
   assert.equal(slots.filter((x) => x !== null).length, hand.length);
   const ev = evaluateRackBlocks(slots, tilesById, okey);
-  // 3 seri + 2 per geçerli blok olarak tanınmalı
-  assert.equal(ev.blocks.filter((b) => b.tur === 'Seri').length, 3);
+  // Sarı 2-7 + 4-6 (42) + Kırmızı 6-10 (40) + 10'lu per (30) + 9'lu per (27) = 139; 20 taş dizide
+  assert.equal(ev.total, 139);
+  assert.equal(ev.blocks.reduce((acc, b) => acc + b.count, 0), 20);
   assert.equal(hand.length, 22);
   assert.equal(ev.blocks.filter((b) => b.tur === 'Per').length, 2);
 });

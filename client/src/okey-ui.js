@@ -582,6 +582,161 @@ function applyJokerSeriMove(seriGroups, used, move) {
   }
 }
 
+const SERI_COLORS = ['Sari', 'Mavi', 'Siyah', 'Kirmizi'];
+const OPT_NODE_LIMIT = 300000;
+
+/**
+ * Seri/per bölüşümünü toplam değeri en yüksek olacak şekilde tam aramayla seçer
+ * (açgözlü "önce en uzun seri" yerine: ör. K11-12-13 + iki 13 → 13'lü per 39 > seri 36).
+ * Okeyler de aramaya katılır (seri boşluğu/ucu ya da per eksiği). Eşitlikte daha çok taş
+ * kullanan seçilir. Arama bütçesi aşılırsa null döner (çağıran açgözlü yola düşer).
+ * Dönüş: { melds: [{ tur, keys: [renkIdx*13+sayi-1], jokers }], jokersLeft } | null
+ */
+function optimalSeriPerMelds(counts, jokerCount) {
+  const memo = new Map();
+  let nodes = 0;
+  const realTas = (k) => ({ Normal: { renk: SERI_COLORS[Math.floor(k / 13)], sayi: (k % 13) + 1 } });
+  const better = (a, b) => !b || a.value > b.value || (a.value === b.value && a.tiles > b.tiles);
+
+  function solve(j) {
+    let first = -1;
+    for (let k = 0; k < 52; k++) {
+      if (counts[k] > 0) {
+        first = k;
+        break;
+      }
+    }
+    if (first < 0) return { value: 0, tiles: 0, melds: [], jokersLeft: j };
+    const key = counts.join('') + '|' + j;
+    if (memo.has(key)) return memo.get(key);
+    if (++nodes > OPT_NODE_LIMIT) throw new Error('budget');
+
+    // a) En küçük taş hiçbir dizide yer almaz
+    counts[first] -= 1;
+    let best = solve(j);
+    counts[first] += 1;
+
+    const tryMeld = (tur, keys, useJ, tasList) => {
+      const ev = tur === 'Seri' ? evalSeri(tasList, null) : evalPer(tasList, null);
+      if (!ev) return;
+      for (const k of keys) counts[k] -= 1;
+      const sub = solve(j - useJ);
+      for (const k of keys) counts[k] += 1;
+      const cand = {
+        value: sub.value + ev.deger,
+        tiles: sub.tiles + keys.length + useJ,
+        melds: null,
+        jokersLeft: sub.jokersLeft,
+        _sub: sub,
+        _meld: { tur, keys, jokers: useJ },
+      };
+      if (better(cand, best)) best = cand;
+    };
+    const jokerTas = (n) => new Array(n).fill(null);
+
+    // b) En küçük taş = serinin en küçük gerçek taşı (aynı renk, ardışık; boşluk okeyle)
+    const c = Math.floor(first / 13);
+    const s0 = first % 13;
+    const runKeys = [first];
+    let gaps = 0;
+    for (let s = s0 + 1; s <= 12; s++) {
+      const k = c * 13 + s;
+      if (counts[k] > 0) {
+        runKeys.push(k);
+      } else {
+        gaps += 1;
+        if (gaps > j) break;
+        continue; // boşluk: okey dolduracak (bu uçta biten seri boşlukla bitmez)
+      }
+      for (let ext = 0; gaps + ext <= j; ext++) {
+        const n = runKeys.length + gaps + ext;
+        if (n < 3 || n > 13) continue;
+        const list = runKeys.map(realTas).concat(jokerTas(gaps + ext));
+        tryMeld('Seri', runKeys.slice(), gaps + ext, list);
+      }
+    }
+    // Tek gerçek taşlı seri (yalnız okeylerle): 1 taş + 2 okey
+    if (j >= 2) tryMeld('Seri', [first], 2, [realTas(first), null, null]);
+
+    // c) En küçük taş = per'in bir taşı (aynı sayı, farklı renkler; eksik okeyle)
+    const others = [];
+    for (let oc = c + 1; oc < 4; oc++) if (counts[oc * 13 + s0] > 0) others.push(oc * 13 + s0);
+    for (let mask = 0; mask < 1 << others.length; mask++) {
+      const keys = [first];
+      for (let b = 0; b < others.length; b++) if (mask & (1 << b)) keys.push(others[b]);
+      for (let useJ = 0; useJ <= j && keys.length + useJ <= 4; useJ++) {
+        if (keys.length + useJ < 3) continue;
+        tryMeld('Per', keys, useJ, keys.map(realTas).concat(jokerTas(useJ)));
+      }
+    }
+
+    memo.set(key, best);
+    return best;
+  }
+
+  let root;
+  try {
+    root = solve(jokerCount);
+  } catch {
+    return null;
+  }
+  const all = [];
+  (function walk(n) {
+    if (!n) return;
+    if (n._meld) all.push(n._meld);
+    walk(n._sub);
+  })(root);
+  return { melds: all, jokersLeft: root.jokersLeft };
+}
+
+// Tam aramanın seçtiği dizileri ıstaka yuvalarına çevirir; arama bütçeyi aşarsa null.
+function sortRackAsSeriOptimal(pool, jokers) {
+  const counts = new Array(52).fill(0);
+  const byKey = new Map();
+  for (const item of pool) {
+    const ci = SERI_COLORS.indexOf(item.renk);
+    if (ci < 0 || item.sayi < 1 || item.sayi > 13) return null;
+    const k = ci * 13 + item.sayi - 1;
+    counts[k] += 1;
+    if (!byKey.has(k)) byKey.set(k, []);
+    byKey.get(k).push(item);
+  }
+  for (const list of byKey.values()) list.sort((a, b) => a.ft.id - b.ft.id);
+  const res = optimalSeriPerMelds(counts, jokers.length);
+  if (!res) return null;
+
+  let ji = 0;
+  const seri = [];
+  const per = [];
+  for (const m of res.melds) {
+    const items = m.keys.map((k) => byKey.get(k).shift());
+    const js = jokers.slice(ji, ji + m.jokers);
+    ji += m.jokers;
+    if (m.tur === 'Seri') {
+      seri.push({ ci: Math.floor(m.keys[0] / 13), min: items[0].sayi, ids: orderSeriGroup(items, js) });
+    } else {
+      // Per: renk sırasıyla, okey(ler) sonda
+      items.sort((a, b) => (RENK_ORDER[a.renk] ?? 9) - (RENK_ORDER[b.renk] ?? 9));
+      per.push({ sayi: items[0].sayi, ids: items.map((it) => it.ft.id).concat(js.map((ft) => ft.id)) });
+    }
+  }
+  seri.sort((a, b) => a.ci - b.ci || a.min - b.min);
+  per.sort((a, b) => b.sayi - a.sayi);
+  const groups = seri.map((g) => g.ids).concat(per.map((g) => g.ids));
+
+  const leftovers = [];
+  for (const list of byKey.values()) for (const it of list) leftovers.push(it);
+  leftovers.sort((a, b) => {
+    const c = (RENK_ORDER[a.renk] ?? 9) - (RENK_ORDER[b.renk] ?? 9);
+    if (c !== 0) return c;
+    if (a.sayi !== b.sayi) return a.sayi - b.sayi;
+    return a.ft.id - b.ft.id;
+  });
+  const restJokers = jokers.slice(ji);
+  const tail = restJokers.length > 0 ? [restJokers.map((ft) => ft.id)] : [];
+  return placeGroupsIntoRack(groups, leftovers.map((it) => it.ft.id), tail);
+}
+
 export function sortRackAsSeri(handTiles, okey) {
   const jokers = [];
   const pool = [];
@@ -591,6 +746,9 @@ export function sortRackAsSeri(handTiles, okey) {
     if (eff === null) jokers.push(ft);
     else pool.push({ ft, renk: eff.renk, sayi: eff.sayi });
   }
+
+  const optimal = sortRackAsSeriOptimal(pool, jokers);
+  if (optimal) return optimal;
 
   const used = new Set();
   const seriGroups = [];
