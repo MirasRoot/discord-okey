@@ -9678,6 +9678,10 @@ mod tests {
         dispatch_deliveries(world.handle_okey_start(&admin_pid, 0, false, t0));
         assert!(world.tables[0].okey.is_some());
         dispatch_deliveries(world.build_state_deliveries());
+        // Aktif oyundaki kopma 15+30 kuralıyla tick'te yönetilir (expire_disconnected atlar);
+        // bu test oyun dışı temizliği sınar, o yüzden oyun önce bozulur.
+        dispatch_deliveries(world.handle_admin_boz(&admin_pid, 0, t0 + Duration::from_secs(1)));
+        assert!(!world.is_in_active_game(&admin_pid));
         drain_json(&mut admin_rx);
 
         // Gerçek oyuncu kopup süresi dolunca (expire_disconnected -> remove_player) botlar temizlenir
