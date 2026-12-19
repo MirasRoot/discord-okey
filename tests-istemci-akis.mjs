@@ -1598,6 +1598,15 @@ test('sortRackAsSeri: K11-12-13 + iki 13 varken 13 seriye değil 13lü pere gide
   const t2 = new Map(hand2.map((ft) => [ft.id, ft]));
   assert.equal(evaluateRackBlocks(sortRackAsSeri(hand2, okey), t2, okey).total, 81);
 
+  // K1-13 + iki 13: K1-12 tek seri (78) + 13'lü per (39) = 117, 15 taşın hepsi, 2 blok
+  const hand4 = [];
+  for (let s = 1; s <= 13; s++) hand4.push(normal(100 + s, 'Kirmizi', s));
+  hand4.push(normal(200, 'Mavi', 13), normal(201, 'Siyah', 13));
+  const t4 = new Map(hand4.map((ft) => [ft.id, ft]));
+  const ev4 = evaluateRackBlocks(sortRackAsSeri(hand4, okey), t4, okey);
+  assert.equal(ev4.total, 117);
+  assert.equal(ev4.blocks.length, 2);
+
   // Okey per'i tamamlar: iki 13 + okey = 39
   const hand3 = [normal(1, 'Mavi', 13), normal(2, 'Siyah', 13), normal(3, 'Sari', 1), normal(4, 'Kirmizi', 2)];
   const t3 = new Map(hand3.map((ft) => [ft.id, ft]));

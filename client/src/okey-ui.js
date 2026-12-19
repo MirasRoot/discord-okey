@@ -589,14 +589,18 @@ const OPT_NODE_LIMIT = 300000;
  * Seri/per bölüşümünü toplam değeri en yüksek olacak şekilde tam aramayla seçer
  * (açgözlü "önce en uzun seri" yerine: ör. K11-12-13 + iki 13 → 13'lü per 39 > seri 36).
  * Okeyler de aramaya katılır (seri boşluğu/ucu ya da per eksiği). Eşitlikte daha çok taş
- * kullanan seçilir. Arama bütçesi aşılırsa null döner (çağıran açgözlü yola düşer).
+ * kullanan, o da eşitse daha az (uzun) dizili bölüşüm seçilir. Arama bütçesi aşılırsa null döner (çağıran açgözlü yola düşer).
  * Dönüş: { melds: [{ tur, keys: [renkIdx*13+sayi-1], jokers }], jokersLeft } | null
  */
 function optimalSeriPerMelds(counts, jokerCount) {
   const memo = new Map();
   let nodes = 0;
   const realTas = (k) => ({ Normal: { renk: SERI_COLORS[Math.floor(k / 13)], sayi: (k % 13) + 1 } });
-  const better = (a, b) => !b || a.value > b.value || (a.value === b.value && a.tiles > b.tiles);
+  // Öncelik: elin toplam değeri → dizide kullanılan taş sayısı → daha az (uzun) dizi
+  const better = (a, b) =>
+    !b ||
+    a.value > b.value ||
+    (a.value === b.value && (a.tiles > b.tiles || (a.tiles === b.tiles && a.count < b.count)));
 
   function solve(j) {
     let first = -1;
@@ -606,7 +610,7 @@ function optimalSeriPerMelds(counts, jokerCount) {
         break;
       }
     }
-    if (first < 0) return { value: 0, tiles: 0, melds: [], jokersLeft: j };
+    if (first < 0) return { value: 0, tiles: 0, count: 0, melds: [], jokersLeft: j };
     const key = counts.join('') + '|' + j;
     if (memo.has(key)) return memo.get(key);
     if (++nodes > OPT_NODE_LIMIT) throw new Error('budget');
@@ -625,6 +629,7 @@ function optimalSeriPerMelds(counts, jokerCount) {
       const cand = {
         value: sub.value + ev.deger,
         tiles: sub.tiles + keys.length + useJ,
+        count: sub.count + 1,
         melds: null,
         jokersLeft: sub.jokersLeft,
         _sub: sub,
