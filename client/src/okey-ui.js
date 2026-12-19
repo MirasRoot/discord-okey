@@ -583,7 +583,7 @@ function applyJokerSeriMove(seriGroups, used, move) {
 }
 
 const SERI_COLORS = ['Sari', 'Mavi', 'Siyah', 'Kirmizi'];
-const OPT_NODE_LIMIT = 300000;
+const OPT_NODE_LIMIT = 100000;
 
 /**
  * Seri/per bölüşümünü toplam değeri en yüksek olacak şekilde tam aramayla seçer
@@ -682,7 +682,9 @@ function optimalSeriPerMelds(counts, jokerCount) {
   let root;
   try {
     root = solve(jokerCount);
-  } catch {
+  } catch (e) {
+    // Yalnız düğüm bütçesi aşımı açgözlü yola düşer; başka hata görünür kalsın
+    if (e?.message !== 'budget') throw e;
     return null;
   }
   const all = [];
