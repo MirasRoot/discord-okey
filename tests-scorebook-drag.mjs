@@ -205,6 +205,14 @@ const M = drag.DEFAULT_EDGE_MARGIN;
     dragSrc.includes('e.stopPropagation()') && dragSrc.includes('setPointerCapture')
   );
   ok(
+    'sürükleme yalnız başlıktan başlar, gövde kaydırılabilir kalır',
+    dragSrc.includes("closest('.scorebook-head')") &&
+      dragSrc.includes('!isHandleTarget(e.target)') &&
+      !/#okey-scorebook\.scorebook-draggable\s*\{[^}]*touch-action/.test(
+        fs.readFileSync(path.join(ROOT, 'client/index.html'), 'utf8')
+      )
+  );
+  ok(
     'okey-ui.js yalnız takımlı modda sürüklemeyi açar ve sıfırlama yöntemi sunar',
     okeyUiSrc.includes('scorebookDrag.setEnabled(isTakimli)') &&
       okeyUiSrc.includes('resetTeamScorebookPosition')

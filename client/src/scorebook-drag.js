@@ -283,10 +283,15 @@ export function attachTeamScorebookDrag(el, { storage, getViewport } = {}) {
     return Boolean(target && typeof target.closest === 'function' && target.closest('button, a, input, select, textarea'));
   }
 
+  // Sürükleme yalnız başlıktan başlar; gövde (.scorebook-body) kaydırılabilir kalır.
+  function isHandleTarget(target) {
+    return Boolean(target && typeof target.closest === 'function' && target.closest('.scorebook-head'));
+  }
+
   function onPointerDown(e) {
     if (!enabled) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (isInteractiveTarget(e.target)) return;
+    if (isInteractiveTarget(e.target) || !isHandleTarget(e.target)) return;
 
     e.stopPropagation();
     e.preventDefault();
@@ -350,7 +355,7 @@ export function attachTeamScorebookDrag(el, { storage, getViewport } = {}) {
 
   function onDblClick(e) {
     if (!enabled) return;
-    if (isInteractiveTarget(e.target)) return;
+    if (isInteractiveTarget(e.target) || !isHandleTarget(e.target)) return;
     e.stopPropagation();
     resetPosition();
   }
