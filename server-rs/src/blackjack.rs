@@ -418,6 +418,16 @@ impl BlackjackSession {
 
     /// Fişi `min_bahis` altına düşmüş ve aktif eli/bahsi olmayan oyuncunun fişini 1000'e doldurur.
     pub fn yeniden_doldur(&mut self, koltuk: usize) -> Result<u64, BjHata> {
+        if let Some(pid) = self.oyuncu_idleri.get(koltuk).and_then(|s| s.as_ref()) {
+            if self
+                .ayrilan_koltuklar
+                .iter()
+                .flatten()
+                .any(|ak| ak.id == *pid)
+            {
+                return Err(BjHata::AktifBahisVar);
+            }
+        }
         let yeni_fis = self.masa.yeniden_doldur(koltuk)?;
         if let Some(pid) = self.oyuncu_idleri.get(koltuk).and_then(|s| s.as_ref()) {
             self.oyuncu_fisleri.insert(pid.clone(), yeni_fis);
@@ -1707,5 +1717,98 @@ mod tests {
         assert_eq!(k0.eller[1].bahis, 100);
         assert_eq!(k0.son_net, Some(300));
         assert_eq!(k0.fis, 1300);
+    }
+
+    #[test]
+    fn el_ortasinda_kalkan_oyuncu_yeni_koltukta_dolduramaz_el_bitince_doldurur_ve_odeme_eklenir() {
+        let t0 = Instant::now();
+        let mut rng = StepRng::new(41, 13);
+        // p2 koltuk 4'te; p1 önce koltuk 0 -> 2, ardından koltuk 2 -> 3'e geçer.
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                // El 1 (kayıp senaryosu): P1=6+5=11 (double->5=16), P2=10+8=18, D=10+9=19
+                k(Renk::Maca, Rutbe::Alti),
+                k(Renk::Kupa, Rutbe::On),
+                k(Renk::Karo, Rutbe::On),
+                k(Renk::Sinek, Rutbe::Bes),
+                k(Renk::Maca, Rutbe::Sekiz),
+                k(Renk::Kupa, Rutbe::Dokuz),
+                k(Renk::Karo, Rutbe::Bes), // p1 IkiyeKatla -> 16
+                // El 2 (kazanç senaryosu): P1=5+6=11 (double->10=21), P2=10+8=18, D=8+9=17
+                k(Renk::Sinek, Rutbe::Bes),
+                k(Renk::Maca, Rutbe::On),
+                k(Renk::Kupa, Rutbe::Sekiz),
+                k(Renk::Karo, Rutbe::Alti),
+                k(Renk::Sinek, Rutbe::Sekiz),
+                k(Renk::Maca, Rutbe::Dokuz),
+                k(Renk::Kupa, Rutbe::On), // p1 IkiyeKatla -> 21
+            ],
+            6,
+        );
+        let mut session =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        session.otur(4, "p2".to_owned(), "Veli".to_owned()).unwrap();
+        session.bahis_koy(0, 500, t0).unwrap();
+        session.bahis_koy(4, 100, t0).unwrap();
+
+        let t_deal1 = t0 + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t_deal1, Duration::from_secs(15), Duration::from_secs(30));
+        assert_eq!(session.etkin_asama(), Asama::OyuncuSirasi);
+
+        // El 1: p1 500 bahis üstüne ikiye katlar (fiş 0), kalkar ve boş koltuk 2'ye oturur
+        session.hamle(0, Hamle::IkiyeKatla, &mut rng, t_deal1).unwrap();
+        assert_eq!(session.masa.koltuk_fisi(0), Some(0));
+        session.kalk(0, &mut rng, t_deal1).unwrap();
+        session.otur(2, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        assert_eq!(session.masa.koltuk_fisi(2), Some(0));
+
+        // El bitmeden yeniden doldurma AktifBahisVar ile reddedilmeli
+        let err = session
+            .yeniden_doldur(2)
+            .expect_err("ayrılan koltukta aktif bahis varken yeniden doldurulamaz");
+        assert_eq!(err, BjHata::AktifBahisVar);
+
+        // p2 Dur -> el biter (p1 kaybeder, fiş hâlâ 0); ödeme sonrası yeniden doldur başarılı olmalı
+        session.hamle(4, Hamle::Dur, &mut rng, t_deal1).unwrap();
+        assert_eq!(session.etkin_asama(), Asama::Odeme);
+        assert_eq!(session.masa.koltuk_fisi(2), Some(0));
+        assert_eq!(session.yeniden_doldur(2), Ok(1000));
+        assert_eq!(session.masa.koltuk_fisi(2), Some(1000));
+        assert_eq!(session.kayitli_fis("p1"), Some(1000));
+
+        // El 2: Yeni bahis aşamasına geçilir; p1 kazanırsa ödeme yeni koltuğa (3) eklenmeli
+        let t_bahis2 = t_deal1 + BJ_ODEME_BEKLEME;
+        session.tick(&mut rng, t_bahis2, Duration::from_secs(15), Duration::from_secs(30));
+        assert_eq!(session.etkin_asama(), Asama::Bahis);
+
+        session.bahis_koy(2, 500, t_bahis2).unwrap();
+        session.bahis_koy(4, 100, t_bahis2).unwrap();
+        let t_deal2 = t_bahis2 + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t_deal2, Duration::from_secs(15), Duration::from_secs(30));
+
+        session.hamle(2, Hamle::IkiyeKatla, &mut rng, t_deal2).unwrap();
+        assert_eq!(session.masa.koltuk_fisi(2), Some(0));
+        session.kalk(2, &mut rng, t_deal2).unwrap();
+        session.otur(3, "p1".to_owned(), "Ali".to_owned()).unwrap();
+        assert_eq!(
+            session.yeniden_doldur(3),
+            Err(BjHata::AktifBahisVar),
+            "2. elde de el bitmeden doldurma engellenmeli"
+        );
+
+        session.hamle(4, Hamle::Dur, &mut rng, t_deal2).unwrap();
+        assert_eq!(session.etkin_asama(), Asama::Odeme);
+        assert_eq!(
+            session.masa.koltuk_fisi(3),
+            Some(2000),
+            "kazanılan ödeme yeni koltuğa (3) eklenmiş olmalı"
+        );
+        assert_eq!(session.kayitli_fis("p1"), Some(2000));
+        assert_eq!(
+            session.yeniden_doldur(3),
+            Err(BjHata::YenidenDolumGereksiz)
+        );
     }
 }

@@ -48,6 +48,10 @@ import {
   sanitizeSettings,
 } from './client/src/settings.js';
 import {
+  ARCH_APEX_Y,
+  ARCH_CENTER_Z,
+  ARCH_RADIUS,
+  ARCH_SPRING_Y,
   ATARI_SPOT,
   BLACKJACK_SEAT_SPOTS,
   BOX_COLLIDERS,
@@ -70,7 +74,9 @@ import {
   SPAWN_ZONE,
   STATION_ACTIVE,
   TAVLA_TABLES,
+  TV_SOFAS,
   TV_SPOT,
+  TV_TABLE,
   WALL_HEIGHT,
   WALL_INNER,
   WALL_X,
@@ -84,7 +90,10 @@ import {
   CAM_WALL_X,
   CAM_WALL_Z,
   clampCameraXZToRoom,
-  constrainCameraToRoom, isCameraNearHanging } from './client/src/kamera-kisit.js';
+  constrainCameraToRoom,
+  isCameraNearHanging,
+  stepStandingCamera,
+} from './client/src/kamera-kisit.js';
 import { createRemoteInterp } from './client/src/interp.js';
 import { intersectRayOrientedBox, pickCrosshairTarget, pickProximitySeat } from './client/src/hedef.js';
 import { createIkram } from './client/src/ikram.js';
@@ -95,6 +104,8 @@ import {
 } from './client/src/efektler.js';
 import * as worldTextures from './client/src/world-textures.js';
 const { makeTileable } = worldTextures;
+import { C as WORLD_COLORS, createWorldMaterials } from './client/src/world-materials.js';
+import { KAHVEHANE_RUGS, RUG_Y, buildKahvehane } from './client/src/world-kahvehane.js';
 import { buildTableRules } from './client/src/okey-kurallar.js';
 import {
   handleBlackjackServerMsg,
@@ -1566,6 +1577,87 @@ test('sortRackAsCift: iki okey yan yana 2li blok olmaz, tek taşlarla çift olur
   assert.deepEqual(b2.flat().sort((a, b) => a - b), [1, 2, 3, 4, 7, 8]);
 });
 
+// --- 13c) Seri diz: seri/per çakışmasında en yüksek toplam (Miraç 2026-12-19) ---
+test('sortRackAsSeri: K11-12-13 + iki 13 varken 13 seriye değil 13lü pere gider (39 > 36)', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Sari', sayi: 1 };
+  const hand = [
+    normal(1, 'Kirmizi', 11), normal(2, 'Kirmizi', 12), normal(3, 'Kirmizi', 13),
+    normal(4, 'Mavi', 13), normal(5, 'Siyah', 13), normal(6, 'Sari', 4),
+  ];
+  const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
+  const ev = evaluateRackBlocks(sortRackAsSeri(hand, okey), tilesById, okey);
+  assert.equal(ev.total, 39);
+  assert.equal(ev.blocks.length, 1);
+  assert.equal(ev.blocks[0].tur, 'Per');
+
+  // K9-13 + iki 13: K9-12 serisi (42) + 13'lü per (39) = 81 > K9-13 (55)
+  const hand2 = [
+    normal(1, 'Kirmizi', 9), normal(2, 'Kirmizi', 10), normal(3, 'Kirmizi', 11),
+    normal(4, 'Kirmizi', 12), normal(5, 'Kirmizi', 13), normal(6, 'Mavi', 13), normal(7, 'Siyah', 13),
+  ];
+  const t2 = new Map(hand2.map((ft) => [ft.id, ft]));
+  assert.equal(evaluateRackBlocks(sortRackAsSeri(hand2, okey), t2, okey).total, 81);
+
+  // K1-13 + iki 13: K1-12 tek seri (78) + 13'lü per (39) = 117, 15 taşın hepsi, 2 blok
+  const hand4 = [];
+  for (let s = 1; s <= 13; s++) hand4.push(normal(100 + s, 'Kirmizi', s));
+  hand4.push(normal(200, 'Mavi', 13), normal(201, 'Siyah', 13));
+  const t4 = new Map(hand4.map((ft) => [ft.id, ft]));
+  const ev4 = evaluateRackBlocks(sortRackAsSeri(hand4, okey), t4, okey);
+  assert.equal(ev4.total, 117);
+  assert.equal(ev4.blocks.length, 2);
+
+  // Okey per'i tamamlar: iki 13 + okey = 39
+  const hand3 = [normal(1, 'Mavi', 13), normal(2, 'Siyah', 13), normal(3, 'Sari', 1), normal(4, 'Kirmizi', 2)];
+  const t3 = new Map(hand3.map((ft) => [ft.id, ft]));
+  assert.equal(evaluateRackBlocks(sortRackAsSeri(hand3, okey), t3, okey).total, 39);
+});
+
+// --- 13b) Diz: sıkışık ıstakada gruplar yapışmaz, sıra sonundan bölünmez (2026-12-19) ---
+test('sortRackAsSeri: 22 taşlık yapılı elde seri/perler ayrı blok kalır, iki sıraya bölünmez', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Kirmizi', sayi: 12 };
+  let id = 1;
+  const run = (renk, a, b) => {
+    const out = [];
+    for (let s = a; s <= b; s++) out.push(normal(id++, renk, s));
+    return out;
+  };
+  // Eski yerleşim bu elde (boşluklu sığmayınca) tüm grupları boşluksuz yapıştırıyordu
+  const hand = [
+    ...run('Sari', 4, 6), ...run('Sari', 2, 7), ...run('Kirmizi', 6, 10),
+    normal(id++, 'Sari', 10), normal(id++, 'Mavi', 10), normal(id++, 'Siyah', 10),
+    normal(id++, 'Sari', 9), normal(id++, 'Mavi', 9), normal(id++, 'Siyah', 9),
+    normal(id++, 'Siyah', 1), normal(id++, 'Mavi', 13),
+  ];
+  const tilesById = new Map(hand.map((ft) => [ft.id, ft]));
+  const slots = sortRackAsSeri(hand, okey);
+  assert.equal(slots.filter((x) => x !== null).length, hand.length);
+  const ev = evaluateRackBlocks(slots, tilesById, okey);
+  // Sarı 2-7 + 4-6 (42) + Kırmızı 6-10 (40) + 10'lu per (30) + 9'lu per (27) = 139; 20 taş dizide
+  assert.equal(ev.total, 139);
+  assert.equal(ev.blocks.reduce((acc, b) => acc + b.count, 0), 20);
+  assert.equal(hand.length, 22);
+  assert.equal(ev.blocks.filter((b) => b.tur === 'Per').length, 2);
+});
+
+test('sortRackAsCift: 8 çift + 6 tek taşta her çift ayrı 2li blok, tekler çiftlere yapışmaz', () => {
+  const normal = (id, renk, sayi) => ({ id, tas: { Normal: { renk, sayi } } });
+  const okey = { renk: 'Kirmizi', sayi: 1 };
+  const hand = [];
+  let id = 1;
+  const pairs = [['Sari', 2], ['Sari', 9], ['Mavi', 4], ['Mavi', 8], ['Siyah', 5], ['Siyah', 11], ['Kirmizi', 7], ['Kirmizi', 10]];
+  for (const [r, s] of pairs) hand.push(normal(id++, r, s), normal(id++, r, s));
+  for (const [r, s] of [['Sari', 13], ['Mavi', 1], ['Siyah', 3], ['Kirmizi', 4], ['Sari', 6], ['Mavi', 12]]) hand.push(normal(id++, r, s));
+  const slots = sortRackAsCift(hand, okey);
+  const blocks = extractRackBlocks(slots);
+  const pairBlocks = blocks.filter((b) => b.length === 2);
+  assert.equal(pairBlocks.length, 8);
+  for (const b of pairBlocks) assert.equal(b[1] - b[0], 1, `çift bozulmuş: ${b}`);
+  assert.equal(blocks.flat().length, hand.length);
+});
+
 // --- 14) Doku dikişi giderme (makeTileable) ---
 function meanHalfLumaDiff(img) {
   const { width: w, height: h, data } = img;
@@ -2045,17 +2137,22 @@ test('Mekân 4: constants.js ve server-rs/src/world.rs harita/duvar/koltuk/kutu 
   approx(SPAWN_ZONE.maxZ, numConst('SPAWN_Z_MAX'), 'SPAWN_ZONE.maxZ');
   approx(SPAWN_ZONE.ry, Math.PI, 'SPAWN_ZONE.ry');
 
-  // 3) İç duvar ve kapı sabitleri + INTERIOR_WALLS (3 AABB)
+  // 3) İç duvar ve kemerli geçiş sabitleri + INTERIOR_WALLS (3 parça)
   approx(DIVIDER_X, numConst('DIVIDER_X'), 'DIVIDER_X');
   approx(DIVIDER_HALF_T, numConst('DIVIDER_HALF_T'), 'DIVIDER_HALF_T');
   approx(DOOR_Z_MIN, numConst('DOOR_Z_MIN'), 'DOOR_Z_MIN');
   approx(DOOR_Z_MAX, numConst('DOOR_Z_MAX'), 'DOOR_Z_MAX');
   approx(DOOR_H, numConst('DOOR_H'), 'DOOR_H');
+  approx(ARCH_SPRING_Y, numConst('ARCH_SPRING_Y'), 'ARCH_SPRING_Y');
+  approx(ARCH_APEX_Y, numConst('ARCH_APEX_Y'), 'ARCH_APEX_Y');
+  approx(ARCH_CENTER_Z, (DOOR_Z_MIN + DOOR_Z_MAX) / 2, 'ARCH_CENTER_Z');
+  approx(ARCH_RADIUS, (DOOR_Z_MAX - DOOR_Z_MIN) / 2, 'ARCH_RADIUS');
   assert.equal(INTERIOR_WALLS.length, 3);
   assert.strictEqual(WALLS_INTERIOR_WALLS, INTERIOR_WALLS);
   approx(INTERIOR_WALLS[0].maxZ, DOOR_Z_MIN, 'INTERIOR_WALLS[0].maxZ');
   approx(INTERIOR_WALLS[1].minZ, DOOR_Z_MAX, 'INTERIOR_WALLS[1].minZ');
-  approx(INTERIOR_WALLS[2].minY, DOOR_H, 'INTERIOR_WALLS[2].minY');
+  approx(INTERIOR_WALLS[2].minY, ARCH_SPRING_Y, 'INTERIOR_WALLS[2].minY');
+  assert.equal(INTERIOR_WALLS[2].isArchSpandrel, true);
 
   // 4) Okey masaları (TABLE_DEFS)
   const tableBlock = worldRs.match(/const\s+TABLE_DEFS:\s*\[TableDef;\s*\d+\]\s*=\s*\[([\s\S]*?)\];/);
@@ -2198,13 +2295,13 @@ test('Mekân 4: crossesDivider istemci-sunucu örnek segment tablosuyla eşleşi
     [-6.0, 5.0, -4.0, 5.0, true],
     [-4.0, 1.5, -6.0, 1.5, false],
     [-6.0, 1.5, -4.0, 1.5, false],
-    [-4.0, 0.7, -6.0, 0.7, false],
-    [-4.0, 2.3, -6.0, 2.3, false],
-    [-4.0, 0.69, -6.0, 0.69, true],
-    [-4.0, 2.31, -6.0, 2.31, true],
+    [-4.0, -0.3, -6.0, -0.3, false],
+    [-4.0, 3.3, -6.0, 3.3, false],
+    [-4.0, -0.31, -6.0, -0.31, true],
+    [-4.0, 3.31, -6.0, 3.31, true],
     [-4.0, 0.0, -6.0, 3.0, false],
-    [-4.0, -1.0, -6.0, 2.0, true],
-    [-4.0, 1.0, -6.0, 4.0, true],
+    [-4.0, -2.0, -6.0, 1.0, true],
+    [-4.0, 2.0, -6.0, 5.0, true],
     [-3.0, -3.0, -4.0, 5.0, false],
     [-7.0, -3.0, -6.0, 5.0, false],
     [-4.38, -3.0, -5.0, -3.0, true],
@@ -2533,8 +2630,6 @@ test('Mekân 4 M3: silinen dokulara ve carpetTexture fonksiyonuna referans kalma
     'cini_kusak',
     'afis_cay',
     'tabela_zemin',
-    'kilim_kirmizi',
-    'kilim_lacivert',
     'carpetTexture',
     'makeTextSign',
   ];
@@ -2645,36 +2740,181 @@ test('Mekân 4 kamera: kapı açıklığından bakan ışın kesilmez, kapı kas
   assert.equal(hitDoorBack, false);
   assert.deepEqual(posDoorBack, { x: -2.5, y: 2.0, z: 1.5 });
 
-  // Kapı kasasının şişirilmiş bölgesine (z = 0.85 < DOOR_Z_MIN + 0.25 = 0.95) çarpan ışın
-  const posJamb = { x: -8.0, y: 1.6, z: 0.85 };
-  const hitJamb = constrainCameraToRoom({ x: -3.0, y: 1.6, z: 0.85 }, posJamb);
-  assert.equal(hitJamb, true);
-  assert.ok(posJamb.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+  // Kemer dikmesinin şişirilmiş bölgesine (z = -0.15 < DOOR_Z_MIN + 0.25 = -0.05 ve z = 3.15 > DOOR_Z_MAX - 0.25 = 3.05) çarpan ışınlar
+  const posJambNorth = { x: -8.0, y: 1.6, z: -0.15 };
+  const hitJambNorth = constrainCameraToRoom({ x: -3.0, y: 1.6, z: -0.15 }, posJambNorth);
+  assert.equal(hitJambNorth, true);
+  assert.ok(posJambNorth.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+
+  const posJambSouth = { x: -8.0, y: 1.6, z: 3.15 };
+  const hitJambSouth = constrainCameraToRoom({ x: -3.0, y: 1.6, z: 3.15 }, posJambSouth);
+  assert.equal(hitJambSouth, true);
+  assert.ok(posJambSouth.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
 });
 
-test('Mekân 4 kamera: lento altından geçen ışın kesilmez, lento üstünden/içinden geçen kesilir', () => {
-  // Lento altı (y <= 2.10 < DOOR_H - 0.25 = 2.15): kesilmez
+test('Mekân 4 kamera: kemer tepesinden (y≈3.75) çarpışmasız geçer, spandrel kenar/üstünde kesilir', () => {
+  // Üzengi altı (y = 2.1): kesilmez
   const posUnder = { x: -6.5, y: 2.1, z: 1.5 };
-  const hitUnder = constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posUnder);
-  assert.equal(hitUnder, false);
-  assert.deepEqual(posUnder, { x: -6.5, y: 2.1, z: 1.5 });
+  assert.equal(constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posUnder), false);
 
-  // Lento üstü/hizası (y = 2.6 > DOOR_H = 2.4): kesilir ve içe çekilir
-  const posOver = { x: -8.0, y: 2.6, z: 1.5 };
-  const hitOver = constrainCameraToRoom({ x: -3.0, y: 2.6, z: 1.5 }, posOver);
-  assert.equal(hitOver, true);
-  assert.ok(Math.abs(posOver.x - -4.45) < 1e-9, `beklenen x=-4.45, gelen=${posOver.x}`);
+  // Kemer tepesi yakını (z = 1.5, y = 3.70 < ARCH_APEX_Y - 0.25 = 3.75): çarpışmasız geçer
+  const posArchApex = { x: -8.0, y: 3.7, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.7, z: 1.5 }, posArchApex), false);
+  assert.deepEqual(posArchApex, { x: -8.0, y: 3.7, z: 1.5 });
 
-  // Kapıdan çapraz yükselip lentonun şişirilmiş alt yüzüne (y = 2.15) çarpan ışın
-  const posDiag = { x: -6.0, y: 2.6, z: 1.5 };
-  const hitDiag = constrainCameraToRoom({ x: -4.0, y: 1.6, z: 1.5 }, posDiag);
+  // Kemer tepesinden çapraz yükselen ışın (spandrel altından 3.70 ile geçer): kesilmez
+  const posArchDiagClear = { x: -6.5, y: 3.7, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -3.5, y: 1.6, z: 1.5 }, posArchDiagClear), false);
+
+  // Kemer tepesi üstü (z = 1.5, y = 3.85 > 3.75): spandrele çarpar ve içe çekilir
+  const posOverApex = { x: -8.0, y: 3.85, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.85, z: 1.5 }, posOverApex), true);
+  assert.ok(Math.abs(posOverApex.x - -4.45) < 1e-9, `beklenen x=-4.45, gelen=${posOverApex.x}`);
+
+  // Spandrel kenarı: z = 0.2'de şişirilmiş kemer sınırı y = 2.2 + sqrt(1.55^2 - 1.3^2) ≈ 3.044
+  const posShoulderClear = { x: -8.0, y: 2.9, z: 0.2 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 2.9, z: 0.2 }, posShoulderClear), false);
+
+  const posShoulderHitN = { x: -8.0, y: 3.2, z: 0.2 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.2, z: 0.2 }, posShoulderHitN), true);
+  assert.ok(posShoulderHitN.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+
+  const posShoulderHitS = { x: -8.0, y: 3.2, z: 2.8 };
+  assert.equal(constrainCameraToRoom({ x: -3.0, y: 3.2, z: 2.8 }, posShoulderHitS), true);
+  assert.ok(posShoulderHitS.x > DIVIDER_X + DIVIDER_HALF_T + CAM_WALL_PAD);
+
+  // Kemer merkezinden çapraz yükselip kemer kavsine (y=3.75) çarpan ışın
+  const posDiagHit = { x: -5.6, y: 4.2, z: 1.5 };
+  const hitDiag = constrainCameraToRoom({ x: -4.0, y: 1.6, z: 1.5 }, posDiagHit);
   assert.equal(hitDiag, true);
-  assert.ok(posDiag.y < DOOR_H - CAM_WALL_PAD, `lento altı korunmalı: y=${posDiag.y}`);
-  assert.ok(Math.abs(posDiag.y - 2.13) < 1e-9, `beklenen y=2.13, gelen=${posDiag.y}`);
+  assert.ok(posDiagHit.y < ARCH_APEX_Y - CAM_WALL_PAD, `kemer kavsi altı korunmalı: y=${posDiagHit.y}`);
 
-  // Yakın mesafe baş üstü yükselme sınırı lentonun şişirilmiş alt yüzünün altında ve kafa tepesinin üstünde
+  // Yakın mesafe baş üstü yükselme sınırı üzengi alt yüzünün altında ve kafa tepesinin üstünde
   assert.ok(CAM_LINTEL_MAX_Y < DOOR_H - CAM_WALL_PAD);
   assert.ok(CAM_LINTEL_MAX_Y > 1.79);
+});
+
+test('Mekân 4 kamera: origin pad içindeyken t=0 kilidi oluşmaz, gerçek duvar çekirdeği korunur', () => {
+  // 1) Duvar pad'i içinde başlayıp açık alana çıkan ışın kilitlenmez
+  const posEscape = { x: -2.0, y: 1.6, z: -2.0 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 1.6, z: -2.0 }, posEscape), false);
+  assert.equal(posEscape.x, -2.0);
+
+  // 2) Kapı dikmesi pad köşesinden kemer açıklığına çapraz geçen ışın kilitlenmez
+  const posCornerDoor = { x: -6.0, y: 1.6, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 1.6, z: -0.06 }, posCornerDoor), false);
+  assert.deepEqual(posCornerDoor, { x: -6.0, y: 1.6, z: 1.5 });
+
+  // 3) Pad içinden gerçek duvar çekirdeğine yönelen ışın duvarı aşmaz
+  const posIntoWall = { x: -8.0, y: 1.6, z: -2.0 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 1.6, z: -2.0 }, posIntoWall), true);
+  assert.ok(posIntoWall.x > DIVIDER_X + DIVIDER_HALF_T, `gerçek duvar korunmalı: x=${posIntoWall.x}`);
+
+  // 4) Spandrel pad içinde başlayıp dışarı veya açıklığa yönelen ışın kilitlenmez
+  const posSpandrelOut = { x: -2.0, y: 3.9, z: 1.5 };
+  assert.equal(constrainCameraToRoom({ x: -4.56, y: 3.9, z: 1.5 }, posSpandrelOut), false);
+  assert.equal(posSpandrelOut.x, -2.0);
+});
+
+test('Mekân 4 kamera: kemerli geçişten yürüyen oyuncuda ardışık karelerde kamera sıçraması yok', () => {
+  const dt = 1 / 60;
+  function runWalkthrough(fn, frames, maxAllowedCamDelta, maxAllowedTgtDelta, label) {
+    const p0 = fn(0);
+    const state = {
+      cameraPos: {
+        x: p0.me.x + Math.sin(p0.yaw) * Math.cos(p0.pitch) * p0.dist,
+        y: 1.6 + Math.sin(p0.pitch) * p0.dist,
+        z: p0.me.z + Math.cos(p0.yaw) * Math.cos(p0.pitch) * p0.dist,
+      },
+      camTarget: { x: p0.me.x, y: 1.6, z: p0.me.z },
+      activeCamDist: p0.dist,
+      shoulderScale: 1,
+    };
+    for (let k = 0; k < 30; k++) {
+      const s = fn(0);
+      stepStandingCamera(state, s.me, s.yaw, s.pitch, s.dist, dt);
+    }
+    let maxCamDelta = 0;
+    let maxTgtDelta = 0;
+    for (let i = 1; i <= frames; i++) {
+      const prevCam = { ...state.cameraPos };
+      const prevTgt = { ...state.camTarget };
+      const s = fn(i * dt);
+      stepStandingCamera(state, s.me, s.yaw, s.pitch, s.dist, dt);
+      const camDelta = Math.hypot(
+        state.cameraPos.x - prevCam.x,
+        state.cameraPos.y - prevCam.y,
+        state.cameraPos.z - prevCam.z
+      );
+      const tgtDelta = Math.hypot(
+        state.camTarget.x - prevTgt.x,
+        state.camTarget.y - prevTgt.y,
+        state.camTarget.z - prevTgt.z
+      );
+      if (camDelta > maxCamDelta) maxCamDelta = camDelta;
+      if (tgtDelta > maxTgtDelta) maxTgtDelta = tgtDelta;
+
+      // Oda ve katı iç duvar çekirdeği sınırları hiç ihlal edilmemeli
+      assert.ok(
+        Math.abs(state.cameraPos.x) <= CAM_WALL_X + 1e-9 &&
+          Math.abs(state.cameraPos.z) <= CAM_WALL_Z + 1e-9 &&
+          state.cameraPos.y <= CAM_CEILING_Y + 1e-9,
+        `${label} kare ${i} oda sınırı aşıldı: ${JSON.stringify(state.cameraPos)}`
+      );
+      const inSolidDivider =
+        state.cameraPos.x >= DIVIDER_X - DIVIDER_HALF_T &&
+        state.cameraPos.x <= DIVIDER_X + DIVIDER_HALF_T &&
+        (state.cameraPos.z <= DOOR_Z_MIN ||
+          state.cameraPos.z >= DOOR_Z_MAX ||
+          (state.cameraPos.y >= ARCH_SPRING_Y &&
+            Math.hypot(state.cameraPos.z - ARCH_CENTER_Z, state.cameraPos.y - ARCH_SPRING_Y) >= ARCH_RADIUS));
+      assert.equal(inSolidDivider, false, `${label} kare ${i} katı iç duvara girdi`);
+    }
+    assert.ok(
+      maxCamDelta <= maxAllowedCamDelta,
+      `${label} max kamera kare deltası aşıldı: ${maxCamDelta.toFixed(4)} > ${maxAllowedCamDelta}`
+    );
+    assert.ok(
+      maxTgtDelta <= maxAllowedTgtDelta,
+      `${label} max hedef kare deltası aşıldı: ${maxTgtDelta.toFixed(4)} > ${maxAllowedTgtDelta}`
+    );
+  }
+
+  runWalkthrough(
+    (t) => ({ me: { x: 2 - t * 6.8, z: 1.5 }, yaw: Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.45,
+    0.25,
+    'merkez K->S'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: -12 + t * 6.8, z: 1.5 }, yaw: -Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.45,
+    0.25,
+    'merkez S->K'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: 2 - t * 6.8, z: 0.25 }, yaw: Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.75,
+    0.25,
+    'kuzey kenar z=0.25'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: 2 - t * 6.8, z: 2.75 }, yaw: Math.PI / 2, pitch: 0.48, dist: 8.4 }),
+    180,
+    0.45,
+    0.25,
+    'güney kenar z=2.75'
+  );
+  runWalkthrough(
+    (t) => ({ me: { x: -1 - t * 5.0, z: 0.2 + t * 1.2 }, yaw: Math.PI / 2 - 0.23, pitch: 0.48, dist: 8.4 }),
+    140,
+    0.45,
+    0.25,
+    'çapraz geçiş'
+  );
 });
 
 test('Mekân 4 kamera: tavan düzlemi, dış duvarlar ve en küçük t seçimi doğru çalışır', () => {
@@ -3141,6 +3381,119 @@ test('Mekân 4 tavan: sarkan öğe yakınlığı (vantilatör üstü gizler, uza
   assert.equal(isCameraNearHanging(hanging, { x: 2.2, y: 2.8, z: 0.1 }), true);
   assert.equal(isCameraNearHanging(hanging, { x: NaN, y: 4, z: 0 }), false);
   assert.equal(isCameraNearHanging([], { x: 6, y: 4.2, z: 1.5 }), false);
+});
+
+// --- 21) Mekân 4 kahvehane yer halıları (varlık, malzeme, yerleşim, yataylık) ---
+test('Mekân 4 halılar: kilim varlıkları, malzemeleri ve oda içi yerleşimi doğru', () => {
+  // 1) WebP varlık dosyaları diskte mevcut ve TILEABLE_SCENE_ASSETS dışında
+  for (const rel of ['./client/src/assets/sahne/kilim_kirmizi.webp', './client/src/assets/sahne/kilim_lacivert.webp']) {
+    const stat = fs.statSync(new URL(rel, import.meta.url));
+    assert.ok(stat.size > 0, `${rel} boş olmamalı`);
+  }
+  const texturesSrc = fs.readFileSync(new URL('./client/src/world-textures.js', import.meta.url), 'utf8');
+  const tileableMatch = texturesSrc.match(/const\s+TILEABLE_SCENE_ASSETS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(tileableMatch, 'TILEABLE_SCENE_ASSETS bulunamadı');
+  for (const key of ['kilim_kirmizi', 'kilim_lacivert']) {
+    assert.ok(texturesSrc.includes(`${key}:`), `world-textures.js içinde ${key} eksik`);
+    assert.equal(tileableMatch[1].includes(`'${key}'`), false, `${key} TILEABLE_SCENE_ASSETS içine eklenmemeli`);
+  }
+
+  // 2) Yerleşim sınırları: tüm halılar kahvehane içinde, iç duvardan uzak (x >= -4), Emmi/salon dışı ve çakışmasız
+  assert.equal(KAHVEHANE_RUGS.length, 5, '2 aktif okey + TV + tavla + sokak kapısı = 5 halı olmalı');
+  for (let i = 0; i < OKEY_TABLES.length; i++) {
+    assert.equal(KAHVEHANE_RUGS[i].x, OKEY_TABLES[i].x);
+    assert.equal(KAHVEHANE_RUGS[i].z, OKEY_TABLES[i].z);
+  }
+  const boxes = KAHVEHANE_RUGS.map((r) => ({
+    minX: r.x - r.w / 2,
+    maxX: r.x + r.w / 2,
+    minZ: r.z - r.d / 2,
+    maxZ: r.z + r.d / 2,
+    ...r,
+  }));
+  for (const b of boxes) {
+    assert.ok(b.minX >= -4.0, `halı x<-4 iç duvar kemer bölgesine girmemeli: minX=${b.minX}`);
+    assert.ok(b.maxX <= WALL_X, `halı doğu duvarı dışında: maxX=${b.maxX}`);
+    assert.ok(b.minZ >= -WALL_Z && b.maxZ <= WALL_Z, `halı kuzey/güney duvarı dışında: ${b.minZ}..${b.maxZ}`);
+    const entersEmmi = b.maxX > 13.3 && b.minZ < -5.0;
+    assert.equal(entersEmmi, false, `halı Emmi köşesine girmemeli: (${b.x}, ${b.z})`);
+  }
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const overlap = a.minX < b.maxX && a.maxX > b.minX && a.minZ < b.maxZ && a.maxZ > b.minZ;
+      assert.equal(overlap, false, `halılar çakışmamalı: ${i} ve ${j}`);
+    }
+  }
+  const tvRug = boxes.find((b) => b.x === TV_SPOT.x && b.z === -9.1);
+  assert.ok(tvRug && tvRug.key === 'kilimLacivert', 'TV köşesi halısı lacivert olmalı');
+  assert.ok(TV_TABLE.x >= tvRug.minX && TV_TABLE.x <= tvRug.maxX);
+  assert.ok(TV_TABLE.z >= tvRug.minZ && TV_TABLE.z <= tvRug.maxZ);
+  for (const sf of TV_SOFAS) {
+    assert.ok(sf.x >= tvRug.minX && sf.x <= tvRug.maxX, `TV kanepesi X halı üstünde olmalı: ${sf.x}`);
+  }
+  const tavlaRug = boxes.find((b) => b.x === 16.0 && b.z === 8.1);
+  assert.ok(tavlaRug && tavlaRug.key === 'kilimKirmizi');
+  for (const st of SIDE_TABLES) {
+    assert.ok(st.x >= tavlaRug.minX && st.x <= tavlaRug.maxX);
+    assert.ok(st.z >= tavlaRug.minZ && st.z <= tavlaRug.maxZ);
+  }
+
+  // 3) Malzeme özellikleri + StaticBatch çıktısı (eğilmemiş düzlem, y=0.012, cast yok, receive var)
+  const hadDocument = 'document' in globalThis;
+  const origDocument = globalThis.document;
+  globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: () => null }) };
+  try {
+    const mats = createWorldMaterials();
+    for (const [matKey, mat] of [
+      ['kilimKirmizi', mats.kilimKirmizi],
+      ['kilimLacivert', mats.kilimLacivert],
+    ]) {
+      assert.ok(mat, `${matKey} malzemesi tanımlı olmalı`);
+      assert.equal(mat.roughness, 0.95);
+      assert.equal(mat.map.wrapS, THREE.ClampToEdgeWrapping);
+      assert.equal(mat.map.wrapT, THREE.ClampToEdgeWrapping);
+      assert.ok(Math.abs(mat.map.repeat.x - 0.95) < 1e-9);
+      assert.ok(Math.abs(mat.map.repeat.y - 0.99) < 1e-9);
+      assert.ok(Math.abs(mat.map.offset.x - 0.025) < 1e-9);
+      assert.ok(Math.abs(mat.map.offset.y - 0.005) < 1e-9);
+      assert.equal(mats.batch[matKey]?.material, mat);
+      assert.equal(mats.batch[matKey]?.receive, true);
+      assert.equal(Boolean(mats.batch[matKey]?.cast), false);
+    }
+
+    const scene = new THREE.Scene();
+    buildKahvehane({
+      scene,
+      wallGroup: new THREE.Group(),
+      ceilingGroup: new THREE.Group(),
+      mats,
+      C: WORLD_COLORS,
+      fans: [],
+      hanging: [],
+    });
+    const rugMeshes = scene.children.filter(
+      (obj) => obj.isMesh && (obj.material === mats.kilimKirmizi || obj.material === mats.kilimLacivert)
+    );
+    assert.equal(rugMeshes.length, 2, '2 halı malzemesi için toplam 2 birleşik mesh üretilmeli');
+    let totalVerts = 0;
+    for (const mesh of rugMeshes) {
+      assert.equal(mesh.castShadow, false);
+      assert.equal(mesh.receiveShadow, true);
+      const pos = mesh.geometry.attributes.position;
+      const norm = mesh.geometry.attributes.normal;
+      totalVerts += pos.count;
+      for (let i = 0; i < pos.count; i++) {
+        assert.ok(Math.abs(pos.getY(i) - RUG_Y) < 1e-6, `halı tepe y=${pos.getY(i)} != ${RUG_Y}`);
+        assert.ok(Math.abs(norm.getX(i)) < 1e-6 && Math.abs(norm.getY(i) - 1) < 1e-6 && Math.abs(norm.getZ(i)) < 1e-6);
+      }
+    }
+    assert.equal(totalVerts, KAHVEHANE_RUGS.length * 4, 'her halı 4 köşeli tek düzlem olmalı');
+  } finally {
+    if (hadDocument) globalThis.document = origDocument;
+    else delete globalThis.document;
+  }
 });
 
 const discordTests = await import('./tests-discord-baglanti.mjs');

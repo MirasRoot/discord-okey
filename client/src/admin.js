@@ -525,7 +525,10 @@ export function createAdminPanel({
     for (let i = 0; i < tables.length; i++) {
       const tbl = tables[i];
       const seatedAtTable = players.filter((p) => p.tableId === tbl.id && p.seat !== null);
-      const emptySeats = Math.max(0, 4 - seatedAtTable.length);
+      const emptyBotSeats = Math.max(
+        0,
+        3 - seatedAtTable.filter((p) => p.seat !== 0).length
+      );
       const tableBotCount = seatedAtTable.filter((p) => p.bot).length;
 
       const row = document.createElement('div');
@@ -585,7 +588,7 @@ export function createAdminPanel({
         botSelect.value = '1';
         selectedBotCounts.set(botMasaKey, '1');
       }
-      botSelect.disabled = tbl.ongoing || emptySeats === 0;
+      botSelect.disabled = tbl.ongoing || emptyBotSeats === 0;
       botSelect.addEventListener('change', () => {
         selectedBotCounts.set(botMasaKey, botSelect.value);
       });
@@ -594,7 +597,7 @@ export function createAdminPanel({
       addBotBtn.type = 'button';
       addBotBtn.className = 'okey-btn okey-btn-gold';
       addBotBtn.textContent = 'Bot Ekle';
-      addBotBtn.disabled = tbl.ongoing || emptySeats === 0;
+      addBotBtn.disabled = tbl.ongoing || emptyBotSeats === 0;
       addBotBtn.addEventListener('click', () => {
         const adet = Number.parseInt(botSelect.value, 10);
         if (!Number.isInteger(adet) || adet < 1 || adet > 3) return;

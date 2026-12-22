@@ -1,10 +1,13 @@
 import * as THREE from 'three';
 import {
+  ARCH_APEX_Y,
+  ARCH_CENTER_Z,
+  ARCH_RADIUS,
+  ARCH_SPRING_Y,
   BOX_COLLIDERS,
   CIRCLE_COLLIDERS,
   DIVIDER_HALF_T,
   DIVIDER_X,
-  DOOR_H,
   DOOR_Z_MAX,
   DOOR_Z_MIN,
   GAME_ZONES,
@@ -18,7 +21,7 @@ import {
   WALL_Z,
 } from './constants.js';
 import { crossesDivider } from './walls.js';
-import { StaticBatch } from './world-batch.js';
+import { StaticBatch, boxGeo } from './world-batch.js';
 import { buildEmmi } from './world-emmi.js';
 import { buildKahvehane } from './world-kahvehane.js';
 import { C, createWorldMaterials } from './world-materials.js';
@@ -173,7 +176,41 @@ export function isLowEnd() {
   }
 }
 
-// Mekân 4 kabuğu: 2 zemin (kahvehane parke + salon halı), 42×24 dış duvarlar, kapılı iç duvar + lento,
+function makeArchSpandrelGeo(radius, topHeight, tileScale, wainscotY, springY) {
+  const sh = new THREE.Shape();
+  sh.moveTo(-radius, 0);
+  sh.lineTo(-radius, topHeight);
+  sh.lineTo(radius, topHeight);
+  sh.lineTo(radius, 0);
+  sh.absarc(0, 0, radius, 0, Math.PI, false);
+  const geo = new THREE.ShapeGeometry(sh, 32);
+  const pos = geo.attributes.position;
+  const uv = geo.attributes.uv;
+  if (pos && uv) {
+    for (let i = 0; i < pos.count; i++) {
+      const u = pos.getX(i);
+      const v = pos.getY(i);
+      uv.setXY(i, (u + radius) / tileScale, (v + springY - wainscotY) / tileScale);
+    }
+    uv.needsUpdate = true;
+  }
+  return geo;
+}
+
+function addArchRing(batch, key, color, x, springY, centerZ, radius, thickX, radialT, segments = 32) {
+  const dTheta = Math.PI / segments;
+  const rOut = radius + radialT / 2;
+  const segLen = 2 * rOut * Math.tan(dTheta / 2) + 0.006;
+  const geo = boxGeo(thickX, segLen, radialT);
+  for (let i = 0; i < segments; i++) {
+    const theta = (i + 0.5) * dTheta;
+    const y = springY + radius * Math.sin(theta);
+    const z = centerZ + radius * Math.cos(theta);
+    batch.add(key, geo, color, x, y, z, -theta, 0, 0);
+  }
+}
+
+// Mekân 4 kabuğu: 2 zemin (kahvehane parke + salon halı), 42×24 dış duvarlar, kemerli iç duvar,
 // koyu ahşap tavan + kirişler, ışıklar ve alt sahne modülleri (kahvehane, Emmi köşesi, oyun salonu).
 export function buildWorld(scene) {
   const lowEnd = isLowEnd();
@@ -383,7 +420,7 @@ export function buildWorld(scene) {
   wallBatch.planeUV('salonDuvar', depthZ, salonUpperH, -WX + 0.008, salonUpperY, 0, 0xffffff, 0, Math.PI / 2, 0, depthZ / 2.2, salonUpperH / 2.2);
   wallBatch.box('matte', 0.09, 0.12, depthZ, -WX + 0.045, H - 0.065, 0, C.mahoganyDark);
 
-  // --- 2c) Kapılı iç duvar (INTERIOR_WALLS: kuzey parça, güney parça, lento; iki yüz farklı malzeme) ---
+  // --- 2c) Kemerli iç duvar (INTERIOR_WALLS: kuzey parça, güney parça, kemer spandreli; iki yüz farklı malzeme) ---
   for (const seg of INTERIOR_WALLS) {
     const w = seg.maxX - seg.minX;
     const h = seg.maxY - seg.minY;
@@ -391,12 +428,17 @@ export function buildWorld(scene) {
     const cx = (seg.minX + seg.maxX) / 2;
     const cy = (seg.minY + seg.maxY) / 2;
     const cz = (seg.minZ + seg.maxZ) / 2;
-    const isFullHeight = seg.minY < WAINSCOT_KAHVE;
+    const isFullHeight = !seg.isArchSpandrel && seg.minY < WAINSCOT_KAHVE;
 
-    // Duvar çekirdeği (yüz düzlemlerinden 8 mm içeride — z-fighting olmaz)
-    wallBatch.box('matte', w - 0.016, h, d, cx, cy, cz, C.woodDeep);
+    // Duvar çekirdeği (yüz düzlemlerinden 8 mm içeride — z-fighting olmaz; spandrelde yalnız tepe üstü şerit)
+    if (isFullHeight) {
+      wallBatch.box('matte', w - 0.016, h, d, cx, cy, cz, C.woodDeep);
+    } else if (H > ARCH_APEX_Y) {
+      const topStripH = H - ARCH_APEX_Y;
+      wallBatch.box('matte', w - 0.016, topStripH, d, cx, ARCH_APEX_Y + topStripH / 2, cz, C.woodDeep);
+    }
 
-    // Kahvehane yüzü (+X, x = seg.maxX = -4.8): sıva + alt lambri
+    // Kahvehane yüzü (+X, x = seg.maxX = -4.8): sıva + alt lambri (veya kemer spandreli)
     if (isFullHeight) {
       wallBatch.box('matte', 0.016, WAINSCOT_KAHVE, d, seg.maxX - 0.002, WAINSCOT_KAHVE / 2, cz, C.lambriBg);
       let k = 0;
@@ -429,8 +471,10 @@ export function buildWorld(scene) {
         upperH / 2.6
       );
     } else {
-      // Lento kahvehane yüzü
-      wallBatch.planeUV('sivaTutun', d, h, seg.maxX, cy, cz, 0xffffff, 0, Math.PI / 2, 0, d / 2.6, h / 2.6);
+      // Kemer spandreli kahvehane yüzü (+X)
+      const spandrelKahve = makeArchSpandrelGeo(ARCH_RADIUS, h, 2.6, WAINSCOT_KAHVE, ARCH_SPRING_Y);
+      wallBatch.add('sivaTutun', spandrelKahve, 0xffffff, seg.maxX, ARCH_SPRING_Y, cz, 0, Math.PI / 2, 0);
+      spandrelKahve.dispose();
     }
     wallBatch.box('matte', 0.06, 0.1, d, seg.maxX + 0.025, H - 0.055, cz, C.cornice);
 
@@ -443,6 +487,7 @@ export function buildWorld(scene) {
       }
       wallBatch.box('gloss', 0.034, 0.06, d, seg.minX - 0.007, WAINSCOT_SALON, cz, C.mahogany);
       wallBatch.box('metal', 0.02, 0.024, d, seg.minX - 0.006, WAINSCOT_SALON + 0.045, cz, C.brass);
+      wallBatch.box('metal', 0.018, 0.024, d, seg.minX - 0.006, 3.85, cz, C.brass);
       const upperH = seg.maxY - WAINSCOT_SALON;
       wallBatch.planeUV(
         'salonDuvar',
@@ -459,33 +504,38 @@ export function buildWorld(scene) {
         upperH / 2.2
       );
     } else {
-      // Lento salon yüzü
-      wallBatch.planeUV('salonDuvar', d, h, seg.minX, cy, cz, 0xffffff, 0, -Math.PI / 2, 0, d / 2.2, h / 2.2);
+      // Kemer spandreli salon yüzü (-X)
+      const spandrelSalon = makeArchSpandrelGeo(ARCH_RADIUS, h, 2.2, WAINSCOT_SALON, ARCH_SPRING_Y);
+      wallBatch.add('salonDuvar', spandrelSalon, 0xffffff, seg.minX, ARCH_SPRING_Y, cz, 0, -Math.PI / 2, 0);
+      spandrelSalon.dispose();
     }
-    wallBatch.box('metal', 0.018, 0.024, d, seg.minX - 0.006, 3.85, cz, C.brass);
     wallBatch.box('matte', 0.06, 0.12, d, seg.minX - 0.025, H - 0.065, cz, C.mahoganyDark);
   }
 
-  // Kapı kasası (kahvehane yüzü oymalı ahşap, salon yüzü maun, yerde pirinç eşik)
+  // Kemer sövesi/pervazı (kahvehane yüzü oymalı ahşap, salon yüzü maun + pirinç, yerde 3.6 m pirinç eşik)
   {
     const doorW = DOOR_Z_MAX - DOOR_Z_MIN;
-    const doorCz = (DOOR_Z_MIN + DOOR_Z_MAX) / 2;
     const wallT = DIVIDER_HALF_T * 2;
-    // İç pervaz ve lento alt kaplaması
-    wallBatch.box('gloss', wallT + 0.02, DOOR_H, 0.04, DIVIDER_X, DOOR_H / 2, DOOR_Z_MIN + 0.02, C.woodDeep);
-    wallBatch.box('gloss', wallT + 0.02, DOOR_H, 0.04, DIVIDER_X, DOOR_H / 2, DOOR_Z_MAX - 0.02, C.woodDeep);
-    wallBatch.box('gloss', wallT + 0.02, 0.04, doorW, DIVIDER_X, DOOR_H - 0.02, doorCz, C.woodDeep);
-    // Kahvehane yüzü ahşap kasa
-    wallBatch.box('gloss', 0.045, DOOR_H + 0.14, 0.12, KAHVE_MIN_X + 0.02, (DOOR_H + 0.14) / 2, DOOR_Z_MIN - 0.05, C.woodDark);
-    wallBatch.box('gloss', 0.045, DOOR_H + 0.14, 0.12, KAHVE_MIN_X + 0.02, (DOOR_H + 0.14) / 2, DOOR_Z_MAX + 0.05, C.woodDark);
-    wallBatch.box('gloss', 0.05, 0.16, doorW + 0.24, KAHVE_MIN_X + 0.022, DOOR_H + 0.07, doorCz, C.woodDark);
-    // Salon yüzü maun kasa + ince pirinç hat
-    wallBatch.box('gloss', 0.045, DOOR_H + 0.14, 0.12, SALON_MAX_X - 0.02, (DOOR_H + 0.14) / 2, DOOR_Z_MIN - 0.05, C.mahogany);
-    wallBatch.box('gloss', 0.045, DOOR_H + 0.14, 0.12, SALON_MAX_X - 0.02, (DOOR_H + 0.14) / 2, DOOR_Z_MAX + 0.05, C.mahogany);
-    wallBatch.box('gloss', 0.05, 0.16, doorW + 0.24, SALON_MAX_X - 0.022, DOOR_H + 0.07, doorCz, C.mahogany);
-    wallBatch.box('metal', 0.02, 0.025, doorW + 0.18, SALON_MAX_X - 0.042, DOOR_H + 0.02, doorCz, C.brass);
-    // Pirinç eşik
-    wallBatch.box('metal', wallT + 0.06, 0.012, doorW, DIVIDER_X, 0.006, doorCz, C.brass);
+    // İç yan söve dikmeleri (y 0..ARCH_SPRING_Y) ve yarım daire kemer karnı (intrados)
+    wallBatch.box('gloss', wallT + 0.02, ARCH_SPRING_Y, 0.04, DIVIDER_X, ARCH_SPRING_Y / 2, DOOR_Z_MIN + 0.02, C.woodDeep);
+    wallBatch.box('gloss', wallT + 0.02, ARCH_SPRING_Y, 0.04, DIVIDER_X, ARCH_SPRING_Y / 2, DOOR_Z_MAX - 0.02, C.woodDeep);
+    addArchRing(wallBatch, 'gloss', C.woodDeep, DIVIDER_X, ARCH_SPRING_Y, ARCH_CENTER_Z, ARCH_RADIUS - 0.018, wallT + 0.02, 0.044, 32);
+
+    // Kahvehane yüzü ahşap dikme ve kemer pervazı
+    wallBatch.box('gloss', 0.045, ARCH_SPRING_Y, 0.12, KAHVE_MIN_X + 0.02, ARCH_SPRING_Y / 2, DOOR_Z_MIN - 0.05, C.woodDark);
+    wallBatch.box('gloss', 0.045, ARCH_SPRING_Y, 0.12, KAHVE_MIN_X + 0.02, ARCH_SPRING_Y / 2, DOOR_Z_MAX + 0.05, C.woodDark);
+    addArchRing(wallBatch, 'gloss', C.woodDark, KAHVE_MIN_X + 0.022, ARCH_SPRING_Y, ARCH_CENTER_Z, ARCH_RADIUS + 0.05, 0.05, 0.12, 32);
+
+    // Salon yüzü maun dikme ve kemer pervazı + ince pirinç kemer hatı
+    wallBatch.box('gloss', 0.045, ARCH_SPRING_Y, 0.12, SALON_MAX_X - 0.02, ARCH_SPRING_Y / 2, DOOR_Z_MIN - 0.05, C.mahogany);
+    wallBatch.box('gloss', 0.045, ARCH_SPRING_Y, 0.12, SALON_MAX_X - 0.02, ARCH_SPRING_Y / 2, DOOR_Z_MAX + 0.05, C.mahogany);
+    addArchRing(wallBatch, 'gloss', C.mahogany, SALON_MAX_X - 0.022, ARCH_SPRING_Y, ARCH_CENTER_Z, ARCH_RADIUS + 0.05, 0.05, 0.12, 32);
+    wallBatch.box('metal', 0.02, ARCH_SPRING_Y, 0.024, SALON_MAX_X - 0.042, ARCH_SPRING_Y / 2, DOOR_Z_MIN - 0.01, C.brass);
+    wallBatch.box('metal', 0.02, ARCH_SPRING_Y, 0.024, SALON_MAX_X - 0.042, ARCH_SPRING_Y / 2, DOOR_Z_MAX + 0.01, C.brass);
+    addArchRing(wallBatch, 'metal', C.brass, SALON_MAX_X - 0.042, ARCH_SPRING_Y, ARCH_CENTER_Z, ARCH_RADIUS + 0.01, 0.02, 0.024, 32);
+
+    // Pirinç eşik (3.6 m)
+    wallBatch.box('metal', wallT + 0.06, 0.012, doorW, DIVIDER_X, 0.006, ARCH_CENTER_Z, C.brass);
   }
 
   // --- 3) Tavan: tüm 42×24 oda koyu ahşap + tavan kirişleri (her 3 m) ---

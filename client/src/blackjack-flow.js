@@ -119,14 +119,18 @@ export function normalizeRutbe(r) {
     const n = Number(t);
     return n >= 1 && n <= 13 ? n : null;
   }
-  return RUTBE_ADLARI[t] ?? RUTBE_ADLARI[t.replace(/ı/g, 'i')] ?? null;
+  if (Object.hasOwn(RUTBE_ADLARI, t)) return RUTBE_ADLARI[t];
+  const t2 = t.replace(/ı/g, 'i');
+  return Object.hasOwn(RUTBE_ADLARI, t2) ? RUTBE_ADLARI[t2] : null;
 }
 
 /** Rengi 'Maca'|'Kupa'|'Karo'|'Sinek' biçimine çevirir; tanınmazsa null. */
 export function normalizeRenk(c) {
   if (typeof c !== 'string') return null;
   const t = c.trim().toLocaleLowerCase('tr');
-  return RENK_ADLARI[t] ?? RENK_ADLARI[t.replace(/ç/g, 'c').replace(/ı/g, 'i')] ?? null;
+  if (Object.hasOwn(RENK_ADLARI, t)) return RENK_ADLARI[t];
+  const t2 = t.replace(/ç/g, 'c').replace(/ı/g, 'i');
+  return Object.hasOwn(RENK_ADLARI, t2) ? RENK_ADLARI[t2] : null;
 }
 
 /** Kartı { rutbe: 1..13, renk } biçimine çevirir; kapalı ya da geçersiz kart null. */
@@ -203,8 +207,11 @@ function sayi(v, varsayilan = 0) {
   return Number.isFinite(v) ? v : varsayilan;
 }
 
+const MAX_EL_KART = 22;
+const MAX_EL_SAYISI = 4;
+
 function normalizeEl(el, bolunmus) {
-  const kartlar = Array.isArray(el?.kartlar) ? el.kartlar.map(normalizeKart) : [];
+  const kartlar = Array.isArray(el?.kartlar) ? el.kartlar.slice(0, MAX_EL_KART).map(normalizeKart) : [];
   const hesap = elDegeri(kartlar, { bolunmus });
   const durum = EL_DURUMLARI.includes(el?.durum) ? el.durum : 'Oynuyor';
   return {
@@ -218,7 +225,7 @@ function normalizeEl(el, bolunmus) {
 
 function normalizeKoltuk(k) {
   if (!k || typeof k !== 'object') return null;
-  const ham = Array.isArray(k.eller) ? k.eller : [];
+  const ham = Array.isArray(k.eller) ? k.eller.slice(0, MAX_EL_SAYISI) : [];
   const bolunmus = ham.length > 1;
   return {
     id: k.id == null ? '' : String(k.id),
@@ -242,7 +249,7 @@ export function gorunumuNormalizeEt(g) {
   for (let i = 0; i < KOLTUK_SAYISI; i++) {
     koltuklar.push(normalizeKoltuk(Array.isArray(src.koltuklar) ? src.koltuklar[i] : null));
   }
-  const kk = Array.isArray(src.krupiye?.kartlar) ? src.krupiye.kartlar.map(normalizeKart) : [];
+  const kk = Array.isArray(src.krupiye?.kartlar) ? src.krupiye.kartlar.slice(0, MAX_EL_KART).map(normalizeKart) : [];
   const kHesap = elDegeri(kk);
   const sira =
     src.sira && Number.isInteger(src.sira.koltuk)
@@ -387,7 +394,8 @@ export function bahisGecerli(miktar, sinir = {}) {
 
 /** Miktarı fiş değerlerine ayırır (büyükten küçüğe, yığının altından üstüne). */
 export function fisAyristir(miktar) {
-  let kalan = Math.max(0, Math.floor(sayi(miktar)));
+  // Savunmacı üst sınır: bozuk/aşırı sunucu verisinde sonsuz döngü/OOM engeli
+  let kalan = Math.min(100_000, Math.max(0, Math.floor(sayi(miktar))));
   const out = [];
   for (let i = FIS_DEGERLERI.length - 1; i >= 0; i--) {
     const v = FIS_DEGERLERI[i];
@@ -608,4 +616,38 @@ export function handleBlackjackServerMsg(
     return true;
   }
   return false;
+}
+
+/**
+ * `welcome` (`resumed: true`) sonrası sunucudan `bj_durum` gelmezse bayat istemci
+ * blackjack durumunu temizlemek için tek seferlik koruyucu zamanlayıcı oluşturur.
+ */
+export function createBlackjackResumeGuard({
+  onClear,
+  delayMs = 1500,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  let timerId = null;
+
+  function cancel() {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  }
+
+  function arm() {
+    cancel();
+    timerId = setTimer(() => {
+      timerId = null;
+      if (typeof onClear === 'function') onClear();
+    }, delayMs);
+  }
+
+  return {
+    arm,
+    cancel,
+    isPending: () => timerId !== null,
+  };
 }

@@ -511,41 +511,45 @@ export function buildSalon(ctx) {
     // Düz (krupiye) kenar: maun kapak + pirinç şerit
     B.box('gloss', 0.07, 0.15, 2 * R - 0.02, 0, 0.78, 0, C.mahoganyDark);
     B.box('metal', 0.075, 0.015, 2 * R - 0.04, 0, 0.857, 0, C.brass);
-    // Fiş rafı (krupiye önü, ortada): koyu zemin, pirinç çerçeve, 8 bölme
-    {
-      const tx = 0.2;
-      const tw = 0.2;
-      const td = 0.66;
-      B.box('matte', tw, 0.02, td, tx, feltTop + 0.002, 0, C.black);
-      B.box('metal', tw + 0.02, 0.018, 0.012, tx, feltTop + 0.012, -td / 2, C.brass);
-      B.box('metal', tw + 0.02, 0.018, 0.012, tx, feltTop + 0.012, td / 2, C.brass);
-      B.box('metal', 0.012, 0.018, td, tx - tw / 2, feltTop + 0.012, 0, C.brass);
-      B.box('metal', 0.012, 0.018, td, tx + tw / 2, feltTop + 0.012, 0, C.brass);
-      for (let i = 1; i < 8; i++) {
-        B.box('matte', tw - 0.01, 0.014, 0.006, tx, feltTop + 0.01, -td / 2 + (td / 8) * i, C.mahoganyDark);
+    // Statik raf, ayakkabı/ıskarta altlığı ve çuha çizgileri yalnız istasyon pasifken çizilir;
+    // aktifken blackjack-masa3d.js tam 3D katmanı (şeffaf ayakkabı/atık, kavisli yazı ve halkalar) çizer.
+    if (!active) {
+      // Fiş rafı (krupiye önü, ortada): koyu zemin, pirinç çerçeve, 8 bölme
+      {
+        const tx = 0.2;
+        const tw = 0.2;
+        const td = 0.66;
+        B.box('matte', tw, 0.02, td, tx, feltTop + 0.002, 0, C.black);
+        B.box('metal', tw + 0.02, 0.018, 0.012, tx, feltTop + 0.012, -td / 2, C.brass);
+        B.box('metal', tw + 0.02, 0.018, 0.012, tx, feltTop + 0.012, td / 2, C.brass);
+        B.box('metal', 0.012, 0.018, td, tx - tw / 2, feltTop + 0.012, 0, C.brass);
+        B.box('metal', 0.012, 0.018, td, tx + tw / 2, feltTop + 0.012, 0, C.brass);
+        for (let i = 1; i < 8; i++) {
+          B.box('matte', tw - 0.01, 0.014, 0.006, tx, feltTop + 0.01, -td / 2 + (td / 8) * i, C.mahoganyDark);
+        }
       }
-    }
-    // Kart ayakkabısı yeri (krupiyenin solu, -z) ve atık kart yeri (+z): pirinç çerçeveli koyu taban
-    for (const [sz, sw, sd] of [
-      [-0.72, 0.17, 0.3],
-      [0.72, 0.15, 0.2],
-    ]) {
-      B.box('matte', sw, 0.006, sd, 0.22, feltTop + 0.002, sz, C.mahoganyDark);
-      B.box('metal', sw + 0.02, 0.01, 0.01, 0.22, feltTop + 0.006, sz - sd / 2, C.brass);
-      B.box('metal', sw + 0.02, 0.01, 0.01, 0.22, feltTop + 0.006, sz + sd / 2, C.brass);
-      B.box('metal', 0.01, 0.01, sd, 0.22 - sw / 2, feltTop + 0.006, sz, C.brass);
-      B.box('metal', 0.01, 0.01, sd, 0.22 + sw / 2, feltTop + 0.006, sz, C.brass);
-    }
-    // Çuha baskısı: krupiye yayı + 5 bahis halkası (taburelerle aynı açılarda)
-    {
-      const arc = new THREE.RingGeometry(0.6, 0.613, 28, 1, -Math.PI / 2 + 0.25, Math.PI - 0.5);
-      B.add('matte', arc, LINE_CREAM, 0, feltTop + 0.0015, 0, -Math.PI / 2, 0, 0);
-      arc.dispose();
-      for (const s of BLACKJACK_SEAT_SPOTS) {
-        const a = Math.atan2(s.z - zn.z, s.x - flatX);
-        const ring = new THREE.RingGeometry(0.085, 0.098, 20);
-        B.add('matte', ring, LINE_CREAM, Math.cos(a) * 0.92, feltTop + 0.0015, Math.sin(a) * 0.92, -Math.PI / 2, 0, 0);
-        ring.dispose();
+      // Kart ayakkabısı yeri (krupiyenin solu, -z) ve atık kart yeri (+z): pirinç çerçeveli koyu taban
+      for (const [sz, sw, sd] of [
+        [-0.72, 0.17, 0.3],
+        [0.72, 0.15, 0.2],
+      ]) {
+        B.box('matte', sw, 0.006, sd, 0.22, feltTop + 0.002, sz, C.mahoganyDark);
+        B.box('metal', sw + 0.02, 0.01, 0.01, 0.22, feltTop + 0.006, sz - sd / 2, C.brass);
+        B.box('metal', sw + 0.02, 0.01, 0.01, 0.22, feltTop + 0.006, sz + sd / 2, C.brass);
+        B.box('metal', 0.01, 0.01, sd, 0.22 - sw / 2, feltTop + 0.006, sz, C.brass);
+        B.box('metal', 0.01, 0.01, sd, 0.22 + sw / 2, feltTop + 0.006, sz, C.brass);
+      }
+      // Çuha baskısı: krupiye yayı + 5 bahis halkası (taburelerle aynı açılarda)
+      {
+        const arc = new THREE.RingGeometry(0.6, 0.613, 28, 1, -Math.PI / 2 + 0.25, Math.PI - 0.5);
+        B.add('matte', arc, LINE_CREAM, 0, feltTop + 0.0015, 0, -Math.PI / 2, 0, 0);
+        arc.dispose();
+        for (const s of BLACKJACK_SEAT_SPOTS) {
+          const a = Math.atan2(s.z - zn.z, s.x - flatX);
+          const ring = new THREE.RingGeometry(0.085, 0.098, 20);
+          B.add('matte', ring, LINE_CREAM, Math.cos(a) * 0.92, feltTop + 0.0015, Math.sin(a) * 0.92, -Math.PI / 2, 0, 0);
+          ring.dispose();
+        }
       }
     }
     B.pop();

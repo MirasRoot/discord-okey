@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import {
+  ARCH_APEX_Y,
+  ARCH_CENTER_Z,
+  ARCH_SPRING_Y,
   DIVIDER_HALF_T,
   DIVIDER_X,
-  DOOR_H,
   DOOR_Z_MAX,
   DOOR_Z_MIN,
   OKEY_TABLES,
@@ -234,6 +236,23 @@ function addCamekanliDolap(B, C, cx, w, h, d, z0) {
   });
 }
 
+export const RUG_Y = 0.012;
+
+// Kahvehane yer halıları: aktif okey masaları + TV köşesi (eski acd03d1 4.6×3.1 lacivert +3.5 X kayma) + tavla köşesi + sokak kapısı paspası
+export const KAHVEHANE_RUGS = [
+  ...OKEY_TABLES.map((tbl, i) => ({
+    key: i % 2 === 0 ? 'kilimKirmizi' : 'kilimLacivert',
+    x: tbl.x,
+    z: tbl.z,
+    w: 6.4,
+    d: 4.1,
+    ry: 0,
+  })),
+  { key: 'kilimLacivert', x: TV_SPOT.x, z: -9.1, w: 4.6, d: 3.1, ry: 0 },
+  { key: 'kilimKirmizi', x: 16.0, z: 8.1, w: 6.4, d: 4.1, ry: 0 },
+  { key: 'kilimKirmizi', x: 6.0, z: 10.55, w: 3.0, d: 1.9, ry: 0 },
+];
+
 // Kahvehane bölümü (doğu kanat, x -4.8..21): okey masaları, çay ocağı, TV, kanepeler, tavla, temel dekor
 export function buildKahvehane(ctx) {
   const { scene, wallGroup, ceilingGroup, mats, C, fans } = ctx;
@@ -243,6 +262,13 @@ export function buildKahvehane(ctx) {
   const CB = new StaticBatch();
   const H = WALL_HEIGHT;
   const WAINSCOT = 1.15;
+
+  // --- 0) Yer halıları (push(ry) -> planeUV(rx=-PI/2) -> pop ile Euler sırası yatay kalır, y=0.012) ---
+  for (const rug of KAHVEHANE_RUGS) {
+    B.push(rug.x, RUG_Y, rug.z, rug.ry);
+    B.planeUV(rug.key, rug.w, rug.d, 0, 0, 0, 0xffffff, -Math.PI / 2, 0, 0);
+    B.pop();
+  }
 
   // --- 1) Okey masaları + hasır oturaklı ahşap sandalyeler + yancı tabureleri + dekor grupları ---
   const okeyDecorGroups = new Map();
@@ -564,24 +590,23 @@ export function buildKahvehane(ctx) {
       WB.box('matte', 0.01, 0.09, 0.018, face + 0.03, yy - yh / 2 - 0.045, z, C.cream);
     }
 
-    // Kapı kasası oymalı alınlık (kahvehane yüzü, kasanın üstünde): kademeli taç + oyma rozetler
-    const doorCz = (DOOR_Z_MIN + DOOR_Z_MAX) / 2;
-    const doorW = DOOR_Z_MAX - DOOR_Z_MIN;
-    const ax = face + 0.05; // -4.75 (en arka yüz -4.775: x >= -4.78)
-    WB.box('gloss', 0.05, 0.2, doorW + 0.36, ax, DOOR_H + 0.25, doorCz, C.woodDark);
-    WB.box('gloss', 0.06, 0.05, doorW + 0.44, ax + 0.005, DOOR_H + 0.375, doorCz, C.woodMed);
-    WB.box('gloss', 0.05, 0.1, doorW * 0.5, ax, DOOR_H + 0.45, doorCz, C.woodDark);
-    WB.box('gloss', 0.055, 0.04, doorW * 0.56, ax + 0.005, DOOR_H + 0.515, doorCz, C.woodMed);
-    for (const oz of [-doorW / 2 - 0.05, 0, doorW / 2 + 0.05]) {
-      const r = oz === 0 ? 0.07 : 0.05;
-      WB.add('matte', cylGeo(r, r, 0.02, 12), C.woodMed, ax + 0.03, DOOR_H + 0.25, doorCz + oz, 0, 0, Math.PI / 2);
-      WB.add('matte', cylGeo(r * 0.55, r * 0.55, 0.024, 10), C.woodDeep, ax + 0.034, DOOR_H + 0.25, doorCz + oz, 0, 0, Math.PI / 2);
+    // Kemer tacı + kilit taşı + üzengi başlıkları ve kaideleri (kahvehane yüzü)
+    const ax = face + 0.045; // -4.755 (en arka yüz x >= -4.78)
+    WB.box('gloss', 0.06, 0.24, 0.24, ax, ARCH_APEX_Y + 0.05, ARCH_CENTER_Z, C.woodMed);
+    WB.box('gloss', 0.07, 0.05, 0.30, ax + 0.005, ARCH_APEX_Y + 0.19, ARCH_CENTER_Z, C.woodDark);
+    WB.box('gloss', 0.066, 0.16, 0.15, ax + 0.005, ARCH_APEX_Y + 0.05, ARCH_CENTER_Z, C.woodDeep);
+    WB.add('metal', sphereGeo(0.026, 8, 6), C.brass, ax + 0.042, ARCH_APEX_Y + 0.05, ARCH_CENTER_Z);
+    // Spandrel köşelik rozetleri (kemer kavsi dışında, korniş altında)
+    for (const sz of [-1.48, 1.48]) {
+      WB.add('matte', cylGeo(0.065, 0.065, 0.024, 12), C.woodMed, face + 0.02, ARCH_APEX_Y - 0.18, ARCH_CENTER_Z + sz, 0, 0, Math.PI / 2);
+      WB.add('matte', cylGeo(0.036, 0.036, 0.028, 10), C.woodDeep, face + 0.024, ARCH_APEX_Y - 0.18, ARCH_CENTER_Z + sz, 0, 0, Math.PI / 2);
+      WB.add('metal', sphereGeo(0.016, 8, 6), C.brass, face + 0.04, ARCH_APEX_Y - 0.18, ARCH_CENTER_Z + sz);
     }
-    WB.add('metal', sphereGeo(0.022, 8, 6), C.brass, ax + 0.05, DOOR_H + 0.25, doorCz);
-    // kasa dikmesi başlıkları ve kaideleri
+    // Üzengi başlıkları ve dikme kaideleri
     for (const pz of [DOOR_Z_MIN - 0.05, DOOR_Z_MAX + 0.05]) {
-      WB.box('gloss', 0.04, 0.08, 0.17, face + 0.065, DOOR_H - 0.06, pz, C.woodMed);
-      WB.box('gloss', 0.04, 0.12, 0.15, face + 0.065, 0.06, pz, C.woodMed);
+      WB.box('gloss', 0.05, 0.08, 0.17, face + 0.05, ARCH_SPRING_Y - 0.04, pz, C.woodMed);
+      WB.box('gloss', 0.055, 0.03, 0.20, face + 0.053, ARCH_SPRING_Y + 0.015, pz, C.woodDark);
+      WB.box('gloss', 0.05, 0.12, 0.15, face + 0.05, 0.06, pz, C.woodMed);
     }
   }
 

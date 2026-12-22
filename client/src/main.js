@@ -1,8 +1,12 @@
 import * as THREE from 'three';
 import { createAdminPanel } from './admin.js';
 import { createAvatar } from './avatar.js';
-import { handleBlackjackServerMsg, wrapBlackjackSend } from './blackjack-flow.js';
-import { createBlackjackTable3D } from './blackjack-masa3d.js';
+import {
+  createBlackjackResumeGuard,
+  handleBlackjackServerMsg,
+  wrapBlackjackSend,
+} from './blackjack-flow.js';
+import { createBlackjackTable3D, getBlackjackCameraPose } from './blackjack-masa3d.js';
 import { createBlackjackUI } from './blackjack-ui.js';
 import { createCameraControls } from './camera-controls.js';
 import {
@@ -23,6 +27,7 @@ import {
   CAM_LINTEL_MAX_Y,
   clampCameraXZToRoom,
   constrainCameraToRoom,
+  stepStandingCamera,
 } from './kamera-kisit.js';
 import { createEfektler } from './efektler.js';
 import { createIkram } from './ikram.js';
@@ -515,9 +520,12 @@ let activeCamDist = 8.4;
 
 // Her karede yeni Vector3 üretmemek için önceden ayrılmış vektörler
 const camTarget = new THREE.Vector3(OKEY_TABLE.x, 1.1, OKEY_TABLE.z);
-const camOrigin = new THREE.Vector3();
-const shoulderOrigin = new THREE.Vector3();
-const altCamPos = new THREE.Vector3();
+const standingCamState = {
+  cameraPos: { x: 0, y: 0, z: 0 },
+  camTarget: { x: 0, y: 0, z: 0 },
+  activeCamDist: 8.4,
+  shoulderScale: 1,
+};
 const desiredLookAt = new THREE.Vector3();
 const desiredCamPos = new THREE.Vector3();
 const seatedCamPos = new THREE.Vector3();
@@ -785,12 +793,12 @@ function tablePeerOpacity(p, viewTable, viewSeat, viewerIsYanci = false) {
 
 function updateLocalAvatarVisibility(me) {
   if (!me) return;
-  // Okey veya tavla masasında otururken kendi avatarım masa kamerasını kapatmasın diye gizlenir
-  if (me.seat !== null || me.yanci !== null || me.tavlaSeat !== null) {
+  // Okey, blackjack veya tavla masasında otururken kendi avatarım masa kamerasını kapatmasın diye gizlenir
+  if (me.seat !== null || me.yanci !== null || me.blackjack !== null || me.tavlaSeat !== null) {
     me.avatar.setVisibility(false);
     return;
   }
-  const isSitting = me.salon !== null || me.blackjack !== null;
+  const isSitting = me.salon !== null;
   const headY = isSitting ? HEAD_CENTER_SIT : HEAD_CENTER_STAND;
   const dx = camera.position.x - me.x;
   const dy = camera.position.y - headY;
@@ -900,6 +908,7 @@ const net = createNetClient({
     ui.setReconnecting(false);
   },
   onDisconnected() {
+    blackjackResumeGuard.cancel();
     pendingPingId = null;
     currentPingMs = null;
     pendingLocalTeas.length = 0;
@@ -913,6 +922,7 @@ const net = createNetClient({
     }
   },
   onReplaced() {
+    blackjackResumeGuard.cancel();
     pendingPingId = null;
     currentPingMs = null;
     pendingLocalTeas.length = 0;
@@ -971,6 +981,18 @@ const blackjackUI = createBlackjackUI({
   bindKeyboard: false,
 });
 blackjackUI.hide();
+
+function resetBlackjackClientState() {
+  blackjackLeaving.fill(false);
+  bjHudVisible = false;
+  blackjackUI.update(null, null);
+  blackjackUI.hide();
+  if (bjTable3D) bjTable3D.update(null, null);
+}
+
+const blackjackResumeGuard = createBlackjackResumeGuard({
+  onClear: resetBlackjackClientState,
+});
 
 function syncBlackjackHudVisibility(me) {
   const shouldShow = Boolean(me && me.blackjack !== null);
@@ -1057,6 +1079,9 @@ settingsPanel = createSettingsPanel({
   },
   onPerfFallback(next) {
     perf.setPerfVisible(next);
+  },
+  onResetTeamScorePos() {
+    if (okeyUI) okeyUI.resetTeamScorebookPosition();
   },
 });
 
@@ -1547,7 +1572,9 @@ function handleServerMessage(msg) {
     pendingPingId = null;
     lastPingSentAt = -Infinity;
     if (isResume) {
-      // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle
+      // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle;
+      // sunucudan bj_durum gelmezse bayat blackjack durumunu temizlemek için koruyucu kur.
+      blackjackResumeGuard.arm();
       myId = msg.id;
       let me = players.get(myId);
       if (!me) {
@@ -1585,6 +1612,7 @@ function handleServerMessage(msg) {
       return;
     }
 
+    blackjackResumeGuard.cancel();
     clearAllPlayers();
     pendingLocalTeas.length = 0;
     currentPingMs = null;
@@ -1593,10 +1621,7 @@ function handleServerMessage(msg) {
     if (adminPanel) adminPanel.setAdmin(false);
     if (tvController) tvController.setAdmin(false);
     okeyUI.resetOnDisconnect();
-    bjHudVisible = false;
-    blackjackUI.update(null, null);
-    blackjackUI.hide();
-    if (bjTable3D) bjTable3D.update(null, null);
+    resetBlackjackClientState();
     resetTavlaAll();
     myId = msg.id;
     const me = addPlayer({
@@ -1895,6 +1920,7 @@ function handleServerMessage(msg) {
       ui: blackjackUI,
       showToast: (message, variant) => ui.showToast(message, variant),
       onGorunum: (gorunum) => {
+        blackjackResumeGuard.cancel();
         const list = Array.isArray(gorunum?.koltuklar) ? gorunum.koltuklar : [];
         for (let i = 0; i < blackjackLeaving.length; i++) {
           blackjackLeaving[i] = Boolean(list[i] && list[i].ayrildi);
@@ -2185,7 +2211,7 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyQ') {
-    if (okeyUI.hasOpenModal()) {
+    if (okeyUI.hasOpenModal() || blackjackUI.isRulesOpen()) {
       return;
     }
     if (me.blackjack !== null) {
@@ -2566,6 +2592,10 @@ function updateCamera(me, dt) {
     seatZoomKey = '';
   }
 
+  if (!me || me.salon !== null || me.seat !== null || me.yanci !== null || me.blackjack !== null || okeyUI.isSpectating()) {
+    standingCamState.shoulderScale = 1;
+  }
+
   if (!me) {
     // Giriş ekranı arkasında yavaş dönen manzara kamerası
     camYaw += dt * 0.12;
@@ -2605,23 +2635,22 @@ function updateCamera(me, dt) {
       if (camera.position.y < SIT_CLOSE_MIN_Y) camera.position.y = SIT_CLOSE_MIN_Y;
     }
   } else if (me.blackjack !== null && BLACKJACK_SEAT_SPOTS[me.blackjack]) {
-    // Blackjack taburesi: omzun biraz üstünden masanın ortasına (krupiye alanı) bakar
+    // Blackjack masası: oyuncu tarafının üstünden tüm yarım daire masaya (~49° açıyla) bakar
     const s = BLACKJACK_SEAT_SPOTS[me.blackjack];
-    const dx = s.x - BJ_TABLE_FLAT_X;
-    const dz = s.z - BJ_TABLE_Z;
-    const r = Math.hypot(dx, dz) || 1;
-    const ux = dx / r;
-    const uz = dz / r;
-    // Oyuncunun sağ omzu yönü (forward = (-ux, 0, -uz), right = forward × up = (uz, 0, -ux))
-    const rx = uz;
-    const rz = -ux;
-
-    seatedLookAt.set(BJ_TABLE_FLAT_X + 0.45, BJ_TABLE_TOP_Y + 0.02, BJ_TABLE_Z);
-    desiredCamPos.set(s.x + ux * 0.62 + rx * 0.2, 2.12, s.z + uz * 0.62 + rz * 0.2);
+    const bjPose = getBlackjackCameraPose({
+      flatX: BJ_TABLE_FLAT_X,
+      tableZ: BJ_TABLE_Z,
+      topY: BJ_TABLE_TOP_Y,
+      seatZ: s.z,
+      aspect: camera.aspect,
+      outPos: desiredCamPos,
+      outLook: seatedLookAt,
+    });
+    targetFov = bjPose.fov;
     camForward.subVectors(seatedLookAt, desiredCamPos).normalize();
     camRight.crossVectors(camForward, camUp).normalize();
-    desiredCamPos.addScaledVector(camRight, parallaxX * 0.025);
-    desiredCamPos.y += parallaxY * 0.015;
+    desiredCamPos.addScaledVector(camRight, parallaxX * 0.02);
+    desiredCamPos.y += parallaxY * 0.012;
 
     constrainCameraToRoom(seatedLookAt, desiredCamPos);
     camera.position.lerp(desiredCamPos, damp);
@@ -2725,78 +2754,24 @@ function updateCamera(me, dt) {
     camera.position.lerp(desiredCamPos, damp);
     constrainCameraToRoom(camTarget, camera.position);
   } else {
-    // Ayakta yürürken sağ omuz üstü takip kamerası (crosshair kendi kafanın üstüne düşmez)
-    const rightX = Math.cos(camYaw);
-    const rightZ = -Math.sin(camYaw);
-    const shoulderY = 1.35 + CAM_SHOULDER_UP;
-    camOrigin.set(me.x, shoulderY, me.z);
-    desiredLookAt.set(
-      me.x + rightX * CAM_SHOULDER_RIGHT,
-      shoulderY,
-      me.z + rightZ * CAM_SHOULDER_RIGHT
-    );
-    constrainCameraToRoom(camOrigin, desiredLookAt);
-    clampCameraXZToRoom(desiredLookAt);
-    shoulderOrigin.copy(desiredLookAt);
-    activeCamDist += (camDistance - activeCamDist) * damp;
-
-    const horizDist = Math.cos(camPitch) * activeCamDist;
-    desiredCamPos.set(
-      shoulderOrigin.x + Math.sin(camYaw) * horizDist,
-      shoulderOrigin.y + Math.sin(camPitch) * activeCamDist,
-      shoulderOrigin.z + Math.cos(camYaw) * horizDist
-    );
-    // Kamera çarpışması: dış/iç duvarların gerisine veya tavanın üstüne geçmez, hedefe doğru yaklaşır
-    constrainCameraToRoom(shoulderOrigin, desiredCamPos);
-    // Omuz pivotu duvar tarafına düşüp kamera pivota kadar çekildiyse (salonda iç duvara yaslanma),
-    // oyuncu merkezinden aynı açıyla dene; daha uzun mesafe veriyorsa pivotu merkeze al (kamera kafa içine çökmesin)
-    const shoulderDist = desiredCamPos.distanceTo(shoulderOrigin);
-    if (shoulderDist < activeCamDist * 0.5) {
-      altCamPos.set(
-        camOrigin.x + Math.sin(camYaw) * horizDist,
-        camOrigin.y + Math.sin(camPitch) * activeCamDist,
-        camOrigin.z + Math.cos(camYaw) * horizDist
-      );
-      constrainCameraToRoom(camOrigin, altCamPos);
-      if (altCamPos.distanceTo(camOrigin) > shoulderDist + 0.3) {
-        desiredCamPos.copy(altCamPos);
-        shoulderOrigin.copy(camOrigin);
-        desiredLookAt.copy(camOrigin);
-      }
-    }
-
-    // Duvara/kapı kasasına yaslanınca kamera kafa içine girmesin: yakın mesafede baş üstüne çıkar (lento altına kısıtlı)
-    const constrainedHoriz = Math.hypot(desiredCamPos.x - me.x, desiredCamPos.z - me.z);
-    if (constrainedHoriz < CAM_CLOSE_LIFT_START) {
-      const rawT = clamp(
-        (CAM_CLOSE_LIFT_START - constrainedHoriz) / (CAM_CLOSE_LIFT_START - CAM_CLOSE_LIFT_FULL),
-        0,
-        1
-      );
-      const liftT = rawT * rawT * (3 - 2 * rawT);
-      if (desiredCamPos.y < STAND_CLOSE_MIN_Y) {
-        desiredCamPos.y += (STAND_CLOSE_MIN_Y - desiredCamPos.y) * liftT;
-      }
-      // Yakın mesafede bakış yönü (camYaw, camPitch) korunur
-      const cosP = Math.cos(camPitch);
-      const lookAhead = 4.0;
-      const fwdLookX = desiredCamPos.x - Math.sin(camYaw) * cosP * lookAhead;
-      const fwdLookY = desiredCamPos.y - Math.sin(camPitch) * lookAhead;
-      const fwdLookZ = desiredCamPos.z - Math.cos(camYaw) * cosP * lookAhead;
-      desiredLookAt.x += (fwdLookX - desiredLookAt.x) * liftT;
-      desiredLookAt.y += (fwdLookY - desiredLookAt.y) * liftT;
-      desiredLookAt.z += (fwdLookZ - desiredLookAt.z) * liftT;
-    }
-
-    camTarget.lerp(desiredLookAt, damp);
-    camera.position.lerp(desiredCamPos, damp);
-    // Lerp sonrası gerçek kamera konumuna aynı kısıt: içe çekme anlık, uzaklaşma lerp
-    constrainCameraToRoom(shoulderOrigin, camera.position);
-    clampCameraXZToRoom(camera.position);
-
-    if (Math.hypot(camera.position.x - me.x, camera.position.z - me.z) < CAM_CLOSE_LIFT_FULL) {
-      if (camera.position.y < STAND_CLOSE_MIN_Y) camera.position.y = STAND_CLOSE_MIN_Y;
-    }
+    // Ayakta yürürken sağ omuz üstü takip kamerası (sürekli omuz ölçeği + yumuşak içe çekme: kamera-kisit.js)
+    standingCamState.cameraPos.x = camera.position.x;
+    standingCamState.cameraPos.y = camera.position.y;
+    standingCamState.cameraPos.z = camera.position.z;
+    standingCamState.camTarget.x = camTarget.x;
+    standingCamState.camTarget.y = camTarget.y;
+    standingCamState.camTarget.z = camTarget.z;
+    standingCamState.activeCamDist = activeCamDist;
+    stepStandingCamera(standingCamState, me, camYaw, camPitch, camDistance, dt, {
+      shoulderRight: CAM_SHOULDER_RIGHT,
+      shoulderY: 1.35 + CAM_SHOULDER_UP,
+      closeMinY: STAND_CLOSE_MIN_Y,
+      closeLiftStart: CAM_CLOSE_LIFT_START,
+      closeLiftFull: CAM_CLOSE_LIFT_FULL,
+    });
+    camera.position.set(standingCamState.cameraPos.x, standingCamState.cameraPos.y, standingCamState.cameraPos.z);
+    camTarget.set(standingCamState.camTarget.x, standingCamState.camTarget.y, standingCamState.camTarget.z);
+    activeCamDist = standingCamState.activeCamDist;
   }
 
   if (Math.abs(camera.fov - targetFov) > 0.02) {
@@ -2861,16 +2836,24 @@ function animate(now) {
     p.avatar.group.position.set(p.x, 0, p.z);
     p.avatar.group.rotation.y = p.ry;
     if (p.id !== myId) {
-      let opacity = tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci);
       if (
         me &&
-        me.tavlaSeat !== null &&
-        Number.isInteger(me.tavlaTableId) &&
-        p.tavlaTableId === me.tavlaTableId
+        me.blackjack !== null &&
+        (p.blackjack !== null || Math.hypot(p.x - camera.position.x, p.z - camera.position.z) < 1.15)
       ) {
-        opacity = TABLE_PEER_ACROSS_OPACITY;
+        p.avatar.setVisibility(false);
+      } else {
+        let opacity = tablePeerOpacity(p, peerViewTable, peerViewSeat, peerViewerIsYanci);
+        if (
+          me &&
+          me.tavlaSeat !== null &&
+          Number.isInteger(me.tavlaTableId) &&
+          p.tavlaTableId === me.tavlaTableId
+        ) {
+          opacity = TABLE_PEER_ACROSS_OPACITY;
+        }
+        p.avatar.setVisibility(true, opacity);
       }
-      p.avatar.setVisibility(true, opacity);
     }
     p.avatar.update(dt, p.anim, p.speed);
   }
