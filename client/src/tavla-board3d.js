@@ -952,18 +952,23 @@ export function createTavlaBoard3D({ THREE, scene, position = { x: 0, y: 0, z: 0
 
   function updateDrag(raycaster) {
     if (!surukle) return null;
+    // Hedef, imlecin tahta yüzeyinde gösterdiği yerdir. Pul ise yukarıda taşınır; eğik kamerada
+    // yukarıdaki düzlemden hesaplanırsa kenar haneler bir yana kayar.
+    const yuzey = yerelKesisim(raycaster, O.tabanY);
     const n = yerelKesisim(raycaster, SURUKLE_Y);
-    if (!n) return null;
+    if (!yuzey || !n) return null;
     const sinirX = W / 2 + O.tepsiGenislik + 0.04;
     const sinirZ = D / 2 + 0.02;
-    const x = Math.max(-sinirX, Math.min(sinirX, n.x));
-    const z = Math.max(-sinirZ, Math.min(sinirZ, n.z));
-    surukle.son = { x, z };
+    const sinirla = (v, sinir) => Math.max(-sinir, Math.min(sinir, v));
+    const son = { x: sinirla(yuzey.x, sinirX), z: sinirla(yuzey.z, sinirZ) };
+    const x = sinirla(n.x, sinirX);
+    const z = sinirla(n.z, sinirZ);
+    surukle.son = son;
     const p = pullar[surukle.i];
     p.poz = { x, y: SURUKLE_Y, z, dik: 0 };
     pulMatrisiYaz(surukle.i);
     matrisleriBildir();
-    return noktadakiYer(x, z);
+    return noktadakiYer(son.x, son.z);
   }
 
   /**

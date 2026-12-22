@@ -697,4 +697,27 @@ test('tavla-ui: aynı durum düğmeleri yeniden kurmaz, sayaç işler, kayıp is
   }
 });
 
+test('sürüklemede pul, imlecin gösterdiği haneye düşer (oturan kamera açısı)', () => {
+  for (const k of [1, 1.55]) {
+    for (let hane = 1; hane <= 24; hane++) {
+      for (const derinlik of [0.05, 0.13, 0.2]) {
+        const { board } = kur();
+        board.update(gorunum(), BEYAZ);
+        board.group.updateMatrixWorld(true);
+        const m = haneMerkezi(hane);
+        const hedef = board.group.localToWorld(
+          new THREE.Vector3(m.x, TAVLA_OLCU.tabanY, m.satir === 'alt' ? derinlik : -derinlik),
+        );
+        // main.js getTavlaSeatedCameraPose ile aynı yerel konum
+        const goz = board.group.localToWorld(new THREE.Vector3(0.03, 0.58 * k, 0.74 * k));
+        const rc = new THREE.Raycaster(goz, hedef.sub(goz).normalize());
+        assert.ok(board.beginDrag({ tip: 'hane', hane: 6 }));
+        board.updateDrag(rc);
+        const son = board.endDrag(true);
+        assert.deepEqual(son.yer, { tip: 'hane', hane }, `hane ${hane}, derinlik ${derinlik}, kamera ${k}`);
+      }
+    }
+  }
+});
+
 console.log(`tests-tavla-istemci: ${passed} test geçti`);
