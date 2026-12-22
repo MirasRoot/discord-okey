@@ -101,6 +101,7 @@ function stilleriEkle() {
       border-radius: 50%; background: radial-gradient(circle at 35% 30%, #2f7d52, #173f29 72%);
       border: 2px solid var(--kh-brass, #c9a24a); font-weight: 800; font-size: 0.95rem; font-variant-numeric: tabular-nums; }
     .tavla-timer.urgent { background: radial-gradient(circle at 35% 30%, #c2402f, #7a1d16 72%); }
+    .tavla-timer.paused { background: radial-gradient(circle at 35% 30%, #6b6b6b, #3a3a3a 72%); opacity: 0.85; }
     .tavla-bottom { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
       display: flex; gap: 8px; padding: 6px; border-radius: 12px; pointer-events: auto; }
     .tavla-btn { font: inherit; font-weight: 700; font-size: 0.9rem; padding: 7px 14px; border-radius: 8px;
@@ -290,9 +291,17 @@ export function createTavlaUI({
     kap.appendChild(bas);
   }
 
+  /** Kalan hamle süresi (sn). Süre duruyorsa (sırası gelen oyuncu kopuk) sunucunun verdiği değerde sabit kalır. */
+  function kalanSaniye() {
+    if (ekstra.sureDurdu && Number.isFinite(ekstra.siraBitisMs) && Number.isFinite(ekstra.sunucuMs)) {
+      return Math.ceil(Math.max(0, ekstra.siraBitisMs - ekstra.sunucuMs) / 1000);
+    }
+    return computeRemainingSeconds(ekstra.siraBitisMs, saatCapasi, now());
+  }
+
   function sayaciYaz() {
     if (!sayacEl) return;
-    const kalan = computeRemainingSeconds(ekstra.siraBitisMs, saatCapasi, now());
+    const kalan = kalanSaniye();
     if (kalan === null) return;
     sayacEl.textContent = String(Math.max(0, kalan));
     sayacEl.classList.toggle('urgent', kalan <= ACIL_SANIYE);
@@ -350,10 +359,10 @@ export function createTavlaUI({
     }
     ust.appendChild(el('span', 'tavla-turn', siraMetni));
 
-    const kalan = computeRemainingSeconds(ekstra.siraBitisMs, saatCapasi, now());
+    const kalan = kalanSaniye();
     if (kalan !== null && !model.bitis && !model.macKazanani) {
-      sayacEl = el('span', 'tavla-timer');
-      sayacEl.title = 'Hamle süresi';
+      sayacEl = el('span', `tavla-timer${ekstra.sureDurdu ? ' paused' : ''}`);
+      sayacEl.title = ekstra.sureDurdu ? 'Hamle süresi durdu: oyuncunun bağlantısı koptu' : 'Hamle süresi';
       ust.appendChild(sayacEl);
       sayaciYaz();
     }
@@ -501,7 +510,7 @@ export function createTavlaUI({
    * @param {object|null} gorunum sunucu Gorunum JSON'u (null: masada oyun yok)
    * @param {'Beyaz'|'Siyah'|null} benimRengim
    * @param {{ siraBitisMs?: number, sunucuMs?: number, adlar?: {Beyaz?: string, Siyah?: string},
-   *           hazirlar?: {Beyaz?: boolean, Siyah?: boolean}, dusmus?: {Beyaz?: boolean, Siyah?: boolean},
+   *           sureDurdu?: boolean, hazirlar?: {Beyaz?: boolean, Siyah?: boolean}, dusmus?: {Beyaz?: boolean, Siyah?: boolean},
    *           acilis?: {beyaz?: number|null, siyah?: number|null}|null, oturuyor?: boolean,
    *           masa?: number, koltuklar?: Array<{id: string, ad: string}|null>, ikiKoltukDolu?: boolean }} [ek]
    */

@@ -1194,6 +1194,10 @@ impl World {
                             session.dusmus[seat] = false;
                             was_dropped = true;
                         }
+                        // Sırası gelen oyuncu döndü: duran süre kalan yerden işlemeye devam eder.
+                        if session.sure_guncelle(now) {
+                            was_dropped = true;
+                        }
                     }
                 }
                 if was_dropped {
@@ -2048,11 +2052,16 @@ impl World {
             let mut rng = rand::thread_rng();
             bj_changed = self.blackjack.kopma_isaretle(bj_seat, &mut rng, now);
         }
+        let mut tavla_sure_durdu: Option<usize> = None;
         if let Some(tmasa) = self.tavla_table_of(player_id) {
             if let Some(session) = self.tavla[tmasa].oturum.as_mut() {
                 if !session.mac_bitti_mi() {
                     if let Some(seat) = session.seat_of(player_id) {
                         session.kopma_zamani[seat] = Some(now);
+                        // Sırası gelen oyuncu koptuysa hamle süresi durur (rakibin kopması etkilemez).
+                        if session.sure_guncelle(now) {
+                            tavla_sure_durdu = Some(tmasa);
+                        }
                     }
                 }
             }
@@ -2075,6 +2084,9 @@ impl World {
         deliveries.extend(self.build_state_deliveries());
         if bj_changed {
             deliveries.extend(self.build_blackjack_state_deliveries(now));
+        }
+        if let Some(tmasa) = tavla_sure_durdu {
+            deliveries.extend(self.build_tavla_state_deliveries(tmasa, now));
         }
         deliveries
     }
@@ -5398,6 +5410,9 @@ impl World {
                 }
             }
 
+            // 2) Hamle süresi duraklaması (sırası gelen oyuncu kopukken, sırada en çok 45 sn)
+            let sure_degisti = abort_seat.is_none() && session.sure_guncelle(now);
+
             if let Some((_, seat)) = abort_seat {
                 TavlaTickAction::Abort {
                     neden: "baglanti",
@@ -5423,7 +5438,7 @@ impl World {
                     },
                     TavlaZamanAsimiSonucu::HukmenKayip { .. } => TavlaTickAction::BroadcastState,
                 }
-            } else if dusmus_changed {
+            } else if dusmus_changed || sure_degisti {
                 TavlaTickAction::BroadcastState
             } else {
                 TavlaTickAction::None
@@ -5562,6 +5577,7 @@ impl World {
             hazir: session.hazir,
             dusmus: session.dusmus,
             sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
+            sure_durdu: session.sure_durdu(),
             sunucu_ms,
         };
         serde_json::to_string(&msg).ok()
@@ -11918,6 +11934,242 @@ mod tests {
         assert!(drain_json(&mut rx2)
             .iter()
             .any(|m| m["t"] == "tavla_bozuldu" && m["neden"] == "baglanti"));
+    }
+
+    /// Açılışı Beyaz kazanacak biçimde kurar; Beyaz'ın sırası t0'da başlar (bitiş t0 + 45 sn).
+    fn tavla_beyaz_sirada(
+        world: &mut World,
+        t0: Instant,
+    ) -> (String, String, mpsc::Receiver<String>, String, mpsc::Receiver<String>) {
+        use rand::rngs::mock::StepRng;
+        let (p1, mut rx1, resume1) = join_and_sit_tavla(world, "Beyaz", 0, 0, t0);
+        let (p2, mut rx2, _) = join_and_sit_tavla(world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        let mut rng_b = StepRng::new(3_000_000_000, 715_827_883);
+        let mut rng_s = StepRng::new(1, 715_827_883);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng_b, t0));
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng_s, t0));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert!(sess.acilis.is_none());
+        assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+        assert_eq!(sess.sira_bitis, Some(t0 + Duration::from_secs(45)));
+        (p1, resume1, rx1, p2, rx2)
+    }
+
+    fn tavla_kop(world: &mut World, pid: &str, now: Instant) {
+        let cid = world.players[pid].conn_id.unwrap();
+        dispatch_deliveries(world.mark_disconnected(pid, cid, now));
+    }
+
+    fn tavla_don(world: &mut World, name: &str, resume: &str, now: Instant) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel(256);
+        let (kick, _krx) = oneshot::channel();
+        let cid = world.next_conn_id();
+        let (_, dels) = world
+            .handle_join(cid, Some(name), Some(resume), None, None, tx, kick, now)
+            .expect("dönüş başarılı");
+        dispatch_deliveries(dels);
+        rx
+    }
+
+    fn tavla_tick(world: &mut World, now: Instant) {
+        use rand::rngs::mock::StepRng;
+        let mut rng = StepRng::new(100, 715_827_883);
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, now));
+    }
+
+    #[test]
+    fn tavla_sirasi_gelen_kopunca_sure_durur_ve_45_snde_oyun_bozulur() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, _resume, _rx1, _p2, mut rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        tavla_kop(&mut world, &p1, s(10));
+        let msgs = drain_json(&mut rx2);
+        let durum = msgs
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "tavla_durum")
+            .expect("kopmada süre durumu yayınlanır");
+        assert_eq!(durum["sure_durdu"], true);
+        let kalan = durum["sira_bitis_ms"].as_u64().unwrap() - durum["sunucu_ms"].as_u64().unwrap();
+        assert!((34_000..=35_000).contains(&kalan), "kalan {kalan}");
+
+        // Asıl bitiş (t0+45) geçse de süre dolmaz, sıra Beyaz'da kalır
+        for sec in [26, 44, 46, 54] {
+            tavla_tick(&mut world, s(sec));
+            let sess = world.tavla[0].oturum.as_ref().expect("oturum sürüyor");
+            assert_eq!(sess.ardisik_asim, [0, 0], "t0+{sec}");
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+            assert!(sess.sure_durdu());
+        }
+        // Kopmadan 45 sn sonra: süre kaybı değil, "oyun bozuldu"
+        drain_json(&mut rx2);
+        tavla_tick(&mut world, s(55));
+        assert!(world.tavla[0].oturum.is_none());
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_bozuldu" && m["neden"] == "baglanti"));
+    }
+
+    #[test]
+    fn tavla_donunce_kalan_sure_korunur() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, resume1, _rx1, _p2, mut rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        tavla_kop(&mut world, &p1, s(10));
+        tavla_tick(&mut world, s(20));
+        drain_json(&mut rx2);
+        // 20 sn kopuk kaldı; 35 sn kalmıştı, dönünce yine 35 sn
+        let _rx = tavla_don(&mut world, "Beyaz", &resume1, s(30));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert!(!sess.sure_durdu());
+            assert_eq!(sess.etkin_sira_bitis(s(30)), Some(s(65)));
+            assert_eq!(sess.sira_duraklama, Duration::from_secs(20));
+        }
+        let durum = drain_json(&mut rx2)
+            .into_iter()
+            .rev()
+            .find(|m| m["t"] == "tavla_durum")
+            .expect("dönüşte süre yayınlanır");
+        assert_eq!(durum["sure_durdu"], false);
+        let kalan = durum["sira_bitis_ms"].as_u64().unwrap() - durum["sunucu_ms"].as_u64().unwrap();
+        assert!((34_000..=35_000).contains(&kalan), "kalan {kalan}");
+
+        tavla_tick(&mut world, s(64));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [0, 0]);
+        tavla_tick(&mut world, s(65));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.ardisik_asim, [1, 0], "kalan süre bitince normal süre dolumu");
+    }
+
+    #[test]
+    fn tavla_rakip_kopmasi_sureyi_durdurmaz() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (_p1, _resume, _rx1, p2, _rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        tavla_kop(&mut world, &p2, s(5));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        tavla_tick(&mut world, s(44));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [0, 0]);
+        tavla_tick(&mut world, s(45));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.ardisik_asim, [1, 0], "Beyaz'ın süresi rakip kopukken de işler");
+        // Sıra kopuk Siyah'a geçince onun süresi durur (taze hak)
+        assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Siyah);
+        assert!(sess.sure_durdu());
+        assert_eq!(sess.sira_duraklama, Duration::ZERO);
+    }
+
+    #[test]
+    fn tavla_tekrarli_kopmada_duraklama_siniri_45_sn() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, resume1, _rx1, _p2, mut rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        // 1. kopma: 30 sn duraklama
+        tavla_kop(&mut world, &p1, s(5));
+        let _r1 = tavla_don(&mut world, "Beyaz", &resume1, s(35));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().sira_duraklama, Duration::from_secs(30));
+        // 2. kopma: yalnız 15 sn hak kaldı; t0+55'te hak biter, süre kopukken işlemeye başlar
+        tavla_kop(&mut world, &p1, s(40));
+        tavla_tick(&mut world, s(50));
+        assert!(world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        drain_json(&mut rx2);
+        tavla_tick(&mut world, s(55));
+        let durum = drain_json(&mut rx2)
+            .into_iter()
+            .rev()
+            .find(|m| m["t"] == "tavla_durum")
+            .expect("hak bitince süre yeniden yayınlanır");
+        assert_eq!(durum["sure_durdu"], false);
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert!(!sess.sure_durdu(), "hak bitince süre kopukken de işler");
+            assert_eq!(sess.sira_duraklama, Duration::from_secs(45));
+            assert_eq!(sess.sira_bitis, Some(s(90)));
+        }
+        let _r2 = tavla_don(&mut world, "Beyaz", &resume1, s(60));
+        // 3. kopma: artık durmaz
+        tavla_kop(&mut world, &p1, s(75));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        tavla_tick(&mut world, s(89));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [0, 0]);
+        tavla_tick(&mut world, s(90));
+        let sess = world.tavla[0].oturum.as_ref().expect("bağlantı penceresi dolmadı, oyun sürer");
+        assert_eq!(sess.ardisik_asim, [1, 0], "kopukken süre doldu: normal süre dolumu");
+    }
+
+    #[test]
+    fn tavla_sira_degisince_duraklama_hakki_yenilenir() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, resume1, _rx1, p2, _rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        // Beyaz bu sıradaki 45 sn hakkının tamamını kullanır
+        tavla_kop(&mut world, &p1, s(1));
+        let _r1 = tavla_don(&mut world, "Beyaz", &resume1, s(41));
+        tavla_kop(&mut world, &p1, s(42));
+        tavla_tick(&mut world, s(47));
+        let _r2 = tavla_don(&mut world, "Beyaz", &resume1, s(48));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().sira_bitis, Some(s(90)));
+        // Süre dolar, sıra Siyah'a geçer
+        tavla_tick(&mut world, s(90));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert_eq!(sess.ardisik_asim, [1, 0]);
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Siyah);
+            assert_eq!(sess.sira_duraklama, Duration::ZERO);
+        }
+        // Siyah oynar, sıra Beyaz'a döner
+        use rand::rngs::mock::StepRng;
+        let mut rng = StepRng::new(7, 715_827_883);
+        let t2 = s(91);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng, t2));
+        while world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira() == TavlaRenk::Siyah
+            && world.tavla[0].oturum.as_ref().unwrap().mac.oyun().zar().is_some()
+        {
+            let h = world.tavla[0].oturum.as_ref().unwrap().mac.oyun().yasal_ilk_hamleler()[0];
+            dispatch_deliveries(world.handle_tavla_hamle(&p2, h, t2));
+        }
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira(), TavlaRenk::Beyaz);
+        // Yeni sırada Beyaz'ın hakkı yenilendi: kopunca süre yine durur
+        tavla_kop(&mut world, &p1, s(92));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert!(sess.sure_durdu());
+        assert_eq!(sess.sira_duraklama, Duration::ZERO);
+        tavla_tick(&mut world, s(136));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.ardisik_asim, [1, 0], "durmuş süre dolmaz");
+        assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+    }
+
+    #[test]
+    fn tavla_acilis_zarinda_sure_durmaz() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, _rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (_p2, _rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        tavla_kop(&mut world, &p1, t0 + Duration::from_secs(1));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        // Açılış süresi dolunca sunucu açılışı tamamlar (ceza yok)
+        tavla_tick(&mut world, t0 + Duration::from_secs(45));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert!(sess.acilis.is_none());
+        assert_eq!(sess.ardisik_asim, [0, 0]);
+        // Başlatıcı kopuk Beyaz'sa onun sırasında süre durur
+        assert_eq!(sess.sure_durdu(), sess.mac.oyun().sira() == TavlaRenk::Beyaz);
     }
 
     #[test]

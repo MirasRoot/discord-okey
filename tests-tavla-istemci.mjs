@@ -661,6 +661,23 @@ test('tavla-ui: aynı durum düğmeleri yeniden kurmaz, sayaç işler, kayıp is
     ui.update(g, BEYAZ, ek(5000, 'Ali2')); // ad değişse de saat başa sarmaz
     assert.equal(sayac(), '25');
 
+    // Sırası gelen oyuncu kopuk: süre durur, sayaç yerel saatle geri saymaz
+    const durduEk = { oturuyor: true, sunucuMs: 30000, siraBitisMs: 30000 + 18000, sureDurdu: true, adlar: { Beyaz: 'Ali' } };
+    ui.update(g, BEYAZ, durduEk);
+    assert.equal(sayac(), '18');
+    const sayacOge = () => bul(ui.root, (o) => o.sinif.has('tavla-timer'));
+    assert.ok(sayacOge().sinif.has('paused'), 'duran sayaç ayrı görünür');
+    simdi += 10000;
+    ui.update(g, BEYAZ, { ...durduEk, adlar: { Beyaz: 'Ali3' } });
+    assert.equal(sayac(), '18', 'durmuşken yerel saat ilerlese de sayaç sabit');
+    // Dönüş: süre kalan yerden işler
+    ui.update(g, BEYAZ, { oturuyor: true, sunucuMs: 40000, siraBitisMs: 40000 + 18000, adlar: { Beyaz: 'Ali' } });
+    assert.equal(sayac(), '18');
+    assert.ok(!sayacOge().sinif.has('paused'));
+    simdi += 3000;
+    ui.update(g, BEYAZ, { oturuyor: true, sunucuMs: 40000, siraBitisMs: 40000 + 18000, adlar: { Beyaz: 'Ali4' } });
+    assert.equal(sayac(), '15');
+
     dugme('Zar At').dinleyici.click();
     assert.deepEqual(giden, [{ t: TAVLA_MSG.ZAR }]);
     assert.equal(dugme('Zar At').disabled, true);

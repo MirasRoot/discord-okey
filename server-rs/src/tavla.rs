@@ -117,7 +117,16 @@ pub struct TavlaSession {
     pub hazir: [bool; 2],
     pub hukmen_kazanan: Option<Renk>,
     pub hukmen_neden: Option<&'static str>,
+    /// Sırası gelen oyuncu kopukken hamle süresi durur (Tavla-Kurallar madde 7-8).
+    /// `Some(t)`: süre `t` anından beri duruyor; `sira_bitis` henüz uzatılmadı.
+    pub duraklama_basi: Option<Instant>,
+    /// Bu sırada şimdiye kadar kullanılan (kapanmış) duraklama süresi.
+    pub sira_duraklama: Duration,
 }
+
+/// Bir sırada hamle süresinin toplamda en çok ne kadar durabileceği.
+/// Kopup dönerek süre uzatılamaz; sınır dolunca süre kopukken de işler, sıra değişince hak yenilenir.
+pub const TAVLA_DURAKLAMA_SINIRI: Duration = Duration::from_secs(45);
 
 impl TavlaSession {
     pub fn yeni(
@@ -147,6 +156,8 @@ impl TavlaSession {
             hazir: [false, false],
             hukmen_kazanan: None,
             hukmen_neden: None,
+            duraklama_basi: None,
+            sira_duraklama: Duration::ZERO,
         })
     }
 
@@ -193,8 +204,83 @@ impl TavlaSession {
         if self.mac_bitti_mi() {
             return None;
         }
-        self.sira_bitis
+        self.etkin_sira_bitis(now)
             .map(|deadline| instant_to_epoch_ms(deadline, now, sunucu_ms))
+    }
+
+    /// Hamle süresi şu an duruyor mu (istemci sayacı geri saymaz).
+    pub fn sure_durdu(&self) -> bool {
+        self.duraklama_basi.is_some() && !self.mac_bitti_mi()
+    }
+
+    fn kalan_duraklama_hakki(&self) -> Duration {
+        TAVLA_DURAKLAMA_SINIRI.saturating_sub(self.sira_duraklama)
+    }
+
+    /// Duraklama hesaba katılmış bitiş anı: süre duruyorsa bitiş, geçen duraklama kadar ileri kayar
+    /// (en çok kalan hak kadar).
+    pub fn etkin_sira_bitis(&self, now: Instant) -> Option<Instant> {
+        let dl = self.sira_bitis?;
+        match self.duraklama_basi {
+            Some(bas) => {
+                let gecen = now.saturating_duration_since(bas).min(self.kalan_duraklama_hakki());
+                Some(dl + gecen)
+            }
+            None => Some(dl),
+        }
+    }
+
+    /// Yeni sıra için süreyi başlatır; duraklama hakkı yenilenir.
+    fn yeni_sira_suresi(&mut self, now: Instant, turn_base: Duration) {
+        self.sira_bitis = Some(now + turn_base);
+        self.duraklama_basi = None;
+        self.sira_duraklama = Duration::ZERO;
+        self.sure_guncelle(now);
+    }
+
+    fn sureyi_kapat(&mut self) {
+        self.sira_bitis = None;
+        self.duraklama_basi = None;
+        self.sira_duraklama = Duration::ZERO;
+    }
+
+    /// Sırası gelen oyuncunun koltuğu (açılışta yok: açılış zarı şanstır, sunucu atınca kimse
+    /// süre dolumu cezası almaz, durdurmak yalnız rakibi bekletir).
+    fn sure_sahibi_koltuk(&self) -> Option<usize> {
+        if self.acilis.is_some() || self.mac_bitti_mi() || self.mac.oyun().bitti_mi() {
+            return None;
+        }
+        Some(self.mac.oyun().sira().indeks())
+    }
+
+    /// Duraklama durumunu `now` anına göre günceller. Kopma/dönüş anında ve her tick'te çağrılır.
+    /// Durum değiştiyse `true` döner (istemcilere yeni süre yayınlanmalı).
+    pub fn sure_guncelle(&mut self, now: Instant) -> bool {
+        let Some(dl) = self.sira_bitis else {
+            let degisti = self.duraklama_basi.is_some();
+            self.duraklama_basi = None;
+            return degisti;
+        };
+        let kopuk = self
+            .sure_sahibi_koltuk()
+            .is_some_and(|seat| self.kopma_zamani[seat].is_some());
+        let mut degisti = false;
+        if let Some(bas) = self.duraklama_basi {
+            let hak = self.kalan_duraklama_hakki();
+            let gecen = now.saturating_duration_since(bas);
+            if !kopuk || gecen >= hak {
+                // Dönüş ya da hak bitti: geçen (en çok hak kadar) duraklama bitişe eklenir, süre kaldığı yerden işler.
+                let kullanilan = gecen.min(hak);
+                self.sira_bitis = Some(dl + kullanilan);
+                self.sira_duraklama += kullanilan;
+                self.duraklama_basi = None;
+                degisti = true;
+            }
+        } else if kopuk && now < dl && !self.kalan_duraklama_hakki().is_zero() {
+            self.duraklama_basi = Some(now);
+            degisti = true;
+        }
+        degisti
     }
 
     /// Açılış tek zarını atar. İki oyuncu da atınca başlatıcı belirlenir ve başlatıcının iki zarı otomatik atılır.
@@ -222,7 +308,7 @@ impl TavlaSession {
         *slot = Some(z);
 
         let (Some(b), Some(s)) = (acilis.beyaz, acilis.siyah) else {
-            self.sira_bitis = Some(now + turn_base);
+            self.yeni_sira_suresi(now, turn_base);
             return Ok(AcilisZarAdimi::Bekliyor { renk, zar: z });
         };
 
@@ -232,7 +318,7 @@ impl TavlaSession {
                     beyaz: None,
                     siyah: None,
                 });
-                self.sira_bitis = Some(now + turn_base);
+                self.yeni_sira_suresi(now, turn_base);
                 Ok(AcilisZarAdimi::Tekrar { zar: [b, s] })
             }
             AcilisSonucu::Baslayan(baslayan) => {
@@ -241,7 +327,7 @@ impl TavlaSession {
                 self.mac = Mac::yeni(hedef, baslayan, ayarlar)?;
                 self.acilis = None;
                 let ilk_zar = self.mac.zar_at(rng)?;
-                self.sira_bitis = Some(now + turn_base);
+                self.yeni_sira_suresi(now, turn_base);
                 Ok(AcilisZarAdimi::Basladi { baslayan, ilk_zar })
             }
         }
@@ -261,7 +347,7 @@ impl TavlaSession {
         // Zar atmak süre sayacını sıfırlamaz; "gele" geçişi sayacı değiştirmez.
         let res = self.mac.oyuncu_zar_at(renk, rng)?;
         if res.gele {
-            self.sira_bitis = Some(now + turn_base);
+            self.yeni_sira_suresi(now, turn_base);
         }
         Ok(res)
     }
@@ -289,7 +375,7 @@ impl TavlaSession {
 
         if let Some(bitis) = sonuc.oyun_bitti {
             if self.mac.bitti_mi() {
-                self.sira_bitis = None;
+                self.sureyi_kapat();
                 self.hazir = [false, false];
                 return Ok(TavlaHamleAdimi {
                     oyun_bitti: Some(bitis),
@@ -299,7 +385,7 @@ impl TavlaSession {
             }
             // Oyun arası yeni oyun otomatik başlar, önceki kazanan zar atar.
             self.mac.yeni_oyun()?;
-            self.sira_bitis = Some(now + turn_base);
+            self.yeni_sira_suresi(now, turn_base);
             return Ok(TavlaHamleAdimi {
                 oyun_bitti: Some(bitis),
                 yeni_oyun_basladi: true,
@@ -308,7 +394,7 @@ impl TavlaSession {
         }
 
         if sonuc.sira_gecti {
-            self.sira_bitis = Some(now + turn_base);
+            self.yeni_sira_suresi(now, turn_base);
         }
 
         Ok(TavlaHamleAdimi {
@@ -332,7 +418,8 @@ impl TavlaSession {
         if self.mac_bitti_mi() {
             return None;
         }
-        if self.sira_bitis.map_or(true, |dl| now < dl) {
+        self.sure_guncelle(now);
+        if self.etkin_sira_bitis(now).map_or(true, |dl| now < dl) {
             return None;
         }
 
@@ -363,7 +450,7 @@ impl TavlaSession {
             }
             self.acilis = None;
             let zar_olayi = self.mac.zar_at(rng).ok().map(|z| (baslayan, z));
-            self.sira_bitis = Some(now + turn_base);
+            self.yeni_sira_suresi(now, turn_base);
             return Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
                 zar_olayi,
                 oyun_bitti: None,
@@ -379,7 +466,7 @@ impl TavlaSession {
                 zar_olayi = Some((renk, zres));
                 if zres.gele {
                     // "Gele" otomatik geçişi dolum sayılmaz, sayaç değişmez.
-                    self.sira_bitis = Some(now + turn_base);
+                    self.yeni_sira_suresi(now, turn_base);
                     return Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
                         zar_olayi,
                         oyun_bitti: None,
@@ -393,7 +480,7 @@ impl TavlaSession {
             let kazanan = renk.rakip();
             self.hukmen_kazanan = Some(kazanan);
             self.hukmen_neden = Some("sure_asimi");
-            self.sira_bitis = None;
+            self.sureyi_kapat();
             self.hazir = [false, false];
             return Some(TavlaZamanAsimiSonucu::HukmenKayip {
                 kaybeden: renk,
@@ -410,15 +497,15 @@ impl TavlaSession {
         let mut oyun_bitti = None;
         if self.mac.oyun().bitti_mi() {
             if self.mac.bitti_mi() {
-                self.sira_bitis = None;
+                self.sureyi_kapat();
                 self.hazir = [false, false];
             } else {
                 oyun_bitti = self.mac.oyun().bitis();
                 let _ = self.mac.yeni_oyun();
-                self.sira_bitis = Some(now + turn_base);
+                self.yeni_sira_suresi(now, turn_base);
             }
         } else {
-            self.sira_bitis = Some(now + turn_base);
+            self.yeni_sira_suresi(now, turn_base);
         }
 
         Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
@@ -463,6 +550,8 @@ pub struct TavlaDurumMsg<'a> {
     pub hazir: [bool; 2],
     pub dusmus: [bool; 2],
     pub sira_bitis_ms: Option<u64>,
+    /// Sırası gelen oyuncu kopuk: süre duruyor, istemci `sira_bitis_ms - sunucu_ms` değerini sabit gösterir.
+    pub sure_durdu: bool,
     pub sunucu_ms: u64,
 }
 

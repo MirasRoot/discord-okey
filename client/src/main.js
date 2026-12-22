@@ -334,6 +334,7 @@ const tavlaStates = TAVLA_TABLES.map(() => ({
   hazir: [false, false],
   dusmus: [false, false],
   siraBitisMs: null,
+  sureDurdu: false,
   sunucuMs: null,
 }));
 const seenIds = new Set();
@@ -1202,6 +1203,7 @@ function resetTavlaAll() {
       hazir: [false, false],
       dusmus: [false, false],
       siraBitisMs: null,
+      sureDurdu: false,
       sunucuMs: null,
     };
     if (tavlaBoards[i]) {
@@ -1271,6 +1273,7 @@ function syncTavlaBoardsAndUI() {
       [TAVLA_SIYAH]: Boolean(st.dusmus[1]),
     },
     siraBitisMs: st.siraBitisMs,
+    sureDurdu: Boolean(st.sureDurdu),
     sunucuMs: st.sunucuMs,
   });
 }
@@ -1965,6 +1968,7 @@ function handleServerMessage(msg) {
       st.hazir = Array.isArray(msg.hazir) ? [Boolean(msg.hazir[0]), Boolean(msg.hazir[1])] : [false, false];
       st.dusmus = Array.isArray(msg.dusmus) ? [Boolean(msg.dusmus[0]), Boolean(msg.dusmus[1])] : [false, false];
       st.siraBitisMs = Number.isFinite(msg.sira_bitis_ms) ? msg.sira_bitis_ms : null;
+      st.sureDurdu = msg.sure_durdu === true;
       st.sunucuMs = Number.isFinite(msg.sunucu_ms) ? msg.sunucu_ms : null;
       const board = tavlaBoards[masa];
       if (board && st.gorunum) {
@@ -2002,6 +2006,7 @@ function handleServerMessage(msg) {
         hazir: [false, false],
         dusmus: [false, false],
         siraBitisMs: null,
+        sureDurdu: false,
         sunucuMs: null,
       };
       if (tavlaBoards[masa]) {

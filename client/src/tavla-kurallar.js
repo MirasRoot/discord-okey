@@ -77,6 +77,7 @@ const RULE_SECTIONS = [
       'Kendi sıralarında üst üste ikinci süre dolumu maçı kaybettirir; aradaki rakip sırası bunu etkilemez. Zar atmak sayacı sıfırlamaz, yalnız sırayı süresinde kendi hamleleriyle bitirmek sıfırlar.',
       'Yasal hamle olmadığında (gele) sıranın otomatik geçmesi süre dolumu sayılmaz.',
       'Bağlantı kopmasında 15 sn dönüş + 30 sn düşme penceresi vardır; süre dolarsa veya bir oyuncu masadan kalkarsa maç bozulur.',
+      'Sırası gelen oyuncunun bağlantısı koparsa hamle süresi durur, dönünce kaldığı yerden işler; rakibin kopması süreyi durdurmaz. Bir sırada süre toplam en çok 45 sn durabilir, sonra kopukken de işler; sıra değişince hak yenilenir. Açılış zarında süre durmaz.',
     ],
   },
 ];
