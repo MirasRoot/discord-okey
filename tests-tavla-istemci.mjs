@@ -28,6 +28,7 @@ import {
   TAVLA_MSG,
   acilisZarAtilabilir,
   bitisTuruEtiketi,
+  createTavlaUI,
   zarAtilabilir,
   zarCipleri,
 } from './client/src/tavla-ui.js';
@@ -427,6 +428,40 @@ test('board3d sürükleme: yalnız kendi pulu, bırakılan yer döner', () => {
   board.dispose();
 });
 
+test('board3d: sürüklerken gelen onay eldeki pulu düşürmez, sıra geçerse bırakır', () => {
+  const { board } = kur();
+  board.tick(0);
+  const t0 = new Array(24).fill(0);
+  t0[12] = 5;
+  t0[23] = 10;
+  t0[0] = -15;
+  const g = (t, ek = {}) => gorunum({ tahta: t, sira: BEYAZ, zarlar: [3, 2], kalan_zarlar: [3, 2], ...ek });
+  board.update(g(t0), BEYAZ);
+  // 1. pul 13 -> 10 bırakılır (onay bekliyor), 2. pul aynı haneden alınır
+  assert.deepEqual(board.beginDrag({ tip: 'hane', hane: 13 }), { kaynak: 13 });
+  const on = haneMerkezi(10);
+  board.updateDrag(isinYukaridan(board, { x: on.x, y: 0, z: on.z }));
+  assert.ok(board.endDrag(true));
+  assert.deepEqual(board.beginDrag({ tip: 'hane', hane: 13 }), { kaynak: 13 });
+  // 1. hamlenin onayı sürükleme ortasında gelir
+  const t1 = [...t0];
+  t1[12] = 4;
+  t1[9] = 1;
+  board.update(g(t1, { kalan_zarlar: [2] }), BEYAZ);
+  assert.equal(board.durum().surukleniyor, true);
+  const onbir = haneMerkezi(11);
+  board.updateDrag(isinYukaridan(board, { x: onbir.x, y: 0, z: onbir.z }));
+  const son = board.endDrag(true);
+  assert.equal(son.kaynak, 13);
+  assert.deepEqual(yerdenHedef(son.yer), yerdenHedef({ tip: 'hane', hane: 11 }));
+  // Sıra rakibe geçince eldeki pul bırakılır
+  board.beginDrag({ tip: 'hane', hane: 24 });
+  assert.equal(board.durum().surukleniyor, true);
+  board.update(g(t1, { sira: SIYAH, zarlar: null, kalan_zarlar: [] }), BEYAZ);
+  assert.equal(board.durum().surukleniyor, false);
+  board.dispose();
+});
+
 test('board3d zar atışı verilen sonuçla biter; rozet 5ten fazla pulda', () => {
   const { board } = kur();
   board.tick(0);
@@ -530,6 +565,117 @@ test('tavla-kurallar: createTavlaRulesPanel başsız (DOMsuz) ortamda güvenli �
   panel.toggle();
   assert.equal(panel.isOpen(), false, 'DOM olmadan açık durumuna geçmez');
   panel.dispose();
+});
+
+// --- createTavlaUI: 25 Hz tekrar eden aynı durum (sahte DOM) ---
+test('tavla-ui: aynı durum düğmeleri yeniden kurmaz, sayaç işler, kayıp istek kilitlemez', () => {
+  class Oge {
+    constructor(tag) {
+      this.tagName = String(tag).toUpperCase();
+      this.cocuklar = [];
+      this.style = {};
+      this.dinleyici = {};
+      this.sinif = new Set();
+      this.classList = {
+        add: (...c) => c.forEach((x) => this.sinif.add(x)),
+        remove: (...c) => c.forEach((x) => this.sinif.delete(x)),
+        toggle: (c, v) => (v ? this.sinif.add(c) : this.sinif.delete(c)),
+        contains: (c) => this.sinif.has(c),
+      };
+    }
+    set className(v) {
+      this.sinif = new Set(String(v).split(/\s+/).filter(Boolean));
+    }
+    set textContent(v) {
+      this.cocuklar = [];
+      this.metin = String(v);
+    }
+    get textContent() {
+      return (this.metin || '') + this.cocuklar.map((c) => c.textContent).join('');
+    }
+    appendChild(c) {
+      this.cocuklar.push(c);
+      return c;
+    }
+    append(...c) {
+      this.cocuklar.push(...c);
+    }
+    replaceChildren(...c) {
+      this.cocuklar = c;
+    }
+    setAttribute() {}
+    removeAttribute() {}
+    addEventListener(t, f) {
+      this.dinleyici[t] = f;
+    }
+    removeEventListener() {}
+    remove() {}
+    focus() {}
+    contains() {
+      return false;
+    }
+    querySelector() {
+      return null;
+    }
+    querySelectorAll() {
+      return [];
+    }
+  }
+  const bul = (o, f) => (f(o) ? o : o.cocuklar.reduce((r, c) => r || bul(c, f), null));
+  const eski = { window: globalThis.window, document: globalThis.document };
+  globalThis.document = {
+    createElement: (t) => new Oge(t),
+    head: new Oge('head'),
+    body: new Oge('body'),
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+    activeElement: null,
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  let ui = null;
+  try {
+    let simdi = 1000;
+    const giden = [];
+    ui = createTavlaUI({ send: (m) => giden.push(m), now: () => simdi });
+    const dugme = (m) => bul(ui.root, (o) => o.tagName === 'BUTTON' && o.textContent.includes(m));
+    const sayac = () => bul(ui.root, (o) => o.sinif.has('tavla-timer')).textContent;
+
+    ui.update(null, BEYAZ, { oturuyor: true, masa: 0, ikiKoltukDolu: true });
+    const bas = dugme('Maçı başlat');
+    ui.update(null, BEYAZ, { oturuyor: true, masa: 0, ikiKoltukDolu: true });
+    assert.equal(dugme('Maçı başlat'), bas, 'aynı durumda düğme korunur');
+
+    const g = gorunum({ sira: BEYAZ, zarlar: null, kalan_zarlar: [] });
+    const ek = (sunucuMs, ad = 'Ali') => ({
+      oturuyor: true,
+      sunucuMs,
+      siraBitisMs: 45000 + 5000,
+      adlar: { Beyaz: ad },
+    });
+    ui.update(g, BEYAZ, ek(5000));
+    assert.equal(sayac(), '45');
+    simdi += 20000;
+    ui.update(g, BEYAZ, ek(5000, 'Ali2')); // ad değişse de saat başa sarmaz
+    assert.equal(sayac(), '25');
+
+    dugme('Zar At').dinleyici.click();
+    assert.deepEqual(giden, [{ t: TAVLA_MSG.ZAR }]);
+    assert.equal(dugme('Zar At').disabled, true);
+    ui.istekReddedildi();
+    assert.equal(dugme('Zar At').disabled, false);
+    dugme('Zar At').dinleyici.click();
+    ui.update(g, BEYAZ, ek(30000)); // yeniden bağlanma: aynı sıra, yeni sunucu zamanı
+    assert.equal(dugme('Zar At').disabled, false);
+
+    ui.oyunBitti({ kazanan: BEYAZ, puan: 2, tur: 'Mars' });
+    assert.ok(ui.root.textContent.includes('Oyunu kazandın · '));
+    assert.ok(ui.root.textContent.includes('2 puan'));
+  } finally {
+    if (ui) ui.dispose();
+    globalThis.window = eski.window;
+    globalThis.document = eski.document;
+  }
 });
 
 console.log(`tests-tavla-istemci: ${passed} test geçti`);

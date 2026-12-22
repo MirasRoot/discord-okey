@@ -11,7 +11,7 @@ use okey_kural::{
 use rand::rngs::OsRng;
 use rand::Rng;
 use serde::Serialize;
-use tavla_kural::{Hamle as TavlaHamle, Renk as TavlaRenk};
+use tavla_kural::{Bitis as TavlaBitis, Hamle as TavlaHamle, Renk as TavlaRenk};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::blackjack::{
@@ -29,7 +29,7 @@ use crate::protocol::{
 };
 use crate::tavla::{
     hata_kodu_ve_mesaji as tavla_hata_kodu_ve_mesaji, AcilisZarAdimi, TavlaBozulduMsg,
-    TavlaDurumMsg, TavlaHataMsg, TavlaMasasi, TavlaOyuncuBilgi, TavlaSession,
+    TavlaDurumMsg, TavlaHataMsg, TavlaMasasi, TavlaOyunBittiMsg, TavlaOyuncuBilgi, TavlaSession,
     TavlaZamanAsimiSonucu, TavlaZarOlayiMsg, TAVLA_SEATS_PER_TABLE,
 };
 
@@ -5246,7 +5246,7 @@ impl World {
         };
         let turn_base = self.okey_timing.turn_base;
 
-        let apply_res: Result<(), (&'static str, String)> = {
+        let apply_res: Result<Option<TavlaBitis>, (&'static str, String)> = {
             let Some(session) = self.tavla.get_mut(masa).and_then(|t| t.oturum.as_mut()) else {
                 return self
                     .make_tavla_error(player_id, "mac_yok", "Aktif bir tavla maçı yok.")
@@ -5260,13 +5260,17 @@ impl World {
                     .collect();
             };
             match session.hamle_uygula(renk, hamle, now, turn_base) {
-                Ok(_) => Ok(()),
+                Ok(adim) => Ok(adim.oyun_bitti.filter(|_| adim.yeni_oyun_basladi)),
                 Err(err) => Err(tavla_hata_kodu_ve_mesaji(&err)),
             }
         };
 
         match apply_res {
-            Ok(()) => self.build_tavla_state_deliveries(masa, now),
+            Ok(oyun_bitti) => {
+                let mut deliveries = self.build_tavla_oyun_bitti(masa, oyun_bitti);
+                deliveries.extend(self.build_tavla_state_deliveries(masa, now));
+                deliveries
+            }
             Err((kod, msg)) => self
                 .make_tavla_error(player_id, kod, &msg)
                 .into_iter()
@@ -5353,7 +5357,10 @@ impl World {
         enum TavlaTickAction {
             None,
             BroadcastState,
-            ZarAndState(TavlaZarOlayiMsg),
+            Otomatik {
+                zar: Option<TavlaZarOlayiMsg>,
+                oyun_bitti: Option<TavlaBitis>,
+            },
             Abort {
                 neden: &'static str,
                 seat: usize,
@@ -5402,16 +5409,19 @@ impl World {
             {
                 match timeout_res {
                     TavlaZamanAsimiSonucu::OtomatikOynandi {
-                        zar_olayi: Some((renk, zres)),
-                    } => TavlaTickAction::ZarAndState(TavlaZarOlayiMsg {
-                        t: "tavla_zar_olayi",
-                        masa,
-                        zar: [zres.zar.0, zres.zar.1],
-                        gele: zres.gele,
-                        renk: Some(renk),
-                    }),
-                    TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi: None }
-                    | TavlaZamanAsimiSonucu::HukmenKayip { .. } => TavlaTickAction::BroadcastState,
+                        zar_olayi,
+                        oyun_bitti,
+                    } => TavlaTickAction::Otomatik {
+                        zar: zar_olayi.map(|(renk, zres)| TavlaZarOlayiMsg {
+                            t: "tavla_zar_olayi",
+                            masa,
+                            zar: [zres.zar.0, zres.zar.1],
+                            gele: zres.gele,
+                            renk: Some(renk),
+                        }),
+                        oyun_bitti,
+                    },
+                    TavlaZamanAsimiSonucu::HukmenKayip { .. } => TavlaTickAction::BroadcastState,
                 }
             } else if dusmus_changed {
                 TavlaTickAction::BroadcastState
@@ -5423,11 +5433,12 @@ impl World {
         match action {
             TavlaTickAction::None => Vec::new(),
             TavlaTickAction::BroadcastState => self.build_tavla_state_deliveries(masa, now),
-            TavlaTickAction::ZarAndState(zar_msg) => {
-                let mut deliveries = Vec::with_capacity(4);
-                if let Some(d) = self.make_broadcast(&zar_msg) {
+            TavlaTickAction::Otomatik { zar, oyun_bitti } => {
+                let mut deliveries = Vec::with_capacity(5);
+                if let Some(d) = zar.and_then(|zar_msg| self.make_broadcast(&zar_msg)) {
                     deliveries.push(d);
                 }
+                deliveries.extend(self.build_tavla_oyun_bitti(masa, oyun_bitti));
                 deliveries.extend(self.build_tavla_state_deliveries(masa, now));
                 deliveries
             }
@@ -5571,6 +5582,20 @@ impl World {
             recipients: vec![tx],
             payload,
         })
+    }
+
+    /// Maç sürerken biten oyunun sonucunu yayınlar (yeni diziliş `tavla_durum` ile ardından gelir).
+    fn build_tavla_oyun_bitti(&self, masa: usize, bitis: Option<TavlaBitis>) -> Vec<Delivery> {
+        bitis
+            .and_then(|bitis| {
+                self.make_broadcast(&TavlaOyunBittiMsg {
+                    t: "tavla_oyun_bitti",
+                    masa,
+                    bitis,
+                })
+            })
+            .into_iter()
+            .collect()
     }
 
     fn build_tavla_state_deliveries(&self, masa: usize, now: Instant) -> Vec<Delivery> {
@@ -11722,6 +11747,69 @@ mod tests {
             assert!(sess.acilis.is_some());
             assert_eq!(sess.hazir, [false, false]);
             assert_eq!(sess.mac.hedef_puan(), 3);
+        }
+    }
+
+    #[test]
+    fn tavla_mac_icinde_biten_oyunun_sonucu_yayinlanir() {
+        use tavla_kural::{Ayarlar, Hedef, Kaynak, Mac, Oyun, Tahta, Zar};
+
+        // Beyaz tek pulunu 1'den toplayacak, Siyah hiç toplamamış -> mars (2 puan), 5 puanlık maç sürer
+        let kur = |world: &mut World, zarli: bool| {
+            let mut haneler = [0i8; 24];
+            haneler[0] = 1;
+            haneler[12] = -15;
+            let tahta = Tahta {
+                haneler,
+                bar: [0, 0],
+                toplanan: [14, 0],
+            };
+            let mut oyun = Oyun::kurulumdan(tahta, TavlaRenk::Beyaz, Ayarlar::default()).unwrap();
+            if zarli {
+                oyun.zar_ver(Zar(3, 2)).unwrap();
+            }
+            let sess = world.tavla[0].oturum.as_mut().unwrap();
+            sess.acilis = None;
+            sess.mac = Mac::kurulumdan(5, oyun).unwrap();
+        };
+
+        // zarli=true: elle hamle; zarli=false: süre aşımında otomatik oynama
+        for zarli in [true, false] {
+            let mut world = World::new();
+            let t0 = Instant::now();
+            let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+            let (_p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+            dispatch_deliveries(world.handle_tavla_start(&p1, 5, t0));
+            kur(&mut world, zarli);
+            drain_json(&mut rx1);
+            drain_json(&mut rx2);
+
+            if zarli {
+                let h = TavlaHamle {
+                    kaynak: Kaynak::Hane(1),
+                    hedef: Hedef::Topla,
+                    zar: 3,
+                };
+                dispatch_deliveries(world.handle_tavla_hamle(&p1, h, t0));
+            } else {
+                dispatch_deliveries(world.tick_tavla(t0 + Duration::from_secs(45)));
+            }
+
+            for rx in [&mut rx1, &mut rx2] {
+                let msgs = drain_json(rx);
+                let i_bitti = msgs
+                    .iter()
+                    .position(|m| m["t"] == "tavla_oyun_bitti")
+                    .expect("oyun sonucu yayınlanmalı");
+                assert_eq!(msgs[i_bitti]["masa"], 0);
+                assert_eq!(msgs[i_bitti]["bitis"]["kazanan"], "Beyaz");
+                assert_eq!(msgs[i_bitti]["bitis"]["puan"], 2);
+                let i_durum = msgs.iter().position(|m| m["t"] == "tavla_durum").unwrap();
+                assert!(i_bitti < i_durum);
+                assert_eq!(msgs[i_durum]["gorunum"]["mac_puani"][0], 2);
+                assert_eq!(msgs[i_durum]["gorunum"]["bitis"], serde_json::Value::Null);
+            }
+            assert_eq!(world.tavla[0].oturum.as_ref().unwrap().mac.oyun_no(), 2);
         }
     }
 

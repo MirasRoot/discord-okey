@@ -21,6 +21,7 @@ export const TAVLA_MSG = Object.freeze({
 export const TAVLA_HEDEFLER = Object.freeze([3, 5, 7]);
 export const TAVLA_VARSAYILAN_HEDEF = 5;
 const GELE_SURE_MS = 2600;
+const OYUN_SONU_SURE_MS = 6000;
 const ACIL_SANIYE = 10;
 
 export function bitisTuruEtiketi(tur) {
@@ -159,8 +160,10 @@ export function createTavlaUI({
   let zarIstendi = false;
   let hazirGonderildi = false;
   let secilenHedef = TAVLA_VARSAYILAN_HEDEF;
+  let sonImza = null;
   let geleZaman = null;
   let geleMetin = '';
+  let geleSure = GELE_SURE_MS;
   let zarSecim = null; // { adaylar, resolve }
   let sayacEl = null;
   let currentRulesBtn = null;
@@ -420,7 +423,7 @@ export function createTavlaUI({
     }
 
     // Gele bildirimi
-    if (geleZaman !== null && now() - geleZaman < GELE_SURE_MS) {
+    if (geleZaman !== null && now() - geleZaman < geleSure) {
       kok.appendChild(el('div', 'tavla-toast tavla-panel', geleMetin));
     }
 
@@ -503,31 +506,69 @@ export function createTavlaUI({
    *           masa?: number, koltuklar?: Array<{id: string, ad: string}|null>, ikiKoltukDolu?: boolean }} [ek]
    */
   function update(gorunum, benimRengim, ek = {}) {
+    // `state` yayını 25 Hz gelir: içerik aynıysa DOM yeniden kurulmaz (basılı düğme silinip tıklama kaybolmasın)
+    const imza = JSON.stringify([gorunum ?? null, benimRengim ?? null, ek || {}]);
+    if (imza === sonImza) return;
+    sonImza = imza;
     const onceki = model;
     const oncekiAcilis = acilisImza(ekstra.acilis);
+    const oncekiSunucuMs = ekstra.sunucuMs;
     model = gorunum ? gorunumuCevir(gorunum, benimRengim ?? null) : null;
     ekstra = ek || {};
     const yeniAcilis = acilisImza(ekstra.acilis);
-    saatCapasi = Number.isFinite(ekstra.sunucuMs) ? createClockAnchor(ekstra.sunucuMs, now()) : null;
-    if (!model || model.zarlar || !onceki || onceki.sira !== model.sira || oncekiAcilis !== yeniAcilis) {
+    // Saat çapası yalnız yeni sunucu zamanı gelince kurulur; aksi halde sayaç her güncellemede başa sarar
+    const yeniSunucuDurumu = ekstra.sunucuMs !== oncekiSunucuMs;
+    if (!Number.isFinite(ekstra.sunucuMs)) saatCapasi = null;
+    else if (yeniSunucuDurumu || !saatCapasi) saatCapasi = createClockAnchor(ekstra.sunucuMs, now());
+    if (
+      yeniSunucuDurumu ||
+      !model ||
+      model.zarlar ||
+      !onceki ||
+      onceki.sira !== model.sira ||
+      oncekiAcilis !== yeniAcilis
+    ) {
       zarIstendi = false;
     }
-    if (!model || (!model.bitis && !model.macKazanani)) hazirGonderildi = false;
+    if (yeniSunucuDurumu || !model || (!model.bitis && !model.macKazanani)) hazirGonderildi = false;
     if (zarSecim && (!model || !model.benimSiram)) zarSecimBitir(null);
     ciz();
   }
 
-  /** Gele bildirimi (sunucu ZarAtmaSonucu.gele = true olduğunda çağrılır). */
-  function gele(renk) {
+  /** Sunucu isteği reddetti: bekleyen zar/hazır istekleri yeniden gönderilebilir olur. */
+  function istekReddedildi() {
+    if (!zarIstendi && !hazirGonderildi) return;
+    zarIstendi = false;
+    hazirGonderildi = false;
+    ciz();
+  }
+
+  function bildir(metin, sureMs) {
     geleZaman = now();
-    geleMetin = model && renk === model.benimRengim ? 'Gele! Oynayacak hamlen yok' : `Gele! ${adi(renk)} oynayamadı`;
+    geleSure = sureMs;
+    geleMetin = metin;
     ciz();
     setTimeout(() => {
-      if (geleZaman !== null && now() - geleZaman >= GELE_SURE_MS - 50) {
+      if (geleZaman !== null && now() - geleZaman >= geleSure - 50) {
         geleZaman = null;
         ciz();
       }
-    }, GELE_SURE_MS);
+    }, sureMs);
+  }
+
+  /** Gele bildirimi (sunucu ZarAtmaSonucu.gele = true olduğunda çağrılır). */
+  function gele(renk) {
+    bildir(
+      model && renk === model.benimRengim ? 'Gele! Oynayacak hamlen yok' : `Gele! ${adi(renk)} oynayamadı`,
+      GELE_SURE_MS,
+    );
+  }
+
+  /** Maç sürerken biten oyunun sonucu (`tavla_oyun_bitti`); yeni oyun sunucuda hemen başlar. */
+  function oyunBitti(bitis) {
+    if (!bitis || !bitis.kazanan) return;
+    const kim = model && bitis.kazanan === model.benimRengim ? 'Oyunu kazandın' : `Oyunu ${adi(bitis.kazanan)} kazandı`;
+    bildir(`${kim} · ${bitisTuruEtiketi(bitis.tur)} · ${bitis.puan} puan`, OYUN_SONU_SURE_MS);
   }
 
   /** Belirsiz niyette zar seçtirir; seçilen zar ya da null (vazgeç). */
@@ -563,6 +604,8 @@ export function createTavlaUI({
     root: kok,
     update,
     gele,
+    oyunBitti,
+    istekReddedildi,
     zarSec,
     hamleGonder,
     handleShortcut,

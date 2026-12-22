@@ -749,9 +749,12 @@ export function createTavlaBoard3D({ THREE, scene, position = { x: 0, y: 0, z: 0
     const yeni = gorunumuCevir(gorunum, benimRengim ?? null);
     if (!yeni) return false;
     const perspektifDegisti = !model || model.perspektif !== yeni.perspektif;
-    if (surukle) endDrag(false);
+    // Sıra bendeyken gelen güncelleme (ör. önceki hamlenin onayı) eldeki pulu düşürmez
+    if (surukle && (perspektifDegisti || !yeni.benimSiram || !pullar[surukle.i].yer)) endDrag(false);
+    const eldekiAnahtar = surukle ? pullar[surukle.i].yer.anahtar : null;
     model = yeni;
     yerlestir(yeni, !perspektifDegisti);
+    if (surukle && yerAnahtari(pullar[surukle.i]) !== eldekiAnahtar) surukle = null;
     sonRozetler = rozetleriGuncelle(yeni);
 
     // Zarlar
@@ -933,10 +936,11 @@ export function createTavlaBoard3D({ THREE, scene, position = { x: 0, y: 0, z: 0
     for (let i = 0; i < pullar.length; i++) {
       const p = pullar[i];
       if (p.renk !== model.benimRengim || yerAnahtari(p) !== anahtar || p.anim) continue;
+      // Bırakılıp sunucu yanıtı bekleyen pul yeniden alınmaz; altındaki pul seçilir
+      if (bekleyen && bekleyen.i === i) continue;
       if (ust < 0 || p.yer.k > pullar[ust].yer.k) ust = i;
     }
     if (ust < 0) return null;
-    if (bekleyen) bekleyen = null;
     const kaynak = yer.tip === 'bar' ? 'bar' : yer.hane;
     surukle = { i: ust, kaynak, son: null };
     const p = pullar[ust];

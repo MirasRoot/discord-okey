@@ -94,6 +94,8 @@ pub struct TavlaHamleAdimi {
 pub enum TavlaZamanAsimiSonucu {
     OtomatikOynandi {
         zar_olayi: Option<(Renk, ZarAtmaSonucu)>,
+        /// Maç sürerken biten oyun (yeni oyun başlatıldı).
+        oyun_bitti: Option<Bitis>,
     },
     HukmenKayip {
         kaybeden: Renk,
@@ -361,7 +363,10 @@ impl TavlaSession {
             self.acilis = None;
             let zar_olayi = self.mac.zar_at(rng).ok().map(|z| (baslayan, z));
             self.sira_bitis = Some(now + turn_base);
-            return Some(TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi });
+            return Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
+                zar_olayi,
+                oyun_bitti: None,
+            });
         }
 
         let renk = self.mac.oyun().sira();
@@ -387,7 +392,10 @@ impl TavlaSession {
                 zar_olayi = Some((renk, zres));
                 if zres.gele {
                     self.sira_bitis = Some(now + turn_base);
-                    return Some(TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi });
+                    return Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
+                        zar_olayi,
+                        oyun_bitti: None,
+                    });
                 }
             }
         }
@@ -396,11 +404,13 @@ impl TavlaSession {
             let _ = self.mac.otomatik_oyna();
         }
 
+        let mut oyun_bitti = None;
         if self.mac.oyun().bitti_mi() {
             if self.mac.bitti_mi() {
                 self.sira_bitis = None;
                 self.hazir = [false, false];
             } else {
+                oyun_bitti = self.mac.oyun().bitis();
                 let _ = self.mac.yeni_oyun();
                 self.sira_bitis = Some(now + turn_base);
             }
@@ -408,7 +418,10 @@ impl TavlaSession {
             self.sira_bitis = Some(now + turn_base);
         }
 
-        Some(TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi })
+        Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
+            zar_olayi,
+            oyun_bitti,
+        })
     }
 }
 
@@ -464,6 +477,14 @@ pub struct TavlaHataMsg<'a> {
     pub t: &'static str,
     pub kod: &'static str,
     pub mesaj: &'a str,
+}
+
+/// Maç sürerken biten oyunun sonucu; ardından gelen `tavla_durum` yeni oyunun dizilişini taşır.
+#[derive(Serialize)]
+pub struct TavlaOyunBittiMsg {
+    pub t: &'static str,
+    pub masa: usize,
+    pub bitis: Bitis,
 }
 
 #[derive(Serialize)]
@@ -582,7 +603,7 @@ mod tests {
         let r1 = session
             .zaman_asimi_isle(&mut rng, t1, turn)
             .expect("ilk zaman aşımı işlenmeli");
-        assert!(matches!(r1, TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi: Some((Renk::Beyaz, _)) }));
+        assert!(matches!(r1, TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi: Some((Renk::Beyaz, _)), .. }));
         assert_eq!(session.ardisik_asim, [1, 0]);
         assert_eq!(session.mac.oyun().sira(), Renk::Siyah);
         assert!(!session.mac_bitti_mi());

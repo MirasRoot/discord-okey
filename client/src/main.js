@@ -1575,6 +1575,8 @@ function handleServerMessage(msg) {
       // Oturum devamı: okey arayüzünü ve mevcut oyuncu kaydını kapatmadan state/okey_durum bekle;
       // sunucudan bj_durum gelmezse bayat blackjack durumunu temizlemek için koruyucu kur.
       blackjackResumeGuard.arm();
+      // Tavla: sunucu yalnız süren maçlar için tavla_durum yollar; kopukken bozulan maç ekranda kalmasın
+      resetTavlaAll();
       myId = msg.id;
       let me = players.get(myId);
       if (!me) {
@@ -1978,6 +1980,14 @@ function handleServerMessage(msg) {
     return;
   }
 
+  if (msg.t === 'tavla_oyun_bitti') {
+    const me = myId ? players.get(myId) : null;
+    if (me && me.tavlaSeat !== null && me.tavlaTableId === msg.masa && tavlaUI) {
+      tavlaUI.oyunBitti(msg.bitis);
+    }
+    return;
+  }
+
   if (msg.t === 'tavla_bozuldu') {
     const masa = Number.isInteger(msg.masa) ? msg.masa : -1;
     if (masa >= 0 && masa < tavlaStates.length) {
@@ -2022,6 +2032,7 @@ function handleServerMessage(msg) {
   if (msg.t === 'tavla_hata') {
     const text = (msg && msg.mesaj) || 'Geçersiz hamle.';
     ui.showToast(text, 'error');
+    if (tavlaUI) tavlaUI.istekReddedildi();
     const me = myId ? players.get(myId) : null;
     if (me && me.tavlaTableId !== null && me.tavlaSeat !== null) {
       const st = tavlaStates[me.tavlaTableId];
@@ -2211,7 +2222,11 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (e.code === 'KeyQ') {
-    if (okeyUI.hasOpenModal() || blackjackUI.isRulesOpen()) {
+    if (
+      okeyUI.hasOpenModal() ||
+      blackjackUI.isRulesOpen() ||
+      (tavlaUI && tavlaUI.isRulesPanelOpen())
+    ) {
       return;
     }
     if (me.blackjack !== null) {
