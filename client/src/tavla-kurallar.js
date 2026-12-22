@@ -73,7 +73,9 @@ const RULE_SECTIONS = [
   {
     baslik: 'Süre ve bağlantı',
     maddeler: [
-      'Hamle süresi sıra başına 45 sn’dir. Süre dolarsa sunucu kalan zarları ilk yasal sırayla oynar; aynı oyuncu bir sonraki sırasında da süreyi doldurursa maçı kaybeder.',
+      'Hamle süresi sıra başına 45 sn’dir. Süre dolarsa sunucu kalan zarları ilk yasal sırayla oynar ve bu bir süre dolumu sayılır.',
+      'Kendi sıralarında üst üste ikinci süre dolumu maçı kaybettirir; aradaki rakip sırası bunu etkilemez. Zar atmak sayacı sıfırlamaz, yalnız sırayı süresinde kendi hamleleriyle bitirmek sıfırlar.',
+      'Yasal hamle olmadığında (gele) sıranın otomatik geçmesi süre dolumu sayılmaz.',
       'Bağlantı kopmasında 15 sn dönüş + 30 sn düşme penceresi vardır; süre dolarsa veya bir oyuncu masadan kalkarsa maç bozulur.',
     ],
   },

@@ -11751,6 +11751,64 @@ mod tests {
     }
 
     #[test]
+    fn tavla_zar_atip_bekleyen_oyuncu_ikinci_dolumda_kaybeder() {
+        use rand::rngs::mock::StepRng;
+
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        let mut rng_b = StepRng::new(3_000_000_000, 715_827_883);
+        let mut rng_s = StepRng::new(1, 715_827_883);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng_b, t0));
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng_s, t0));
+        assert_eq!(
+            world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira(),
+            TavlaRenk::Beyaz
+        );
+
+        // 1. dolum: sunucu Beyaz'ın zarlarını oynar
+        let mut rng = StepRng::new(100, 715_827_883);
+        let t1 = t0 + Duration::from_secs(45);
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, t1));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [1, 0]);
+
+        // Siyah sırasını kendi bitirir
+        let t2 = t1 + Duration::from_secs(2);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng, t2));
+        while world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira() == TavlaRenk::Siyah
+            && world.tavla[0].oturum.as_ref().unwrap().mac.oyun().zar().is_some()
+        {
+            let h = world.tavla[0].oturum.as_ref().unwrap().mac.oyun().yasal_ilk_hamleler()[0];
+            dispatch_deliveries(world.handle_tavla_hamle(&p2, h, t2));
+        }
+
+        // Beyaz zar atar (sayaç sıfırlanmaz) ve bekler
+        let t3 = t2 + Duration::from_secs(1);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng, t3));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+            assert!(sess.mac.oyun().zar().is_some());
+            assert_eq!(sess.ardisik_asim, [1, 0]);
+        }
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        // Süre Siyah'ın sırası geçtiği t2'de başladı; zar atmak süreyi uzatmaz.
+        // Dolmadan bir şey olmaz; dolunca Beyaz maçı kaybeder.
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, t2 + Duration::from_secs(44)));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().mac_bitti_mi());
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, t2 + Duration::from_secs(45)));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.mac_kazanani(), Some(TavlaRenk::Siyah));
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_durum" && m["gorunum"]["mac_kazanani"] == "Siyah"));
+    }
+
+    #[test]
     fn tavla_mac_icinde_biten_oyunun_sonucu_yayinlanir() {
         use tavla_kural::{Ayarlar, Hedef, Kaynak, Mac, Oyun, Tahta, Zar};
 

@@ -543,7 +543,9 @@ test('tavla-kurallar: buildTavlaRules iki sekme, temel maddeler, kontroller ve k
   assert.ok(kuralText.includes('katmerli mars'));
   assert.ok(kuralText.includes('5 puana'));
   assert.ok(kuralText.includes('45 sn'));
-  assert.ok(kuralText.includes('maçı kaybeder'));
+  assert.ok(kuralText.includes('ikinci süre dolumu maçı kaybettirir'));
+  assert.ok(kuralText.includes('Zar atmak sayacı sıfırlamaz'));
+  assert.ok(kuralText.includes('(gele) sıranın otomatik geçmesi süre dolumu sayılmaz'));
   assert.ok(kuralText.includes('geri alma yoktur'));
 
   // Dönen kopyalar kaynak veriyi bozmaz

@@ -220,7 +220,6 @@ impl TavlaSession {
         }
         let z = tek_zar_at(rng);
         *slot = Some(z);
-        self.ardisik_asim[renk.indeks()] = 0;
 
         let (Some(b), Some(s)) = (acilis.beyaz, acilis.siyah) else {
             self.sira_bitis = Some(now + turn_base);
@@ -259,8 +258,8 @@ impl TavlaSession {
         if self.mac_bitti_mi() {
             return Err(TavlaHata::MacBitti);
         }
+        // Zar atmak süre sayacını sıfırlamaz; "gele" geçişi sayacı değiştirmez.
         let res = self.mac.oyuncu_zar_at(renk, rng)?;
-        self.ardisik_asim[renk.indeks()] = 0;
         if res.gele {
             self.sira_bitis = Some(now + turn_base);
         }
@@ -282,7 +281,11 @@ impl TavlaSession {
             return Err(TavlaHata::ZarYok);
         }
         let sonuc = self.mac.hamle_yap(renk, hamle)?;
-        self.ardisik_asim[renk.indeks()] = 0;
+        // Sırasını süresinde kendi hamleleriyle bitiren oyuncunun sayacı sıfırlanır;
+        // yarım bırakılan sıra (kalan zarları sunucu oynarsa) sayacı sıfırlamaz.
+        if sonuc.sira_gecti || sonuc.oyun_bitti.is_some() {
+            self.ardisik_asim[renk.indeks()] = 0;
+        }
 
         if let Some(bitis) = sonuc.oyun_bitti {
             if self.mac.bitti_mi() {
@@ -315,8 +318,11 @@ impl TavlaSession {
         })
     }
 
-    /// Süre aşımı işler: ilk aşımda gerekirse zar atıp `otomatik_oyna` ile oynar;
-    /// aynı oyuncu bir sonraki sırasında da süreyi doldurursa maçı hükmen kaybeder.
+    /// Süre aşımı işler (Tavla-Kurallar madde 7):
+    /// - Zar atılmamışsa sunucu atar; "gele" çıkarsa sıra geçer, sayaç değişmez.
+    /// - Kalan zarları sunucu oynayacaksa bu bir dolumdur: sayaç artar.
+    /// - Oyuncunun kendi sıralarında üst üste ikinci dolum maç kaybıdır
+    ///   (araya giren rakip sırası sayacı etkilemez).
     pub fn zaman_asimi_isle<R: Rng + ?Sized>(
         &mut self,
         rng: &mut R,
@@ -331,13 +337,8 @@ impl TavlaSession {
         }
 
         // Açılış aşamasında süre dolduysa açılışı tamamlayıp başlatıcının ilk zarını at.
+        // Açılış oyuncunun kendi sırası değildir: süre dolumu sayılmaz, sayaç değişmez.
         if let Some(ac) = self.acilis {
-            if ac.beyaz.is_none() {
-                self.ardisik_asim[0] = self.ardisik_asim[0].saturating_add(1);
-            }
-            if ac.siyah.is_none() {
-                self.ardisik_asim[1] = self.ardisik_asim[1].saturating_add(1);
-            }
             let baslayan = match (ac.beyaz, ac.siyah) {
                 (Some(b), None) => {
                     let s = tek_zar_at(rng);
@@ -372,7 +373,22 @@ impl TavlaSession {
         let renk = self.mac.oyun().sira();
         let seat = renk.indeks();
 
-        // Aynı oyuncu ikinci ardışık süre aşımında maçı kaybeder.
+        let mut zar_olayi = None;
+        if self.mac.oyun().zar().is_none() {
+            if let Ok(zres) = self.mac.zar_at(rng) {
+                zar_olayi = Some((renk, zres));
+                if zres.gele {
+                    // "Gele" otomatik geçişi dolum sayılmaz, sayaç değişmez.
+                    self.sira_bitis = Some(now + turn_base);
+                    return Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
+                        zar_olayi,
+                        oyun_bitti: None,
+                    });
+                }
+            }
+        }
+
+        // Kendi sıralarında üst üste ikinci dolum: maçı hükmen kaybeder.
         if self.ardisik_asim[seat] >= 1 {
             let kazanan = renk.rakip();
             self.hukmen_kazanan = Some(kazanan);
@@ -385,21 +401,8 @@ impl TavlaSession {
             });
         }
 
+        // İlk dolum: kalan zarları sunucu oynar, sayaç artar.
         self.ardisik_asim[seat] = 1;
-        let mut zar_olayi = None;
-        if self.mac.oyun().zar().is_none() {
-            if let Ok(zres) = self.mac.zar_at(rng) {
-                zar_olayi = Some((renk, zres));
-                if zres.gele {
-                    self.sira_bitis = Some(now + turn_base);
-                    return Some(TavlaZamanAsimiSonucu::OtomatikOynandi {
-                        zar_olayi,
-                        oyun_bitti: None,
-                    });
-                }
-            }
-        }
-
         if self.mac.oyun().zar().is_some() {
             let _ = self.mac.otomatik_oyna();
         }
@@ -634,5 +637,220 @@ mod tests {
         assert_eq!(g.mac_kazanani, Some(Renk::Siyah));
         assert_eq!(g.mac_puani[Renk::Siyah.indeks()], 3);
         assert!(g.bitis.is_some());
+    }
+
+    // --- Süre kuralı (Tavla-Kurallar madde 7) ---
+
+    const TUR: Duration = Duration::from_secs(45);
+
+    /// Açılışı geçilmiş, Beyaz'ın başladığı (zar atılmamış) oturum.
+    fn kurulu_oturum(now: Instant) -> TavlaSession {
+        let mut session = TavlaSession::yeni(
+            5,
+            ["p1".to_owned(), "p2".to_owned()],
+            ["Ali".to_owned(), "Veli".to_owned()],
+            [None, None],
+            now,
+            TUR,
+        )
+        .expect("oturum kurulmalı");
+        session.acilis = None;
+        session.mac = Mac::yeni(5, Renk::Beyaz, Ayarlar::default()).unwrap();
+        session.sira_bitis = Some(now + TUR);
+        session
+    }
+
+    /// Sıradaki oyuncu zarı atar ve sırasını kendi hamleleriyle bitirir.
+    fn sirayi_kendisi_bitirir(session: &mut TavlaSession, rng: &mut StepRng, now: Instant) {
+        let renk = session.mac.oyun().sira();
+        let z = session.zar_at_oyuncu(renk, rng, now, TUR).expect("zar");
+        if z.gele {
+            return;
+        }
+        while session.mac.oyun().sira() == renk && session.mac.oyun().zar().is_some() {
+            let h = session.mac.oyun().yasal_ilk_hamleler()[0];
+            session.hamle_uygula(renk, h, now, TUR).expect("hamle");
+        }
+        assert_ne!(session.mac.oyun().sira(), renk, "sıra geçmeliydi");
+    }
+
+    /// Sıradaki oyuncu süreyi doldurur; sunucu kalan zarları oynar.
+    fn sure_dolar(session: &mut TavlaSession, rng: &mut StepRng, t: Instant) -> TavlaZamanAsimiSonucu {
+        session.sira_bitis = Some(t);
+        session.zaman_asimi_isle(rng, t, TUR).expect("süre aşımı işlenmeli")
+    }
+
+    #[test]
+    fn sure_zar_atip_beklemek_sayaci_sifirlamaz_ikinci_dolum_kayip() {
+        let now = Instant::now();
+        let mut s = kurulu_oturum(now);
+        let mut rng = StepRng::new(12345, 987_654_321);
+
+        // 1. dolum (Beyaz, zar bile atmadı)
+        let t1 = now + TUR;
+        assert!(matches!(sure_dolar(&mut s, &mut rng, t1), TavlaZamanAsimiSonucu::OtomatikOynandi { .. }));
+        assert_eq!(s.ardisik_asim, [1, 0]);
+
+        // Araya giren rakip sırası (normal)
+        sirayi_kendisi_bitirir(&mut s, &mut rng, t1);
+        assert_eq!(s.mac.oyun().sira(), Renk::Beyaz);
+
+        // Beyaz zar atar ama oynamadan bekler: zar atmak sayacı sıfırlamaz
+        let t2 = t1 + Duration::from_secs(5);
+        let z = s.zar_at_oyuncu(Renk::Beyaz, &mut rng, t2, TUR).expect("zar");
+        assert!(!z.gele);
+        assert_eq!(s.ardisik_asim, [1, 0]);
+
+        // 2. dolum: maç kaybı
+        let r = sure_dolar(&mut s, &mut rng, t2 + TUR);
+        assert_eq!(
+            r,
+            TavlaZamanAsimiSonucu::HukmenKayip { kaybeden: Renk::Beyaz, kazanan: Renk::Siyah }
+        );
+        assert_eq!(s.mac_kazanani(), Some(Renk::Siyah));
+        assert_eq!(s.hukmen_neden, Some("sure_asimi"));
+    }
+
+    #[test]
+    fn sure_yarim_birakilan_sira_sayaci_sifirlamaz() {
+        let now = Instant::now();
+        let mut s = kurulu_oturum(now);
+        let mut rng = StepRng::new(777, 123_456_789);
+
+        sure_dolar(&mut s, &mut rng, now + TUR);
+        assert_eq!(s.ardisik_asim, [1, 0]);
+        sirayi_kendisi_bitirir(&mut s, &mut rng, now + TUR);
+
+        // Beyaz zar atıp tek pul oynar, sırayı bitirmeden bekler
+        let t2 = now + TUR + Duration::from_secs(3);
+        s.zar_at_oyuncu(Renk::Beyaz, &mut rng, t2, TUR).expect("zar");
+        let h = s.mac.oyun().yasal_ilk_hamleler()[0];
+        let adim = s.hamle_uygula(Renk::Beyaz, h, t2, TUR).expect("hamle");
+        assert!(adim.oyun_bitti.is_none());
+        assert_eq!(s.mac.oyun().sira(), Renk::Beyaz, "sıra hâlâ Beyaz'da olmalı");
+        assert_eq!(s.ardisik_asim, [1, 0], "yarım sıra sayacı sıfırlamaz");
+
+        let r = sure_dolar(&mut s, &mut rng, t2 + TUR);
+        assert!(matches!(r, TavlaZamanAsimiSonucu::HukmenKayip { kaybeden: Renk::Beyaz, .. }));
+    }
+
+    #[test]
+    fn sure_sirayi_suresinde_bitiren_sayaci_sifirlar() {
+        let now = Instant::now();
+        let mut s = kurulu_oturum(now);
+        let mut rng = StepRng::new(4242, 555_555_555);
+
+        let mut t = now + TUR;
+        sure_dolar(&mut s, &mut rng, t);
+        assert_eq!(s.ardisik_asim, [1, 0]);
+        sirayi_kendisi_bitirir(&mut s, &mut rng, t); // Siyah
+
+        // Beyaz sırasını kendi hamleleriyle bitirir: sayaç sıfırlanır
+        t += Duration::from_secs(10);
+        sirayi_kendisi_bitirir(&mut s, &mut rng, t);
+        assert_eq!(s.ardisik_asim, [0, 0]);
+        sirayi_kendisi_bitirir(&mut s, &mut rng, t); // Siyah
+
+        // Yeni dolum yine ilk dolum sayılır, maç sürer
+        t += Duration::from_secs(10);
+        let r = sure_dolar(&mut s, &mut rng, t + TUR);
+        assert!(matches!(r, TavlaZamanAsimiSonucu::OtomatikOynandi { .. }));
+        assert_eq!(s.ardisik_asim, [1, 0]);
+        assert!(!s.mac_bitti_mi());
+    }
+
+    #[test]
+    fn sure_araya_giren_rakip_dolumu_sayaci_etkilemez() {
+        let now = Instant::now();
+        let mut s = kurulu_oturum(now);
+        let mut rng = StepRng::new(99, 314_159_265);
+
+        let t1 = now + TUR;
+        sure_dolar(&mut s, &mut rng, t1); // Beyaz 1. dolum
+        assert_eq!(s.mac.oyun().sira(), Renk::Siyah);
+        let t2 = t1 + TUR;
+        let r = sure_dolar(&mut s, &mut rng, t2); // Siyah 1. dolum
+        assert!(matches!(r, TavlaZamanAsimiSonucu::OtomatikOynandi { .. }));
+        assert_eq!(s.ardisik_asim, [1, 1]);
+        assert_eq!(s.mac.oyun().sira(), Renk::Beyaz);
+
+        // Beyaz'ın kendi sıralarında üst üste ikinci dolumu
+        let r = sure_dolar(&mut s, &mut rng, t2 + TUR);
+        assert_eq!(
+            r,
+            TavlaZamanAsimiSonucu::HukmenKayip { kaybeden: Renk::Beyaz, kazanan: Renk::Siyah }
+        );
+    }
+
+    #[test]
+    fn sure_acilista_dolum_sayilmaz() {
+        let now = Instant::now();
+        let mut s = TavlaSession::yeni(
+            5,
+            ["p1".to_owned(), "p2".to_owned()],
+            ["Ali".to_owned(), "Veli".to_owned()],
+            [None, None],
+            now,
+            TUR,
+        )
+        .expect("oturum kurulmalı");
+        let mut rng = StepRng::new(7, 715_827_883);
+        let r = s.zaman_asimi_isle(&mut rng, now + TUR, TUR).expect("açılış çözülmeli");
+        assert!(matches!(r, TavlaZamanAsimiSonucu::OtomatikOynandi { .. }));
+        assert!(s.acilis.is_none());
+        assert_eq!(s.ardisik_asim, [0, 0]);
+        // Başlatıcının ilk gerçek sırasındaki dolum ilk dolumdur, maç sürer
+        if s.mac.oyun().zar().is_some() {
+            let r = sure_dolar(&mut s, &mut rng, now + TUR + TUR);
+            assert!(matches!(r, TavlaZamanAsimiSonucu::OtomatikOynandi { .. }));
+            assert!(!s.mac_bitti_mi());
+        }
+    }
+
+    /// Beyaz barda, Siyah'ın evindeki altı hane kapalı: her zar "gele".
+    fn gele_oturumu(now: Instant) -> TavlaSession {
+        use tavla_kural::{Mac, Oyun, Tahta};
+        let mut haneler = [0i8; 24];
+        for h in haneler.iter_mut().skip(18) {
+            *h = -2;
+        }
+        haneler[12] = -3;
+        haneler[5] = 14;
+        let tahta = Tahta { haneler, bar: [1, 0], toplanan: [0, 0] };
+        let oyun = Oyun::kurulumdan(tahta, Renk::Beyaz, Ayarlar::default()).unwrap();
+        let mut s = kurulu_oturum(now);
+        s.mac = Mac::kurulumdan(5, oyun).unwrap();
+        s
+    }
+
+    #[test]
+    fn sure_gele_dolum_sayilmaz_sayaci_degistirmez() {
+        let now = Instant::now();
+        let mut rng = StepRng::new(1, 715_827_883);
+
+        // Oyuncunun kendi attığı zarla gele: sayaç değişmez (1 kalır, sıfırlanmaz)
+        let mut s = gele_oturumu(now);
+        s.ardisik_asim = [1, 0];
+        let z = s.zar_at_oyuncu(Renk::Beyaz, &mut rng, now, TUR).expect("zar");
+        assert!(z.gele);
+        assert_eq!(s.mac.oyun().sira(), Renk::Siyah);
+        assert_eq!(s.ardisik_asim, [1, 0]);
+
+        // Süre dolunca sunucunun attığı zarla gele: dolum sayılmaz, maç kaybı yok
+        let mut s = gele_oturumu(now);
+        s.ardisik_asim = [1, 0];
+        let r = sure_dolar(&mut s, &mut rng, now + TUR);
+        assert!(matches!(
+            r,
+            TavlaZamanAsimiSonucu::OtomatikOynandi { zar_olayi: Some((Renk::Beyaz, z)), oyun_bitti: None } if z.gele
+        ));
+        assert!(!s.mac_bitti_mi());
+        assert_eq!(s.mac.oyun().sira(), Renk::Siyah);
+        assert_eq!(s.ardisik_asim, [1, 0]);
+
+        // Sayacı 0 olan oyuncuda da gele dolum sayılmaz
+        let mut s = gele_oturumu(now);
+        sure_dolar(&mut s, &mut rng, now + TUR);
+        assert_eq!(s.ardisik_asim, [0, 0]);
     }
 }
