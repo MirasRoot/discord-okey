@@ -834,6 +834,10 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     hudEl = document.createElement('div');
     hudEl.className = 'bj-hud';
     hudEl.setAttribute('data-bj-hud', 'true');
+    // Fareyle basılan düğme odakta kalmasın: düğmeler artık DOM'da kaldığından Boşluk/Enter hamleyi yinelerdi
+    hudEl.addEventListener('click', (e) => {
+      if (e.detail > 0) e.target.closest?.('button')?.blur();
+    });
     parent.appendChild(hudEl);
 
     rulesBackdrop = document.createElement('div');

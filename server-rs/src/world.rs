@@ -4156,6 +4156,21 @@ impl World {
         })
     }
 
+    /// Güncel blackjack durumunu yalnız koltuktaki oyuncunun kendisine yollar.
+    fn build_blackjack_own_delivery(
+        &self,
+        player_id: &str,
+        koltuk: usize,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        self.players
+            .get(player_id)
+            .and_then(|p| p.tx.clone())
+            .and_then(|tx| self.build_blackjack_single_delivery(Some(koltuk), tx, now))
+            .into_iter()
+            .collect()
+    }
+
     fn build_blackjack_state_deliveries(&self, now: Instant) -> Vec<Delivery> {
         let sunucu_ms = current_unix_ms();
         let mut deliveries = Vec::with_capacity(BJ_KOLTUK_SAYISI + 1);
@@ -4325,8 +4340,8 @@ impl World {
                 .collect();
         }
         if self.blackjack.mevcut_bahis(koltuk) == onceki_bahis {
-            // Aynı bahsin tekrarı durumu değiştirmez; odaya yeniden yayınlanmaz.
-            return Vec::new();
+            // Aynı bahsin tekrarı durumu değiştirmez; odaya yayınlanmaz, yalnız gönderene yanıt verilir.
+            return self.build_blackjack_own_delivery(player_id, koltuk, now);
         }
         self.build_blackjack_state_deliveries(now)
     }
@@ -4348,9 +4363,9 @@ impl World {
                 .into_iter()
                 .collect();
         };
-        // Bayat hamle sessizce düşer: güncel `bj_durum` istemciye zaten gönderildi.
+        // Bayat hamle uygulanmaz; `bj_durum` kaçırmış istemci takılmasın diye güncel durum yalnız ona yollanır.
         if beklenen_el.is_some_and(|(el, kart)| !self.blackjack.hamle_guncel_mi(koltuk, el, kart)) {
-            return Vec::new();
+            return self.build_blackjack_own_delivery(player_id, koltuk, now);
         }
         let mut rng = rand::thread_rng();
         if let Err(err) = self.blackjack.hamle(koltuk, hamle, &mut rng, now) {
@@ -11273,22 +11288,25 @@ mod tests {
             BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
         let t0 = Instant::now();
         let (p1, _rx) = join_plain(&mut world, "Birinci", t0);
+        let (_izleyen, _rx2) = join_plain(&mut world, "Izleyen", t0);
+        // Yalnız gönderene tek yanıt: izleyene yayın yok
+        let yalniz_gonderene = |d: Vec<Delivery>| d.len() == 1 && d[0].recipients.len() == 1;
         place(&mut world, &p1, BLACKJACK_SEATS[0].stand_x, BLACKJACK_SEATS[0].stand_z);
         dispatch_deliveries(world.handle_bj_otur(&p1, 0, t0));
 
-        assert!(!world.handle_bj_bahis(&p1, 100, t0).is_empty());
-        assert!(world.handle_bj_bahis(&p1, 100, t0).is_empty(), "aynı bahis yayınlanmamalı");
-        assert!(!world.handle_bj_bahis(&p1, 50, t0).is_empty(), "değişen bahis yayınlanmalı");
+        assert_eq!(world.handle_bj_bahis(&p1, 100, t0).len(), 2);
+        assert!(yalniz_gonderene(world.handle_bj_bahis(&p1, 100, t0)), "aynı bahis yayınlanmamalı");
+        assert_eq!(world.handle_bj_bahis(&p1, 50, t0).len(), 2, "değişen bahis yayınlanmalı");
 
         let t = t0 + BJ_BAHIS_SURESI;
         dispatch_deliveries(world.tick_blackjack(t));
-        assert!(!world.handle_bj_hamle(&p1, BjHamle::Bol, Some((0, 2)), t).is_empty());
+        assert_eq!(world.handle_bj_hamle(&p1, BjHamle::Bol, Some((0, 2)), t).len(), 2);
         // İlk elde Dur; çift basışın ikincisi 2. eli kapatmamalı
-        assert!(!world.handle_bj_hamle(&p1, BjHamle::Dur, Some((0, 2)), t).is_empty());
-        assert!(world.handle_bj_hamle(&p1, BjHamle::Dur, Some((0, 2)), t).is_empty());
+        assert_eq!(world.handle_bj_hamle(&p1, BjHamle::Dur, Some((0, 2)), t).len(), 2);
+        assert!(yalniz_gonderene(world.handle_bj_hamle(&p1, BjHamle::Dur, Some((0, 2)), t)));
         // Kart çek çift basış: ikincisi eski kart sayısını taşır
-        assert!(!world.handle_bj_hamle(&p1, BjHamle::KartCek, Some((1, 2)), t).is_empty());
-        assert!(world.handle_bj_hamle(&p1, BjHamle::KartCek, Some((1, 2)), t).is_empty());
+        assert_eq!(world.handle_bj_hamle(&p1, BjHamle::KartCek, Some((1, 2)), t).len(), 2);
+        assert!(yalniz_gonderene(world.handle_bj_hamle(&p1, BjHamle::KartCek, Some((1, 2)), t)));
         let (g, izinli) = world.blackjack.build_gorunum(Some(0), t, 0);
         let k0 = g.koltuklar[0].as_ref().expect("k0");
         assert_eq!(k0.eller[1].kartlar.len(), 3);
