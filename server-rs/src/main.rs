@@ -895,11 +895,11 @@ impl AppState {
             return None;
         }
         let reservation = self.auth_fail_limiter.try_reserve(ip, now)?;
-        self.ip_limiter
-            .lock()
-            .await
-            .check_and_record(ip, now)
-            .then_some(reservation)
+        if !self.ip_limiter.lock().await.check_and_record(ip, now) {
+            reservation.cancel_unsent();
+            return None;
+        }
+        Some(reservation)
     }
 
     /// Başarılı doğrulama IP sınırını tüketmez; ayrı ve daha geniş başarı tavanına yazılır.
@@ -4647,6 +4647,17 @@ mod tests {
         let count = |lim: &IpRateLimiter| lim.entries.get(&ip).map_or(0, |t| t.len());
         assert_eq!(count(&*state.ip_success_limiter.lock().await), used);
         assert!(state.ip_limiter.lock().await.entries.is_empty());
+
+        // IP kotası doluyken reddedilen istek kilitli IP'nin deneme aralığını tüketmez
+        let now = Instant::now();
+        for _ in 0..AUTH_FAIL_LIMIT {
+            let res = state.auth_fail_limiter.try_reserve(ip, now).expect("rezerv");
+            res.record_failure(now);
+        }
+        let later = now + AUTH_FAIL_PROBE_INTERVAL;
+        while state.ip_limiter.lock().await.check_and_record(ip, later) {}
+        assert!(state.reserve_discord_call(ip, later).await.is_none());
+        assert!(!state.auth_fail_limiter.is_limited(ip, later));
 
         // Devre açık: ne tanınmayan ne tanınan jeton IP sayaçlarını tüketir
         let (discord, mock_state) = mock_discord_client_full().await;
