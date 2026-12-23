@@ -32,7 +32,8 @@ import { FIS_STILI } from './blackjack-kart.js';
  * - otur:    { type: 'bj_otur', koltuk }
  * - kalk:    { type: 'bj_kalk' }
  * - bahis:   { type: 'bj_bahis', miktar }
- * - hamle:   { type: 'bj_hamle', hamle: 'KartCek' | 'Dur' | 'IkiyeKatla' | 'Bol' }
+ * - hamle:   { type: 'bj_hamle', hamle: 'KartCek' | 'Dur' | 'IkiyeKatla' | 'Bol', el, kart }
+ *            (el: sıradaki el indeksi, kart: o eldeki kart sayısı; sunucu uyuşmayan bayat hamleyi yok sayar)
  * - sigorta: { type: 'bj_sigorta', al: boolean }
  * - doldur:  { type: 'bj_doldur' }
  */
@@ -654,6 +655,9 @@ function makeChipBtn(deger, disabled, onClick) {
   return btn;
 }
 
+// Aynı hamle bu süreden önce yinelenirse çift basış sayılır
+const HAMLE_TEKRAR_MS = 350;
+
 function nowMs() {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now()
@@ -778,6 +782,15 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
   let rulesPanel = null;
   let rulesBtnEl = null;
   let timerEl = null;
+  // Kalıcı HUD parçaları: basılı düğme `bj_durum` gelince DOM'dan silinip tıklama kaybolmasın
+  let topBar = null;
+  let icons = null;
+  let iconsImza = null;
+  let strip = null;
+  let bottomBar = null;
+  let bottomImza = null;
+  let sonHamle = null;
+  let sonHamleMs = -Infinity;
 
   let sonGorunum = null;
   let benim = null;
@@ -792,6 +805,27 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
 
   function emit(msg) {
     if (typeof send === 'function') send(msg);
+  }
+
+  /** Hamleyi ekrandaki elin kimliğiyle gönderir; aynı hamlenin çift basışını yutar. */
+  function hamleGonder(hamle) {
+    const t = nowMs();
+    if (hamle === sonHamle && t - sonHamleMs < HAMLE_TEKRAR_MS) return;
+    const sira = sonGorunum && sonGorunum.sira;
+    const el = sira ? sonGorunum.koltuklar[sira.koltuk]?.eller[sira.el] : null;
+    if (!el) return;
+    sonHamle = hamle;
+    sonHamleMs = t;
+    emit({ type: BJ_MSG.hamle, hamle, el: sira.el, kart: el.kartlar.length });
+  }
+
+  function hudParcalariniSifirla() {
+    topBar = null;
+    icons = null;
+    iconsImza = null;
+    strip = null;
+    bottomBar = null;
+    bottomImza = null;
   }
 
   function ensureDom() {
@@ -937,6 +971,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     if (!visible || !sonGorunum) {
       hudEl.classList.add('hidden');
       hudEl.replaceChildren();
+      hudParcalariniSifirla();
       timerEl = null;
       rulesBtnEl = null;
       stopTimerLoop();
@@ -948,10 +983,22 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     const kol = benim !== null ? gv.koltuklar[benim] : null;
 
     hudEl.classList.remove('hidden');
-    hudEl.replaceChildren();
+    if (!topBar) {
+      topBar = document.createElement('div');
+      icons = document.createElement('div');
+      icons.className = 'bj-hud-icons';
+      topBar.appendChild(icons);
+      strip = document.createElement('div');
+      strip.className = 'bj-hand-strip';
+      bottomBar = document.createElement('div');
+      hudEl.appendChild(topBar);
+      hudEl.appendChild(strip);
+      hudEl.appendChild(bottomBar);
+    }
 
     // --- 1) Üst durum çubuğu ---
-    const topBar = document.createElement('div');
+    // Yalnız bilgi alanları yenilenir; düğmeli `icons` yerinde kalır
+    for (const ch of Array.from(topBar.children)) if (ch !== icons) topBar.removeChild(ch);
     topBar.className = 'bj-hud-top bj-panel';
     const topInfo = buildTopStatus(gv, benim, dugmeler);
     if (topInfo.myTurn) topBar.classList.add('my-turn');
@@ -959,7 +1006,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     if (topInfo.myTurn) {
       const dot = document.createElement('span');
       dot.className = 'bj-turn-dot';
-      topBar.appendChild(dot);
+      topBar.insertBefore(dot, icons);
     }
 
     const statusWrap = document.createElement('div');
@@ -974,22 +1021,22 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
       statusSub.textContent = topInfo.sub;
       statusWrap.appendChild(statusSub);
     }
-    topBar.appendChild(statusWrap);
+    topBar.insertBefore(statusWrap, icons);
 
     timerEl = document.createElement('span');
     timerEl.className = 'bj-timer-pill hidden';
     timerEl.setAttribute('role', 'timer');
-    topBar.appendChild(timerEl);
+    topBar.insertBefore(timerEl, icons);
 
     if (kol) {
       const sep1 = document.createElement('span');
       sep1.className = 'bj-sep';
-      topBar.appendChild(sep1);
+      topBar.insertBefore(sep1, icons);
 
       const bal = document.createElement('span');
       bal.className = kol.fis < gv.ayarlar.min_bahis ? 'bj-balance-pill empty' : 'bj-balance-pill';
       bal.textContent = `Fiş: ${kol.fis}`;
-      topBar.appendChild(bal);
+      topBar.insertBefore(bal, icons);
 
       const aktifBahis =
         kol.eller.length > 0
@@ -999,16 +1046,25 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
         const betPill = document.createElement('span');
         betPill.className = 'bj-bet-pill';
         betPill.textContent = `Bahis: ${aktifBahis}`;
-        topBar.appendChild(betPill);
+        topBar.insertBefore(betPill, icons);
       }
     }
 
     const sep2 = document.createElement('span');
     sep2.className = 'bj-sep';
-    topBar.appendChild(sep2);
+    topBar.insertBefore(sep2, icons);
 
-    const icons = document.createElement('div');
-    icons.className = 'bj-hud-icons';
+    renderIcons(Boolean(kol));
+
+    renderStrip(gv, kol);
+    renderBottom(gv, kol, dugmeler);
+    syncTimerLoop();
+  }
+
+  function renderIcons(oturuyor) {
+    if (iconsImza === oturuyor) return;
+    iconsImza = oturuyor;
+    icons.replaceChildren();
 
     const rulesBtn = document.createElement('button');
     rulesBtn.type = 'button';
@@ -1024,7 +1080,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     rulesBtnEl = rulesBtn;
     icons.appendChild(rulesBtn);
 
-    if (kol) {
+    if (oturuyor) {
       const standBtn = document.createElement('button');
       standBtn.type = 'button';
       standBtn.className = 'bj-icon-btn';
@@ -1042,12 +1098,11 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
       icons.appendChild(standBtn);
     }
 
-    topBar.appendChild(icons);
-    hudEl.appendChild(topBar);
+  }
 
-    // --- 2) El bilgisi + El sonucu satırı ---
-    const strip = document.createElement('div');
-    strip.className = 'bj-hand-strip';
+  // --- 2) El bilgisi + El sonucu satırı (düğme yok; her seferinde yenilenir) ---
+  function renderStrip(gv, kol) {
+    strip.replaceChildren();
 
     const dealerText = formatDealerLabel(gv.krupiye);
     const hasMyHands = Boolean(kol && kol.eller.length > 0);
@@ -1150,12 +1205,14 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
       strip.appendChild(row);
     }
 
-    if (strip.childNodes.length > 0) {
-      hudEl.appendChild(strip);
-    }
+  }
 
-    // --- 3) Alt eylem tepsisi ---
-    const bottomBar = document.createElement('div');
+  // --- 3) Alt eylem tepsisi (yalnız kendi içeriği değişince yeniden kurulur) ---
+  function renderBottom(gv, kol, dugmeler) {
+    const imza = JSON.stringify([dugmeler, seciliBahis, gv.asama, gv.ayarlar, kol && [kol.fis, kol.bahis]]);
+    if (imza === bottomImza) return;
+    bottomImza = imza;
+    bottomBar.replaceChildren();
     bottomBar.className = 'bj-hud-bottom bj-panel';
 
     if (dugmeler.doldur) {
@@ -1262,7 +1319,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
           makeBtn(
             ETIKET.kartCek,
             'bj-btn bj-btn-primary',
-            () => emit({ type: BJ_MSG.hamle, hamle: HAMLE.kartCek }),
+            () => hamleGonder(HAMLE.kartCek),
             { kbd: 'H' }
           )
         );
@@ -1272,7 +1329,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
           makeBtn(
             ETIKET.dur,
             'bj-btn',
-            () => emit({ type: BJ_MSG.hamle, hamle: HAMLE.dur }),
+            () => hamleGonder(HAMLE.dur),
             { kbd: 'S' }
           )
         );
@@ -1282,7 +1339,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
           makeBtn(
             ETIKET.ikiyeKatla,
             'bj-btn bj-btn-gold',
-            () => emit({ type: BJ_MSG.hamle, hamle: HAMLE.ikiyeKatla }),
+            () => hamleGonder(HAMLE.ikiyeKatla),
             { kbd: 'D' }
           )
         );
@@ -1292,7 +1349,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
           makeBtn(
             ETIKET.bol,
             'bj-btn bj-btn-gold',
-            () => emit({ type: BJ_MSG.hamle, hamle: HAMLE.bol }),
+            () => hamleGonder(HAMLE.bol),
             { kbd: 'P' }
           )
         );
@@ -1306,9 +1363,6 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     } else {
       bottomBar.classList.add('hidden');
     }
-
-    hudEl.appendChild(bottomBar);
-    syncTimerLoop();
   }
 
   function handleKeyDown(e) {
@@ -1325,7 +1379,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     const hamle = kisayolHamlesi(e.key, sonDugmeler);
     if (!hamle) return;
     if (typeof e.preventDefault === 'function') e.preventDefault();
-    emit({ type: BJ_MSG.hamle, hamle });
+    hamleGonder(hamle);
   }
 
   if (bindKeyboard && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -1387,6 +1441,7 @@ export function createBlackjackUI({ send, container = null, onStand = null, bind
     if (rulesPanel && rulesPanel.parentNode) rulesPanel.parentNode.removeChild(rulesPanel);
     if (rulesBackdrop && rulesBackdrop.parentNode) rulesBackdrop.parentNode.removeChild(rulesBackdrop);
     hudEl = null;
+    hudParcalariniSifirla();
     rulesPanel = null;
     rulesBackdrop = null;
     rulesBtnEl = null;

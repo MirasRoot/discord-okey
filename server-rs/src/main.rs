@@ -1565,10 +1565,10 @@ async fn handle_socket(
                                         false,
                                         world.handle_bj_bahis(pid, miktar, now),
                                     ),
-                                    ClientMsg::BjHamle { hamle } => (
+                                    ClientMsg::BjHamle { hamle, beklenen_el } => (
                                         true,
                                         false,
-                                        world.handle_bj_hamle(pid, hamle, now),
+                                        world.handle_bj_hamle(pid, hamle, beklenen_el, now),
                                     ),
                                     ClientMsg::BjSigorta { al } => (
                                         true,

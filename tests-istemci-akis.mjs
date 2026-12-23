@@ -3289,8 +3289,8 @@ test('blackjack send sarmalayıcısı type yerine t zarfı üretir ve fazla anah
   bjUi.dispose();
 
   assert.deepEqual(sent, [
-    { t: 'bj_hamle', hamle: 'KartCek' },
-    { t: 'bj_hamle', hamle: 'Bol' },
+    { t: 'bj_hamle', hamle: 'KartCek', el: 0, kart: 2 },
+    { t: 'bj_hamle', hamle: 'Bol', el: 0, kart: 2 },
   ]);
   for (const m of sent) {
     assert.equal('type' in m, false);

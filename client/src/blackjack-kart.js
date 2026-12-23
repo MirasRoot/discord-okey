@@ -1,9 +1,9 @@
 // Blackjack kart + fiş doku atlası (canvas -> THREE.CanvasTexture; okey-tiles.js atlas kalıbı).
-// 52 kart yüzü (13 rütbe x 4 renk), kart arkası ve 4 fiş üst yüzü tek dokuda.
+// 52 kart yüzü (13 rütbe x 4 renk), kart arkası ve 6 fiş üst yüzü tek dokuda.
 // Görseller tamamen burada çizilir (telifsiz, stilize); dış resim yok.
 // Three.js dışarıdan verilir (masa3d gibi); document yoksa (Node testleri) atlas null döner, UV yardımcıları çalışır.
 
-import { normalizeKart, RENKLER, RUTBE_KISA, FIS_DEGERLERI } from './blackjack-flow.js';
+import { normalizeKart, RENKLER, RUTBE_KISA, FIS_CIZIM_DEGERLERI } from './blackjack-flow.js';
 
 export const ATLAS_W = 2048;
 export const ATLAS_H = 1024;
@@ -22,6 +22,8 @@ const FIS_X0 = PITCH_X + 4;
 const FIS_PITCH = 204;
 
 export const FIS_STILI = {
+  1: { taban: '#d9c9a3', serit: '#7a5a34', yazi: '#4a3218', ic: '#efe3c4', tabanHex: 0xd9c9a3 },
+  5: { taban: '#b3322a', serit: '#f4efe2', yazi: '#ffffff', ic: '#c4463c', tabanHex: 0xb3322a },
   10: { taban: '#efe9dc', serit: '#2d5fa8', yazi: '#22488a', ic: '#f8f4ea', tabanHex: 0xefe9dc },
   25: { taban: '#2f8a4a', serit: '#f4efe2', yazi: '#ffffff', ic: '#3a9c58', tabanHex: 0x2f8a4a },
   100: { taban: '#1b1816', serit: '#f4efe2', yazi: '#ffffff', ic: '#2b2724', tabanHex: 0x1b1816 },
@@ -63,9 +65,9 @@ export function arkaUV() {
   return uvRect(PAD_X, EK_SATIR * PITCH_Y + PAD_Y, KART_PX_W, KART_PX_H);
 }
 
-/** Fiş üst yüzünün UV karesi (10/25/100/500); geçersiz değerde null. */
+/** Fiş üst yüzünün UV karesi (1/5/10/25/100/500); geçersiz değerde null. */
 export function fisUV(deger) {
-  const i = FIS_DEGERLERI.indexOf(deger);
+  const i = FIS_CIZIM_DEGERLERI.indexOf(deger);
   if (i < 0) return null;
   return uvRect(FIS_X0 + i * FIS_PITCH, EK_SATIR * PITCH_Y + PAD_Y, FIS_PX, FIS_PX);
 }
@@ -366,7 +368,7 @@ export function atlasCiz(ctx) {
     for (let r = 1; r <= 13; r++) kartYuzuCiz(ctx, r, ri);
   }
   kartArkasiCiz(ctx);
-  FIS_DEGERLERI.forEach((d, i) => fisCiz(ctx, d, i));
+  FIS_CIZIM_DEGERLERI.forEach((d, i) => fisCiz(ctx, d, i));
 }
 
 let atlasTex = null;

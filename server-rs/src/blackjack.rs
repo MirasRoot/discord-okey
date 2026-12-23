@@ -374,6 +374,34 @@ impl BlackjackSession {
         Ok(())
     }
 
+    /// Koltuğun masadaki bahsi (oturan yoksa 0).
+    pub fn mevcut_bahis(&self, koltuk: usize) -> u64 {
+        self.masa
+            .gorunum(None)
+            .koltuklar
+            .get(koltuk)
+            .and_then(|k| k.as_ref())
+            .map_or(0, |k| k.bahis)
+    }
+
+    /// İstemcinin hamleyi gönderirken gördüğü el (`el` indeksi, `kart` sayısı) hâlâ sıradaki el mi?
+    /// Çift basış ya da süre dolarken yolda kalan hamle başka ele uygulanmasın diye denetlenir.
+    pub fn hamle_guncel_mi(&self, koltuk: usize, el: usize, kart: usize) -> bool {
+        let Some(sira) = self.masa.sira() else {
+            return false;
+        };
+        sira.koltuk == koltuk
+            && sira.el_indeksi == el
+            && self
+                .masa
+                .gorunum(None)
+                .koltuklar
+                .get(koltuk)
+                .and_then(|k| k.as_ref())
+                .and_then(|k| k.eller.get(el))
+                .is_some_and(|e| e.kartlar.len() == kart)
+    }
+
     /// Sıradaki oyuncunun hamlesini uygular; krupiye sırası gelirse krupiye otomatik oynar.
     pub fn hamle<R: Rng + ?Sized>(
         &mut self,
@@ -965,6 +993,10 @@ fn el_durumu_str(durum: ElDurumu, ikiye_katlandi: bool) -> &'static str {
 }
 
 fn el_sonuc_durumu_str(el: &ElSonucu) -> &'static str {
+    // Krupiyeyle berabere kalan blackjack de "Blackjack" gider; istemci sonucu bu durumdan çıkarır.
+    if el.deger.blackjack {
+        return "Blackjack";
+    }
     match el.sonuc {
         ElSonucTuru::Patladi => "Patladi",
         ElSonucTuru::Blackjack => "Blackjack",
@@ -1370,6 +1402,33 @@ mod tests {
         assert_eq!(val_odeme["gorunum"]["krupiye"]["toplam"], 17);
         assert_eq!(val_odeme["gorunum"]["koltuklar"][0]["son_net"], 0);
         assert_eq!(val_odeme["gorunum"]["koltuklar"][0]["fis"], 1000);
+    }
+
+    #[test]
+    fn iki_blackjack_berabere_kalinca_el_durumu_blackjack_gider() {
+        let now = Instant::now();
+        let mut rng = StepRng::new(1, 7);
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                k(Renk::Maca, Rutbe::As),   // k0 kart 1
+                k(Renk::Kupa, Rutbe::On),   // krupiye açık
+                k(Renk::Karo, Rutbe::Papaz), // k0 kart 2 -> blackjack
+                k(Renk::Sinek, Rutbe::As),  // krupiye kapalı -> blackjack
+            ],
+            6,
+        );
+        let mut session =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+        session.otur(0, "p1".to_owned(), "Ali".to_owned()).expect("otur");
+        session.bahis_koy(0, 100, now).expect("bahis");
+        let t = now + BJ_BAHIS_SURESI;
+        session.tick(&mut rng, t, Duration::from_secs(15), Duration::from_secs(30));
+        assert_eq!(session.etkin_asama(), Asama::Odeme);
+        let (g, _) = session.build_gorunum(Some(0), t, 0);
+        let k0 = g.koltuklar[0].as_ref().expect("k0");
+        assert_eq!(k0.son_net, Some(0));
+        assert_eq!(k0.fis, 1000);
+        assert_eq!(k0.eller[0].durum, "Blackjack");
     }
 
     #[test]

@@ -4316,12 +4316,17 @@ impl World {
                 .into_iter()
                 .collect();
         };
+        let onceki_bahis = self.blackjack.mevcut_bahis(koltuk);
         if let Err(err) = self.blackjack.bahis_koy(koltuk, miktar, now) {
             let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
             return self
                 .make_bj_error(player_id, kod, &mesaj)
                 .into_iter()
                 .collect();
+        }
+        if self.blackjack.mevcut_bahis(koltuk) == onceki_bahis {
+            // Aynı bahsin tekrarı durumu değiştirmez; odaya yeniden yayınlanmaz.
+            return Vec::new();
         }
         self.build_blackjack_state_deliveries(now)
     }
@@ -4330,6 +4335,7 @@ impl World {
         &mut self,
         player_id: &str,
         hamle: BjHamle,
+        beklenen_el: Option<(usize, usize)>,
         now: Instant,
     ) -> Vec<Delivery> {
         let Some(koltuk) = self.verified_bj_seat(player_id) else {
@@ -4342,6 +4348,10 @@ impl World {
                 .into_iter()
                 .collect();
         };
+        // Bayat hamle sessizce düşer: güncel `bj_durum` istemciye zaten gönderildi.
+        if beklenen_el.is_some_and(|(el, kart)| !self.blackjack.hamle_guncel_mi(koltuk, el, kart)) {
+            return Vec::new();
+        }
         let mut rng = rand::thread_rng();
         if let Err(err) = self.blackjack.hamle(koltuk, hamle, &mut rng, now) {
             let (kod, mesaj) = bj_hata_kodu_ve_mesaji(&err);
@@ -11242,6 +11252,51 @@ mod tests {
     }
 
     #[test]
+    fn blackjack_ayni_bahis_yayinlanmaz_ve_bayat_hamle_dusurulur() {
+        use crate::blackjack::{BlackjackTiming, BJ_BAHIS_SURESI};
+        use blackjack_kural::{Ayakkabi, Ayarlar, Kart, Renk, Rutbe};
+
+        let mut world = World::new();
+        let ayakkabi = Ayakkabi::kartlarla(
+            vec![
+                Kart::yeni(Renk::Maca, Rutbe::Sekiz),  // p1 kart 1
+                Kart::yeni(Renk::Karo, Rutbe::Yedi),   // krupiye açık
+                Kart::yeni(Renk::Kupa, Rutbe::Sekiz),  // p1 kart 2 (çift)
+                Kart::yeni(Renk::Sinek, Rutbe::Vale),  // krupiye kapalı -> 17
+                Kart::yeni(Renk::Maca, Rutbe::On),     // el 1 -> 18
+                Kart::yeni(Renk::Maca, Rutbe::Uc),     // el 2 -> 11
+                Kart::yeni(Renk::Karo, Rutbe::Dokuz),  // el 2 -> 20
+            ],
+            6,
+        );
+        world.blackjack =
+            BlackjackSession::yeni_ayakkabiyla(Ayarlar::default(), ayakkabi, BlackjackTiming::default());
+        let t0 = Instant::now();
+        let (p1, _rx) = join_plain(&mut world, "Birinci", t0);
+        place(&mut world, &p1, BLACKJACK_SEATS[0].stand_x, BLACKJACK_SEATS[0].stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&p1, 0, t0));
+
+        assert!(!world.handle_bj_bahis(&p1, 100, t0).is_empty());
+        assert!(world.handle_bj_bahis(&p1, 100, t0).is_empty(), "aynı bahis yayınlanmamalı");
+        assert!(!world.handle_bj_bahis(&p1, 50, t0).is_empty(), "değişen bahis yayınlanmalı");
+
+        let t = t0 + BJ_BAHIS_SURESI;
+        dispatch_deliveries(world.tick_blackjack(t));
+        assert!(!world.handle_bj_hamle(&p1, BjHamle::Bol, Some((0, 2)), t).is_empty());
+        // İlk elde Dur; çift basışın ikincisi 2. eli kapatmamalı
+        assert!(!world.handle_bj_hamle(&p1, BjHamle::Dur, Some((0, 2)), t).is_empty());
+        assert!(world.handle_bj_hamle(&p1, BjHamle::Dur, Some((0, 2)), t).is_empty());
+        // Kart çek çift basış: ikincisi eski kart sayısını taşır
+        assert!(!world.handle_bj_hamle(&p1, BjHamle::KartCek, Some((1, 2)), t).is_empty());
+        assert!(world.handle_bj_hamle(&p1, BjHamle::KartCek, Some((1, 2)), t).is_empty());
+        let (g, izinli) = world.blackjack.build_gorunum(Some(0), t, 0);
+        let k0 = g.koltuklar[0].as_ref().expect("k0");
+        assert_eq!(k0.eller[1].kartlar.len(), 3);
+        assert_eq!(k0.eller[1].toplam, 20);
+        assert!(!izinli.is_empty(), "2. el hâlâ oynanabilir olmalı");
+    }
+
+    #[test]
     fn blackjack_world_iki_oyuncu_tam_el_hata_ve_kapali_kart_gizliligi() {
         use crate::blackjack::{BlackjackTiming, BJ_BAHIS_SURESI, BJ_ODEME_BEKLEME};
         use blackjack_kural::{Ayakkabi, Ayarlar, Kart, Renk, Rutbe};
@@ -11295,26 +11350,26 @@ mod tests {
         }
 
         // Sırası olmayan p2 ve oturmuyor olan spec hamle gönderirse yalnız gönderene bj_hata gider
-        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, t_deal));
+        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, None, t_deal));
         assert!(drain_json(&mut rx2)
             .iter()
             .any(|m| m["t"] == "bj_hata" && m["kod"] == "sira_sende_degil"));
         assert!(drain_json(&mut rx1).is_empty());
 
-        dispatch_deliveries(world.handle_bj_hamle(&spec, BjHamle::Dur, t_deal));
+        dispatch_deliveries(world.handle_bj_hamle(&spec, BjHamle::Dur, None, t_deal));
         assert!(drain_json(&mut rxs)
             .iter()
             .any(|m| m["t"] == "bj_hata" && m["kod"] == "koltukta_degil"));
         assert!(drain_json(&mut rx1).is_empty());
 
         // p1 Dur, p2 Dur -> krupiye 17 -> her ikisi kazanır, Odeme aşaması
-        dispatch_deliveries(world.handle_bj_hamle(&p1, BjHamle::Dur, t_deal));
+        dispatch_deliveries(world.handle_bj_hamle(&p1, BjHamle::Dur, None, t_deal));
         drain_json(&mut rx1);
         drain_json(&mut rx2);
         drain_json(&mut rxs);
 
         let t_end = t_deal + Duration::from_secs(1);
-        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, t_end));
+        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, None, t_end));
         let msgs1 = drain_json(&mut rx1);
         let odeme = msgs1
             .iter()
@@ -12353,7 +12408,7 @@ mod tests {
 
         // El ve ödeme beklemesi bitince koltuk 0 boşalır ve p3 oturabilir
         let t_end = t_deal + Duration::from_secs(1);
-        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, t_end));
+        dispatch_deliveries(world.handle_bj_hamle(&p2, BjHamle::Dur, None, t_end));
         dispatch_deliveries(world.tick_blackjack(t_end + BJ_ODEME_BEKLEME));
         dispatch_deliveries(world.handle_bj_otur(&p3, 0, t_end + BJ_ODEME_BEKLEME));
         assert_eq!(world.players[&p3].blackjack, Some(0));
