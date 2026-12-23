@@ -291,7 +291,7 @@ export function buildWorld(scene) {
   // --- 2) Gruplar: duvarlar (gölge vermez) ve tavan sarkan öğeleri ---
   const wallGroup = new THREE.Group();
   scene.add(wallGroup);
-  const ceilingGroup = new THREE.Group();
+  const ceilingGroup = new THREE.Group(); // kamera tavanın üstüne çıkınca gizlenen sarkan öğeler
   scene.add(ceilingGroup);
   const fans = [];
 

@@ -8,8 +8,10 @@ use okey_kural::{
     gorunum, izleyici_gorunumu, yanci_gorunumu, Hamle, Olay, Oyun, OyunAyarlari, TasId,
     OYUNCU_SAYISI, VARSAYILAN_EL_SAYISI,
 };
+use rand::rngs::OsRng;
 use rand::Rng;
 use serde::Serialize;
+use tavla_kural::{Bitis as TavlaBitis, Hamle as TavlaHamle, Renk as TavlaRenk};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::blackjack::{
@@ -24,6 +26,11 @@ use crate::protocol::{
     gecerli_ikram_turu, is_valid_discord_snowflake, BlackjackSeatRef, JoinHataMsg, LeftMsg,
     PlayerSnapshot, PunchedMsg, ReplacedMsg, SeatRef, StateMsg, TeaMsg, WelcomeMsg,
     ISTAKA_YUVA_SAYISI,
+};
+use crate::tavla::{
+    hata_kodu_ve_mesaji as tavla_hata_kodu_ve_mesaji, AcilisZarAdimi, TavlaBozulduMsg,
+    TavlaDurumMsg, TavlaHataMsg, TavlaMasasi, TavlaOyunBittiMsg, TavlaOyuncuBilgi, TavlaSession,
+    TavlaZamanAsimiSonucu, TavlaZarOlayiMsg, TAVLA_SEATS_PER_TABLE,
 };
 
 pub const MAP_LIMIT_X: f64 = 20.5; // iç duvar yüzü ±21.0 (constants.js MAP_LIMIT_X)
@@ -52,6 +59,7 @@ pub const MAX_AWAY: usize = 16;
 pub const SEATS_PER_TABLE: usize = 4;
 pub const SEAT_COUNT: usize = SEATS_PER_TABLE;
 pub const TABLE_COUNT: usize = TABLE_DEFS.len();
+pub const TAVLA_TABLE_COUNT: usize = TAVLA_TABLE_DEFS.len();
 
 const MAX_SPEED: f64 = 6.8; // İstemcideki koşu hızı (client/src/main.js)
 const PLAYER_RADIUS: f64 = 0.42;
@@ -156,6 +164,9 @@ const TABLE_DEFS: [TableDef; 2] = [
     TableDef { x: 2.4, z: -2.0 },
     TableDef { x: 9.6, z: -2.0 },
 ];
+
+// Güneydoğu tavla masaları — client/src/constants.js SIDE_TABLES / TAVLA_TABLES ile eşleşir.
+pub const TAVLA_TABLE_DEFS: [(f64, f64); 2] = [(14.0, 8.0), (18.0, 8.0)];
 
 // Yancı sandalyesi yön sapması: atan2(0.95, 2.05) — constants.js YANCI_YAW_OFFSET ile eşleşir
 const YANCI_YAW_OFFSET: f64 = 0.434;
@@ -356,6 +367,8 @@ struct Player {
     yanci: Option<(usize, usize)>,
     /// Blackjack masasında oturduğu koltuk (0..5); diğer oturma yerlerinden bağımsız
     blackjack: Option<usize>,
+    /// Tavla masasında oturduğu (masa, koltuk: 0=Beyaz, 1=Siyah)
+    tavla_koltuk: Option<(usize, usize)>,
     last_move_at: Instant,
     last_punch_at: Option<Instant>,
     last_tea_at: Option<Instant>,
@@ -365,12 +378,13 @@ struct Player {
 }
 
 impl Player {
-    /// Oyuncu herhangi bir oturma yerinde mi (okey koltuğu, salon, yancı veya blackjack)?
+    /// Oyuncu herhangi bir oturma yerinde mi (okey koltuğu, salon, yancı, blackjack veya tavla)?
     fn oturuyor_mu(&self) -> bool {
         self.seat.is_some()
             || self.salon.is_some()
             || self.yanci.is_some()
             || self.blackjack.is_some()
+            || self.tavla_koltuk.is_some()
     }
 }
 
@@ -379,6 +393,7 @@ pub struct World {
     players: HashMap<String, Player>,
     tables: Vec<OkeyTable>,
     blackjack: BlackjackSession,
+    tavla: Vec<TavlaMasasi>,
     next_player_num: u64,
     next_conn_id: u64,
     next_color_idx: usize,
@@ -422,6 +437,11 @@ impl World {
             .enumerate()
             .map(|(id, &def)| OkeyTable::from_def(id, def))
             .collect();
+        let tavla = TAVLA_TABLE_DEFS
+            .iter()
+            .enumerate()
+            .map(|(id, &(x, z))| TavlaMasasi::yeni(id, x, z))
+            .collect();
         let validated_admins: HashSet<String> = admin_discord_ids
             .into_iter()
             .filter(|id| is_valid_discord_snowflake(id))
@@ -433,6 +453,7 @@ impl World {
             players: HashMap::new(),
             tables,
             blackjack,
+            tavla,
             next_player_num: 1,
             next_conn_id: 1,
             next_color_idx: 0,
@@ -540,6 +561,7 @@ impl World {
     pub fn is_in_active_game(&self, player_id: &str) -> bool {
         self.is_active_okey_participant(player_id)
             || self.is_active_blackjack_participant(player_id)
+            || self.is_active_tavla_participant(player_id)
     }
 
     pub fn has_active_okey_game(&self) -> bool {
@@ -552,8 +574,35 @@ impl World {
         self.blackjack.has_seated_players()
     }
 
+    pub fn is_active_tavla_participant(&self, player_id: &str) -> bool {
+        self.tavla.iter().any(|t| {
+            t.oturum
+                .as_ref()
+                .map_or(false, |s| !s.mac_bitti_mi() && s.seat_of(player_id).is_some())
+        })
+    }
+
+    pub fn has_active_tavla_game(&self) -> bool {
+        self.tavla
+            .iter()
+            .any(|t| t.oturum.as_ref().map_or(false, |s| !s.mac_bitti_mi()))
+    }
+
     pub fn has_active_game(&self) -> bool {
-        self.has_active_okey_game() || self.has_active_blackjack_game()
+        self.has_active_okey_game()
+            || self.has_active_blackjack_game()
+            || self.has_active_tavla_game()
+    }
+
+    fn tavla_table_of(&self, player_id: &str) -> Option<usize> {
+        self.tavla
+            .iter()
+            .find(|t| {
+                t.oturum
+                    .as_ref()
+                    .map_or(false, |s| s.seat_of(player_id).is_some())
+            })
+            .map(|t| t.id)
     }
 
     pub fn has_pending_not_in_instance(&self) -> bool {
@@ -682,6 +731,54 @@ impl World {
             deliveries.extend(self.remove_player(&pid));
         }
 
+        // Aktif tavla masaları için aynı Discord katılımcı denetimi
+        let tavla_count = self.tavla.len();
+        for masa in 0..tavla_count {
+            let participant_ids = {
+                let Some(session) = self.tavla[masa].oturum.as_ref() else {
+                    continue;
+                };
+                if session.mac_bitti_mi() {
+                    continue;
+                }
+                session.oyuncu_idleri.clone()
+            };
+
+            let mut confirmed_seat: Option<usize> = None;
+            for (seat, pid) in participant_ids.iter().enumerate() {
+                let Some(player) = self.players.get_mut(pid) else {
+                    continue;
+                };
+                let Some(discord_id) = player.discord_id.as_deref() else {
+                    continue;
+                };
+                let still_in_instance = active_discord_ids
+                    .iter()
+                    .any(|id| id.as_str() == discord_id);
+                if still_in_instance {
+                    player.discord_missing_since = None;
+                } else {
+                    match player.discord_missing_since {
+                        None => {
+                            player.discord_missing_since = Some(now);
+                        }
+                        Some(first_seen) => {
+                            let elapsed = now.saturating_duration_since(first_seen);
+                            if elapsed > max_window {
+                                player.discord_missing_since = Some(now);
+                            } else if elapsed >= confirm_after && confirmed_seat.is_none() {
+                                confirmed_seat = Some(seat);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(seat) = confirmed_seat {
+                deliveries.extend(self.abort_tavla_table(masa, "ayrildi", seat, true, now));
+            }
+        }
+
         // Hâlâ aktif oyunda ilk eksik beklemesinde olan oyuncu varsa izleyen doğrulamayı planla
         let mut recheck_after: Option<Duration> = None;
         for table in &self.tables {
@@ -713,6 +810,25 @@ impl World {
                 Some(prev) => prev.min(rem),
                 None => rem,
             });
+        }
+        for tmasa in &self.tavla {
+            let Some(session) = tmasa.oturum.as_ref() else {
+                continue;
+            };
+            if session.mac_bitti_mi() {
+                continue;
+            }
+            for pid in &session.oyuncu_idleri {
+                let Some(first_seen) = self.players.get(pid).and_then(|p| p.discord_missing_since)
+                else {
+                    continue;
+                };
+                let rem = confirm_after.saturating_sub(now.saturating_duration_since(first_seen));
+                recheck_after = Some(match recheck_after {
+                    Some(prev) => prev.min(rem),
+                    None => rem,
+                });
+            }
         }
 
         ReconcileOutcome {
@@ -808,6 +924,31 @@ impl World {
                     .collect();
                 for pid in bj_discord_pids {
                     deliveries.extend(self.remove_player(&pid));
+                }
+                let tavla_count = self.tavla.len();
+                for masa in 0..tavla_count {
+                    let trigger_seat = {
+                        let Some(session) = self.tavla[masa].oturum.as_ref() else {
+                            continue;
+                        };
+                        if session.mac_bitti_mi() {
+                            continue;
+                        }
+                        session
+                            .oyuncu_idleri
+                            .iter()
+                            .enumerate()
+                            .find_map(|(seat, pid)| {
+                                self.players
+                                    .get(pid)?
+                                    .discord_id
+                                    .as_deref()
+                                    .map(|_| seat)
+                            })
+                    };
+                    if let Some(seat) = trigger_seat {
+                        deliveries.extend(self.abort_tavla_table(masa, "ayrildi", seat, true, now));
+                    }
                 }
                 ReconcileOutcome {
                     deliveries,
@@ -1041,6 +1182,40 @@ impl World {
             } else if let Some(d) = self.build_blackjack_single_delivery(None, tx.clone(), now) {
                 deliveries.push(d);
             }
+            // Tavla oturumu devamı ve diğer tavla masalarının izleyici durumu
+            let mut resumed_tavla_masa: Option<usize> = None;
+            if let Some(tmasa) = self.tavla_table_of(&existing_id) {
+                resumed_tavla_masa = Some(tmasa);
+                let mut was_dropped = false;
+                if let Some(session) = self.tavla[tmasa].oturum.as_mut() {
+                    if let Some(seat) = session.seat_of(&existing_id) {
+                        session.kopma_zamani[seat] = None;
+                        if session.dusmus[seat] {
+                            session.dusmus[seat] = false;
+                            was_dropped = true;
+                        }
+                        // Sırası gelen oyuncu döndü: duran süre kalan yerden işlemeye devam eder.
+                        if session.sure_guncelle(now) {
+                            was_dropped = true;
+                        }
+                    }
+                }
+                if was_dropped {
+                    deliveries.extend(self.build_tavla_state_deliveries(tmasa, now));
+                } else if let Some(d) =
+                    self.build_tavla_durum_single(tmasa, Some(&existing_id), tx.clone(), now)
+                {
+                    deliveries.push(d);
+                }
+            }
+            for tmasa in 0..self.tavla.len() {
+                if resumed_tavla_masa == Some(tmasa) {
+                    continue;
+                }
+                if let Some(d) = self.build_tavla_durum_single(tmasa, None, tx.clone(), now) {
+                    deliveries.push(d);
+                }
+            }
             return Some((existing_id, deliveries));
         }
 
@@ -1099,6 +1274,7 @@ impl World {
             salon: None,
             yanci: None,
             blackjack: None,
+            tavla_koltuk: None,
             last_move_at: now,
             last_punch_at: None,
             last_tea_at: None,
@@ -1126,6 +1302,12 @@ impl World {
         if self.blackjack.has_seated_players() || self.blackjack.is_odeme_beklemede() {
             if let Some(bj_delivery) = self.build_blackjack_single_delivery(None, tx.clone(), now) {
                 deliveries.push(bj_delivery);
+            }
+        }
+        for tmasa in 0..self.tavla.len() {
+            if let Some(tavla_delivery) = self.build_tavla_durum_single(tmasa, None, tx.clone(), now)
+            {
+                deliveries.push(tavla_delivery);
             }
         }
         Some((client_id, deliveries))
@@ -1273,7 +1455,7 @@ impl World {
         }
 
         // Oturan oyuncu (veya yancı) da ikram edebilir; oturan oyuncuya (veya yancıya) da ikram edilebilir
-        let (px, pz, p_table, p_bj) = {
+        let (px, pz, p_table, p_bj, p_tavla) = {
             let player = self.players.get(player_id)?;
             if let Some(last) = player.last_tea_at {
                 if now.saturating_duration_since(last) < TEA_COOLDOWN {
@@ -1285,10 +1467,11 @@ impl World {
                 player.z,
                 player.seat.or(player.yanci).map(|(m, _)| m),
                 player.blackjack.is_some(),
+                player.tavla_koltuk.map(|(m, _)| m),
             )
         };
 
-        let (tx, tz, t_table, t_bj) = {
+        let (tx, tz, t_table, t_bj, t_tavla) = {
             let target = self.players.get(hedef_id)?;
             if target.disconnected_at.is_some() {
                 return None;
@@ -1298,6 +1481,7 @@ impl World {
                 target.z,
                 target.seat.or(target.yanci).map(|(m, _)| m),
                 target.blackjack.is_some(),
+                target.tavla_koltuk.map(|(m, _)| m),
             )
         };
 
@@ -1305,10 +1489,11 @@ impl World {
             return None;
         }
 
-        // İkisi aynı okey veya blackjack masasında oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
+        // İkisi aynı okey, blackjack veya tavla masasında oturuyorsa menzil sınırı yok; aksi hâlde TEA_RANGE
         let same_okey_table = matches!((p_table, t_table), (Some(pm), Some(tm)) if pm == tm);
         let same_bj_table = p_bj && t_bj;
-        if !same_okey_table && !same_bj_table {
+        let same_tavla_table = matches!((p_tavla, t_tavla), (Some(pm), Some(tm)) if pm == tm);
+        if !same_okey_table && !same_bj_table && !same_tavla_table {
             let dist = (tx - px).hypot(tz - pz);
             if dist > TEA_RANGE {
                 return None;
@@ -1744,6 +1929,13 @@ impl World {
         if self.release_salon(player_id, now) {
             return self.build_state_deliveries();
         }
+        if self
+            .players
+            .get(player_id)
+            .is_some_and(|p| p.tavla_koltuk.is_some())
+        {
+            return self.handle_tavla_kalk(player_id, now);
+        }
         if let Some((_, yanci_tx)) = self.release_yanci(player_id, now) {
             let mut deliveries = Vec::with_capacity(2 + self.tables.len());
             deliveries.extend(self.build_state_deliveries());
@@ -1860,6 +2052,20 @@ impl World {
             let mut rng = rand::thread_rng();
             bj_changed = self.blackjack.kopma_isaretle(bj_seat, &mut rng, now);
         }
+        let mut tavla_sure_durdu: Option<usize> = None;
+        if let Some(tmasa) = self.tavla_table_of(player_id) {
+            if let Some(session) = self.tavla[tmasa].oturum.as_mut() {
+                if !session.mac_bitti_mi() {
+                    if let Some(seat) = session.seat_of(player_id) {
+                        session.kopma_zamani[seat] = Some(now);
+                        // Sırası gelen oyuncu koptuysa hamle süresi durur (rakibin kopması etkilemez).
+                        if session.sure_guncelle(now) {
+                            tavla_sure_durdu = Some(tmasa);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut deliveries = Vec::new();
         while self
@@ -1879,11 +2085,14 @@ impl World {
         if bj_changed {
             deliveries.extend(self.build_blackjack_state_deliveries(now));
         }
+        if let Some(tmasa) = tavla_sure_durdu {
+            deliveries.extend(self.build_tavla_state_deliveries(tmasa, now));
+        }
         deliveries
     }
 
     pub fn expire_disconnected(&mut self, now: Instant) -> Vec<Delivery> {
-        // Aktif okey/blackjack masasındaki oyuncuların kopma/düşme süresi 15+30 kuralıyla ilgili tick'te yönetilir.
+        // Aktif okey/blackjack/tavla masasındaki oyuncuların kopma/düşme süresi 15+30 kuralıyla ilgili tick'te yönetilir.
         let expired_ids: Vec<String> = self
             .players
             .values()
@@ -1946,6 +2155,37 @@ impl World {
                 }
             }
         }
+        let mut tavla_bozuldu_info: Option<(usize, &'static str)> = None;
+        if let Some((tmasa, tseat)) = removed.tavla_koltuk {
+            if let Some(t) = self.tavla.get_mut(tmasa) {
+                if t.koltuklar
+                    .get(tseat)
+                    .is_some_and(|slot| slot.as_deref() == Some(player_id))
+                {
+                    t.koltuklar[tseat] = None;
+                }
+                if t.oturum
+                    .as_ref()
+                    .is_some_and(|s| s.seat_of(player_id).is_some())
+                {
+                    let was_active = t
+                        .oturum
+                        .as_ref()
+                        .is_some_and(|s| !s.mac_bitti_mi());
+                    t.oturum = None;
+                    tavla_bozuldu_info = Some((tmasa, if was_active { "ayrildi" } else { "dagildi" }));
+                }
+            }
+        }
+        let tavla_bozuldu_delivery = tavla_bozuldu_info.and_then(|(tmasa, neden)| {
+            let msg = TavlaBozulduMsg {
+                t: "tavla_bozuldu",
+                masa: tmasa,
+                neden,
+                oyuncu_adi: &removed.name,
+            };
+            self.make_broadcast(&msg)
+        });
         let now = Instant::now();
         let bj_removed = if removed.blackjack.is_some() || self.blackjack.seat_of(player_id).is_some() {
             let mut rng = rand::thread_rng();
@@ -1988,6 +2228,9 @@ impl World {
         }
         if bj_removed {
             deliveries.extend(self.build_blackjack_state_deliveries(now));
+        }
+        if let Some(d) = tavla_bozuldu_delivery {
+            deliveries.push(d);
         }
         if let Some(ytx) = stood_yanci_tx {
             for other_masa in 0..self.tables.len() {
@@ -2157,7 +2400,7 @@ impl World {
                 }
             }
         }
-        if !self.has_active_okey_game() {
+        if !self.has_active_game() {
             self.discord_not_in_instance_since = None;
         }
 
@@ -3349,6 +3592,7 @@ impl World {
                 || target.conn_id.is_none()
                 || target.seat.is_some()
                 || target.blackjack.is_some()
+                || target.tavla_koltuk.is_some()
             {
                 return Vec::new();
             }
@@ -3524,6 +3768,7 @@ impl World {
                 salon: None,
                 yanci: None,
                 blackjack: None,
+                tavla_koltuk: None,
                 last_move_at: now,
                 last_punch_at: None,
                 last_tea_at: None,
@@ -4594,6 +4839,7 @@ impl World {
                 salon: p.salon,
                 yanci: p.yanci.map(|(masa, koltuk)| SeatRef { masa, koltuk }),
                 blackjack: p.blackjack.map(|koltuk| BlackjackSeatRef { koltuk }),
+                tavla: p.tavla_koltuk.map(|(masa, koltuk)| SeatRef { masa, koltuk }),
                 away: p.disconnected_at.is_some(),
                 bot: p.bot,
                 avatar: p.avatar.clone(),
@@ -4658,6 +4904,754 @@ impl World {
             recipients,
             payload: raw,
         })
+    }
+
+    pub fn make_tavla_error(
+        &self,
+        player_id: &str,
+        kod: &'static str,
+        mesaj: &str,
+    ) -> Option<Delivery> {
+        let player = self.players.get(player_id)?;
+        let tx = player.tx.as_ref()?.clone();
+        let raw = serde_json::to_string(&TavlaHataMsg {
+            t: "tavla_hata",
+            kod,
+            mesaj,
+        })
+        .ok()?;
+        Some(Delivery {
+            recipients: vec![tx],
+            payload: raw,
+        })
+    }
+
+    pub fn handle_tavla_otur(
+        &mut self,
+        player_id: &str,
+        masa: usize,
+        koltuk: usize,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let (seat_def, is_occupied) = {
+            let Some(t) = self.tavla.get(masa) else {
+                return Vec::new();
+            };
+            let Some(&def) = t.koltuk_tanimlari.get(koltuk) else {
+                return Vec::new();
+            };
+            let occ = t.koltuklar.get(koltuk).map_or(true, Option::is_some);
+            (def, occ)
+        };
+
+        if self.is_player_blocked(player_id) {
+            return self
+                .make_tavla_error(player_id, "engelli", ERR_TABLE_BLOCKED)
+                .into_iter()
+                .collect();
+        }
+        if self.is_active_okey_participant(player_id) {
+            return Vec::new();
+        }
+        if is_occupied {
+            return Vec::new();
+        }
+
+        let player_tx = {
+            let Some(player) = self.players.get(player_id) else {
+                return Vec::new();
+            };
+            if player.oturuyor_mu() || player.disconnected_at.is_some() {
+                return Vec::new();
+            }
+            let dist = (seat_def.x - player.x).hypot(seat_def.z - player.z);
+            if dist > SIT_RANGE || crosses_divider(player.x, player.z, seat_def.x, seat_def.z) {
+                return Vec::new();
+            }
+            player.tx.clone()
+        };
+
+        self.tavla[masa].koltuklar[koltuk] = Some(player_id.to_owned());
+        if let Some(player) = self.players.get_mut(player_id) {
+            player.tavla_koltuk = Some((masa, koltuk));
+            player.discord_missing_since = None;
+            player.x = seat_def.x;
+            player.z = seat_def.z;
+            player.ry = seat_def.ry;
+            player.anim = "sit";
+            player.last_move_at = now;
+        }
+
+        let mut deliveries = self.build_state_deliveries();
+        if let Some(tx) = player_tx {
+            if let Some(d) = self.build_tavla_durum_single(masa, Some(player_id), tx, now) {
+                deliveries.push(d);
+            }
+        }
+        deliveries
+    }
+
+    pub fn handle_tavla_kalk(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        let Some((masa, koltuk, player_name)) = self
+            .players
+            .get(player_id)
+            .and_then(|p| p.tavla_koltuk.map(|(m, k)| (m, k, p.name.clone())))
+        else {
+            return Vec::new();
+        };
+        let Some(seat_def) = self
+            .tavla
+            .get(masa)
+            .and_then(|t| t.koltuk_tanimlari.get(koltuk).copied())
+        else {
+            return Vec::new();
+        };
+
+        let cancelled_session: Option<(bool, [String; 2])> = {
+            let t = &mut self.tavla[masa];
+            if t.koltuklar
+                .get(koltuk)
+                .is_some_and(|slot| slot.as_deref() == Some(player_id))
+            {
+                t.koltuklar[koltuk] = None;
+            }
+            t.oturum
+                .take()
+                .map(|s| (!s.mac_bitti_mi(), s.oyuncu_idleri))
+        };
+
+        if let Some(player) = self.players.get_mut(player_id) {
+            player.tavla_koltuk = None;
+            player.discord_missing_since = None;
+            let (sx, sz) = clamp_map(seat_def.stand_x, seat_def.stand_z);
+            player.x = sx;
+            player.z = sz;
+            player.anim = "idle";
+            player.last_move_at = now;
+        }
+
+        let mut deliveries = Vec::with_capacity(3);
+        if let Some((was_active, participant_ids)) = cancelled_session {
+            for pid in &participant_ids {
+                if let Some(p) = self.players.get_mut(pid) {
+                    p.discord_missing_since = None;
+                }
+            }
+            let msg = TavlaBozulduMsg {
+                t: "tavla_bozuldu",
+                masa,
+                neden: if was_active { "ayrildi" } else { "dagildi" },
+                oyuncu_adi: &player_name,
+            };
+            if let Some(d) = self.make_broadcast(&msg) {
+                deliveries.push(d);
+            }
+        }
+        deliveries.extend(self.build_state_deliveries());
+        deliveries
+    }
+
+    pub fn handle_tavla_start(
+        &mut self,
+        player_id: &str,
+        hedef: u8,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some((masa, _)) = self.players.get(player_id).and_then(|p| p.tavla_koltuk) else {
+            return self
+                .make_tavla_error(
+                    player_id,
+                    "oturmuyor",
+                    "Maç başlatmak için tavla masasına oturmalısın.",
+                )
+                .into_iter()
+                .collect();
+        };
+        if masa >= self.tavla.len() {
+            return Vec::new();
+        }
+        if self.tavla[masa]
+            .oturum
+            .as_ref()
+            .is_some_and(|s| !s.mac_bitti_mi())
+        {
+            return self
+                .make_tavla_error(player_id, "mac_devam_ediyor", "Bu masada aktif bir maç var.")
+                .into_iter()
+                .collect();
+        }
+
+        let mut ids_vec = Vec::with_capacity(TAVLA_SEATS_PER_TABLE);
+        let mut names_vec = Vec::with_capacity(TAVLA_SEATS_PER_TABLE);
+        let mut kopma_zamani = [None; 2];
+
+        for (seat_idx, slot) in self.tavla[masa].koltuklar.iter().enumerate() {
+            let Some(pid) = slot.as_ref() else {
+                return self
+                    .make_tavla_error(
+                        player_id,
+                        "eksik_oyuncu",
+                        "Maçı başlatmak için iki koltuk da dolu olmalıdır.",
+                    )
+                    .into_iter()
+                    .collect();
+            };
+            let Some(p) = self.players.get(pid) else {
+                return self
+                    .make_tavla_error(player_id, "oyuncu_yok", "Masadaki oyuncu bulunamadı.")
+                    .into_iter()
+                    .collect();
+            };
+            if p.disconnected_at.is_some() {
+                kopma_zamani[seat_idx] = Some(now);
+            }
+            ids_vec.push(p.id.clone());
+            names_vec.push(p.name.clone());
+        }
+
+        let Ok(oyuncu_idleri): Result<[String; 2], _> = ids_vec.try_into() else {
+            return Vec::new();
+        };
+        let Ok(oyuncu_adlari): Result<[String; 2], _> = names_vec.try_into() else {
+            return Vec::new();
+        };
+
+        let session = match TavlaSession::yeni(
+            hedef,
+            oyuncu_idleri.clone(),
+            oyuncu_adlari,
+            kopma_zamani,
+            now,
+            self.okey_timing.turn_base,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                let (kod, msg) = tavla_hata_kodu_ve_mesaji(&err);
+                return self
+                    .make_tavla_error(player_id, kod, &msg)
+                    .into_iter()
+                    .collect();
+            }
+        };
+
+        for pid in &oyuncu_idleri {
+            if let Some(p) = self.players.get_mut(pid) {
+                p.discord_missing_since = None;
+            }
+        }
+        if !self.has_active_game() {
+            self.discord_not_in_instance_since = None;
+        }
+        self.tavla[masa].oturum = Some(session);
+
+        self.build_tavla_state_deliveries(masa, now)
+    }
+
+    pub fn handle_tavla_zar(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        let mut rng = OsRng;
+        self.handle_tavla_zar_with_rng(player_id, &mut rng, now)
+    }
+
+    pub fn handle_tavla_zar_with_rng<R: Rng + ?Sized>(
+        &mut self,
+        player_id: &str,
+        rng: &mut R,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some((masa, _)) = self.players.get(player_id).and_then(|p| p.tavla_koltuk) else {
+            return self
+                .make_tavla_error(player_id, "oturmuyor", "Zar atmak için tavla masasında oturmalısın.")
+                .into_iter()
+                .collect();
+        };
+        let turn_base = self.okey_timing.turn_base;
+
+        enum ZarOutcome {
+            Err(&'static str, String),
+            StateOnly,
+            ZarAndState(TavlaZarOlayiMsg),
+        }
+
+        let outcome = {
+            let Some(session) = self.tavla.get_mut(masa).and_then(|t| t.oturum.as_mut()) else {
+                return self
+                    .make_tavla_error(player_id, "mac_yok", "Aktif bir tavla maçı yok.")
+                    .into_iter()
+                    .collect();
+            };
+            let Some(renk) = session.renk_of(player_id) else {
+                return self
+                    .make_tavla_error(player_id, "oyuncu_degil", "Bu maçta oturmuyorsun.")
+                    .into_iter()
+                    .collect();
+            };
+
+            if session.acilis.is_some() {
+                match session.acilis_zari_at(renk, rng, now, turn_base) {
+                    Ok(AcilisZarAdimi::Bekliyor { .. }) => ZarOutcome::StateOnly,
+                    Ok(AcilisZarAdimi::Tekrar { zar }) => ZarOutcome::ZarAndState(TavlaZarOlayiMsg {
+                        t: "tavla_zar_olayi",
+                        masa,
+                        zar,
+                        gele: false,
+                        renk: None,
+                    }),
+                    Ok(AcilisZarAdimi::Basladi { baslayan, ilk_zar }) => {
+                        ZarOutcome::ZarAndState(TavlaZarOlayiMsg {
+                            t: "tavla_zar_olayi",
+                            masa,
+                            zar: [ilk_zar.zar.0, ilk_zar.zar.1],
+                            gele: ilk_zar.gele,
+                            renk: Some(baslayan),
+                        })
+                    }
+                    Err(err) => {
+                        let (kod, msg) = tavla_hata_kodu_ve_mesaji(&err);
+                        ZarOutcome::Err(kod, msg)
+                    }
+                }
+            } else {
+                match session.zar_at_oyuncu(renk, rng, now, turn_base) {
+                    Ok(res) => ZarOutcome::ZarAndState(TavlaZarOlayiMsg {
+                        t: "tavla_zar_olayi",
+                        masa,
+                        zar: [res.zar.0, res.zar.1],
+                        gele: res.gele,
+                        renk: Some(renk),
+                    }),
+                    Err(err) => {
+                        let (kod, msg) = tavla_hata_kodu_ve_mesaji(&err);
+                        ZarOutcome::Err(kod, msg)
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            ZarOutcome::Err(kod, msg) => self
+                .make_tavla_error(player_id, kod, &msg)
+                .into_iter()
+                .collect(),
+            ZarOutcome::StateOnly => self.build_tavla_state_deliveries(masa, now),
+            ZarOutcome::ZarAndState(zar_msg) => {
+                let mut deliveries = Vec::with_capacity(4);
+                if let Some(d) = self.make_broadcast(&zar_msg) {
+                    deliveries.push(d);
+                }
+                deliveries.extend(self.build_tavla_state_deliveries(masa, now));
+                deliveries
+            }
+        }
+    }
+
+    pub fn handle_tavla_hamle(
+        &mut self,
+        player_id: &str,
+        hamle: TavlaHamle,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some((masa, _)) = self.players.get(player_id).and_then(|p| p.tavla_koltuk) else {
+            return self
+                .make_tavla_error(player_id, "oturmuyor", "Hamle yapmak için tavla masasında oturmalısın.")
+                .into_iter()
+                .collect();
+        };
+        let turn_base = self.okey_timing.turn_base;
+
+        let apply_res: Result<Option<TavlaBitis>, (&'static str, String)> = {
+            let Some(session) = self.tavla.get_mut(masa).and_then(|t| t.oturum.as_mut()) else {
+                return self
+                    .make_tavla_error(player_id, "mac_yok", "Aktif bir tavla maçı yok.")
+                    .into_iter()
+                    .collect();
+            };
+            let Some(renk) = session.renk_of(player_id) else {
+                return self
+                    .make_tavla_error(player_id, "oyuncu_degil", "Bu maçta oturmuyorsun.")
+                    .into_iter()
+                    .collect();
+            };
+            match session.hamle_uygula(renk, hamle, now, turn_base) {
+                Ok(adim) => Ok(adim.oyun_bitti.filter(|_| adim.yeni_oyun_basladi)),
+                Err(err) => Err(tavla_hata_kodu_ve_mesaji(&err)),
+            }
+        };
+
+        match apply_res {
+            Ok(oyun_bitti) => {
+                let mut deliveries = self.build_tavla_oyun_bitti(masa, oyun_bitti);
+                deliveries.extend(self.build_tavla_state_deliveries(masa, now));
+                deliveries
+            }
+            Err((kod, msg)) => self
+                .make_tavla_error(player_id, kod, &msg)
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    pub fn handle_tavla_hazir(&mut self, player_id: &str, now: Instant) -> Vec<Delivery> {
+        let Some((masa, _)) = self.players.get(player_id).and_then(|p| p.tavla_koltuk) else {
+            return self
+                .make_tavla_error(player_id, "oturmuyor", "Tavla masasında oturmuyorsun.")
+                .into_iter()
+                .collect();
+        };
+
+        enum HazirAction {
+            Err(&'static str, String),
+            Updated,
+            RestartMatch(u8),
+        }
+
+        let action = {
+            let Some(session) = self.tavla.get_mut(masa).and_then(|t| t.oturum.as_mut()) else {
+                return self
+                    .make_tavla_error(player_id, "mac_yok", "Aktif bir tavla maçı yok.")
+                    .into_iter()
+                    .collect();
+            };
+            let Some(seat) = session.seat_of(player_id) else {
+                return self
+                    .make_tavla_error(player_id, "oyuncu_degil", "Bu maçta oturmuyorsun.")
+                    .into_iter()
+                    .collect();
+            };
+            if !session.mac_bitti_mi() {
+                HazirAction::Err("mac_devam_ediyor", "Maç henüz bitmedi.".to_owned())
+            } else {
+                session.hazir[seat] = true;
+                if session.hazir.iter().all(|&h| h) {
+                    HazirAction::RestartMatch(session.mac.hedef_puan())
+                } else {
+                    HazirAction::Updated
+                }
+            }
+        };
+
+        match action {
+            HazirAction::Err(kod, msg) => self
+                .make_tavla_error(player_id, kod, &msg)
+                .into_iter()
+                .collect(),
+            HazirAction::Updated => self.build_tavla_state_deliveries(masa, now),
+            HazirAction::RestartMatch(hedef) => {
+                // Her iki koltuk hâlâ doluysa aynı hedef puanla yeni maç başlat.
+                self.handle_tavla_start(player_id, hedef, now)
+            }
+        }
+    }
+
+    pub fn tick_tavla(&mut self, now: Instant) -> Vec<Delivery> {
+        let mut rng = OsRng;
+        self.tick_tavla_with_rng(&mut rng, now)
+    }
+
+    pub fn tick_tavla_with_rng<R: Rng + ?Sized>(&mut self, rng: &mut R, now: Instant) -> Vec<Delivery> {
+        let mut deliveries = Vec::new();
+        let count = self.tavla.len();
+        for masa in 0..count {
+            deliveries.extend(self.tick_tavla_table(masa, rng, now));
+        }
+        deliveries
+    }
+
+    fn tick_tavla_table<R: Rng + ?Sized>(
+        &mut self,
+        masa: usize,
+        rng: &mut R,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let timing = self.okey_timing;
+        let drop_after = timing.disconnect_drop;
+        let abort_after = timing.disconnect_drop + timing.drop_grace;
+
+        enum TavlaTickAction {
+            None,
+            BroadcastState,
+            Otomatik {
+                zar: Option<TavlaZarOlayiMsg>,
+                oyun_bitti: Option<TavlaBitis>,
+            },
+            Abort {
+                neden: &'static str,
+                seat: usize,
+                remove_player: bool,
+            },
+        }
+
+        let action = {
+            let Some(session) = self.tavla.get_mut(masa).and_then(|t| t.oturum.as_mut()) else {
+                return Vec::new();
+            };
+            if session.mac_bitti_mi() {
+                return Vec::new();
+            }
+
+            // 1) Bağlantı düşme kontrolü (15 sn -> dusmus=true, +30 sn -> tavla_bozuldu ve masa boşalır)
+            let mut abort_seat: Option<(Instant, usize)> = None;
+            let mut dusmus_changed = false;
+            for seat in 0..TAVLA_SEATS_PER_TABLE {
+                let Some(disc_at) = session.kopma_zamani[seat] else {
+                    continue;
+                };
+                let elapsed = now.saturating_duration_since(disc_at);
+                if elapsed >= abort_after {
+                    let replace = match abort_seat {
+                        None => true,
+                        Some((prev_ts, _)) => disc_at < prev_ts,
+                    };
+                    if replace {
+                        abort_seat = Some((disc_at, seat));
+                    }
+                } else if elapsed >= drop_after && !session.dusmus[seat] {
+                    session.dusmus[seat] = true;
+                    dusmus_changed = true;
+                }
+            }
+
+            // 2) Hamle süresi duraklaması (sırası gelen oyuncu kopukken, sırada en çok 45 sn)
+            let sure_degisti = abort_seat.is_none() && session.sure_guncelle(now);
+
+            if let Some((_, seat)) = abort_seat {
+                TavlaTickAction::Abort {
+                    neden: "baglanti",
+                    seat,
+                    remove_player: true,
+                }
+            } else if let Some(timeout_res) =
+                session.zaman_asimi_isle(rng, now, timing.turn_base)
+            {
+                match timeout_res {
+                    TavlaZamanAsimiSonucu::OtomatikOynandi {
+                        zar_olayi,
+                        oyun_bitti,
+                    } => TavlaTickAction::Otomatik {
+                        zar: zar_olayi.map(|(renk, zres)| TavlaZarOlayiMsg {
+                            t: "tavla_zar_olayi",
+                            masa,
+                            zar: [zres.zar.0, zres.zar.1],
+                            gele: zres.gele,
+                            renk: Some(renk),
+                        }),
+                        oyun_bitti,
+                    },
+                    TavlaZamanAsimiSonucu::HukmenKayip { .. } => TavlaTickAction::BroadcastState,
+                }
+            } else if dusmus_changed || sure_degisti {
+                TavlaTickAction::BroadcastState
+            } else {
+                TavlaTickAction::None
+            }
+        };
+
+        match action {
+            TavlaTickAction::None => Vec::new(),
+            TavlaTickAction::BroadcastState => self.build_tavla_state_deliveries(masa, now),
+            TavlaTickAction::Otomatik { zar, oyun_bitti } => {
+                let mut deliveries = Vec::with_capacity(5);
+                if let Some(d) = zar.and_then(|zar_msg| self.make_broadcast(&zar_msg)) {
+                    deliveries.push(d);
+                }
+                deliveries.extend(self.build_tavla_oyun_bitti(masa, oyun_bitti));
+                deliveries.extend(self.build_tavla_state_deliveries(masa, now));
+                deliveries
+            }
+            TavlaTickAction::Abort {
+                neden,
+                seat,
+                remove_player,
+            } => self.abort_tavla_table(masa, neden, seat, remove_player, now),
+        }
+    }
+
+    /// Admin yetkisi: tavla masasındaki maçı bozar ve masayı boşaltır.
+    pub fn handle_admin_tavla_boz(
+        &mut self,
+        admin_id: &str,
+        masa: usize,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        if !self.is_admin(admin_id) || masa >= self.tavla.len() {
+            return Vec::new();
+        }
+        self.abort_tavla_table_inner(masa, "admin", 0, false, Some("Yönetici"), now)
+    }
+
+    fn abort_tavla_table(
+        &mut self,
+        masa: usize,
+        neden: &'static str,
+        trigger_seat: usize,
+        remove_trigger_player: bool,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        self.abort_tavla_table_inner(masa, neden, trigger_seat, remove_trigger_player, None, now)
+    }
+
+    fn abort_tavla_table_inner(
+        &mut self,
+        masa: usize,
+        neden: &'static str,
+        trigger_seat: usize,
+        remove_trigger_player: bool,
+        actor_name_override: Option<&str>,
+        now: Instant,
+    ) -> Vec<Delivery> {
+        let Some(session) = self.tavla[masa].oturum.take() else {
+            return Vec::new();
+        };
+        let seat_idx = trigger_seat.min(TAVLA_SEATS_PER_TABLE - 1);
+        let oyuncu_adi = actor_name_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| session.oyuncu_adlari[seat_idx].clone());
+        let trigger_pid = session.oyuncu_idleri[seat_idx].clone();
+
+        if remove_trigger_player {
+            self.kick_player_socket(&trigger_pid, KICK_ERR_DISCORD_LEFT);
+        }
+
+        let mut deliveries = Vec::new();
+        let bozuldu_msg = TavlaBozulduMsg {
+            t: "tavla_bozuldu",
+            masa,
+            neden,
+            oyuncu_adi: &oyuncu_adi,
+        };
+        if let Some(d) = self.make_broadcast(&bozuldu_msg) {
+            deliveries.push(d);
+        }
+
+        // Masa boşalır: her iki oturan oyuncu kalkış noktasına geçer.
+        let seat_defs = self.tavla[masa].koltuk_tanimlari;
+        for s in 0..TAVLA_SEATS_PER_TABLE {
+            let Some(pid) = self.tavla[masa].koltuklar[s].take() else {
+                continue;
+            };
+            if let Some(player) = self.players.get_mut(&pid) {
+                player.discord_missing_since = None;
+                if player.tavla_koltuk == Some((masa, s)) {
+                    player.tavla_koltuk = None;
+                    let (sx, sz) = clamp_map(seat_defs[s].stand_x, seat_defs[s].stand_z);
+                    player.x = sx;
+                    player.z = sz;
+                    player.anim = "idle";
+                    player.last_move_at = now;
+                }
+            }
+        }
+
+        if remove_trigger_player {
+            deliveries.extend(self.remove_player(&trigger_pid));
+        }
+
+        deliveries.extend(self.build_state_deliveries());
+        deliveries
+    }
+
+    fn build_tavla_durum_payload(
+        &self,
+        masa: usize,
+        session: &TavlaSession,
+        benim_rengim: Option<TavlaRenk>,
+        now: Instant,
+        sunucu_ms: u64,
+    ) -> Option<String> {
+        let oyuncular = [
+            Some(TavlaOyuncuBilgi {
+                id: session.oyuncu_idleri[0].as_str(),
+                ad: session.oyuncu_adlari[0].as_str(),
+            }),
+            Some(TavlaOyuncuBilgi {
+                id: session.oyuncu_idleri[1].as_str(),
+                ad: session.oyuncu_adlari[1].as_str(),
+            }),
+        ];
+        let msg = TavlaDurumMsg {
+            t: "tavla_durum",
+            masa,
+            gorunum: session.gorunum(),
+            acilis: session.acilis,
+            benim_rengim,
+            oyuncular,
+            hazir: session.hazir,
+            dusmus: session.dusmus,
+            sira_bitis_ms: session.sira_bitis_ms(now, sunucu_ms),
+            sure_durdu: session.sure_durdu(),
+            sunucu_ms,
+        };
+        serde_json::to_string(&msg).ok()
+    }
+
+    fn build_tavla_durum_single(
+        &self,
+        masa: usize,
+        player_id: Option<&str>,
+        tx: mpsc::Sender<String>,
+        now: Instant,
+    ) -> Option<Delivery> {
+        let session = self.tavla.get(masa).and_then(|t| t.oturum.as_ref())?;
+        let benim_rengim = player_id.and_then(|pid| session.renk_of(pid));
+        let sunucu_ms = current_unix_ms();
+        let payload = self.build_tavla_durum_payload(masa, session, benim_rengim, now, sunucu_ms)?;
+        Some(Delivery {
+            recipients: vec![tx],
+            payload,
+        })
+    }
+
+    /// Maç sürerken biten oyunun sonucunu yayınlar (yeni diziliş `tavla_durum` ile ardından gelir).
+    fn build_tavla_oyun_bitti(&self, masa: usize, bitis: Option<TavlaBitis>) -> Vec<Delivery> {
+        bitis
+            .and_then(|bitis| {
+                self.make_broadcast(&TavlaOyunBittiMsg {
+                    t: "tavla_oyun_bitti",
+                    masa,
+                    bitis,
+                })
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn build_tavla_state_deliveries(&self, masa: usize, now: Instant) -> Vec<Delivery> {
+        let Some(session) = self.tavla.get(masa).and_then(|t| t.oturum.as_ref()) else {
+            return Vec::new();
+        };
+        let sunucu_ms = current_unix_ms();
+        let mut deliveries = Vec::with_capacity(3);
+        let mut spectator_txs = Vec::new();
+
+        for player in self.players.values() {
+            let Some(tx) = player.tx.as_ref() else {
+                continue;
+            };
+            if let Some(renk) = session.renk_of(&player.id) {
+                if let Some(payload) =
+                    self.build_tavla_durum_payload(masa, session, Some(renk), now, sunucu_ms)
+                {
+                    deliveries.push(Delivery {
+                        recipients: vec![tx.clone()],
+                        payload,
+                    });
+                }
+            } else {
+                spectator_txs.push(tx.clone());
+            }
+        }
+
+        if !spectator_txs.is_empty() {
+            if let Some(payload) =
+                self.build_tavla_durum_payload(masa, session, None, now, sunucu_ms)
+            {
+                deliveries.push(Delivery {
+                    recipients: spectator_txs,
+                    payload,
+                });
+            }
+        }
+
+        deliveries
     }
 
     fn make_broadcast<T: Serialize>(&self, payload: &T) -> Option<Delivery> {
@@ -10454,6 +11448,779 @@ mod tests {
         let _ = out2;
         assert_eq!(world.blackjack.seat_of(&p2), None);
         assert!(!world.players.contains_key(&p2));
+    }
+
+    // --- Tavla sunucu entegrasyon testleri ---
+
+    fn join_and_sit_tavla(
+        world: &mut World,
+        name: &str,
+        masa: usize,
+        koltuk: usize,
+        now: Instant,
+    ) -> (String, mpsc::Receiver<String>, String) {
+        let (tx, rx) = mpsc::channel(64);
+        let (kick_tx, _kick_rx) = oneshot::channel();
+        let cid = world.next_conn_id();
+        let (pid, join_dels) = world
+            .handle_join(cid, Some(name), None, None, None, tx, kick_tx, now)
+            .expect("oyuncu katılımı");
+        let welcome: Value = serde_json::from_str(&join_dels[0].payload).expect("welcome");
+        let resume = welcome["resume"].as_str().expect("resume").to_owned();
+        let seat_def = world.tavla[masa].koltuk_tanimlari[koltuk];
+        place(world, &pid, seat_def.stand_x, seat_def.stand_z);
+        let sit_dels = world.handle_tavla_otur(&pid, masa, koltuk, now);
+        assert!(!sit_dels.is_empty(), "tavla oturma başarısız");
+        dispatch_deliveries(sit_dels);
+        (pid, rx, resume)
+    }
+
+    #[test]
+    fn tavla_kalkis_noktalari_engelsiz() {
+        let world = World::new();
+        assert_eq!(world.tavla.len(), 2);
+        assert_eq!(TAVLA_TABLE_DEFS, [(14.0, 8.0), (18.0, 8.0)]);
+        for t in &world.tavla {
+            for (i, s) in t.koltuk_tanimlari.iter().enumerate() {
+                assert_outside_all_boxes_and_in_bounds(
+                    &world,
+                    s.stand_x,
+                    s.stand_z,
+                    &format!("tavla masa {} koltuk {} kalkış", t.id, i),
+                );
+                let (rx, rz) = resolve_boxes_and_clamp(&world.tables, s.stand_x, s.stand_z);
+                assert!(
+                    (rx - s.stand_x).abs() < 1e-9 && (rz - s.stand_z).abs() < 1e-9,
+                    "tavla masa {} koltuk {} kalkış noktası engelde",
+                    t.id,
+                    i
+                );
+                assert!((s.x - s.stand_x).hypot(s.z - s.stand_z) <= SIT_RANGE);
+            }
+        }
+    }
+
+    #[test]
+    fn tavla_ve_blackjack_ayni_anda_oturulamaz() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (a, mut rxa) = join_plain(&mut world, "OyuncuA", now);
+        let (b, mut rxb) = join_plain(&mut world, "OyuncuB", now);
+        drain_json(&mut rxa);
+        drain_json(&mut rxb);
+
+        // 1) A tavla koltuğuna oturur -> blackjack koltuğuna oturamaz (bj_hata: zaten_oturuyor)
+        let t0_s0 = world.tavla[0].koltuk_tanimlari[0];
+        place(&mut world, &a, t0_s0.stand_x, t0_s0.stand_z);
+        assert!(!world.handle_tavla_otur(&a, 0, 0, now).is_empty());
+        assert_eq!(world.players[&a].tavla_koltuk, Some((0, 0)));
+        assert!(world.players[&a].oturuyor_mu());
+        drain_json(&mut rxa);
+
+        let bj0 = BLACKJACK_SEATS[0];
+        place(&mut world, &a, bj0.stand_x, bj0.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&a, 0, now));
+        assert_eq!(world.players[&a].blackjack, None);
+        assert!(drain_json(&mut rxa)
+            .iter()
+            .any(|m| m["t"] == "bj_hata" && m["kod"] == "zaten_oturuyor"));
+
+        // 2) B blackjack koltuğuna oturur -> tavla koltuğuna oturamaz
+        place(&mut world, &b, bj0.stand_x, bj0.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&b, 0, now));
+        assert_eq!(world.players[&b].blackjack, Some(0));
+        assert!(world.players[&b].oturuyor_mu());
+        drain_json(&mut rxb);
+
+        let t1_s0 = world.tavla[1].koltuk_tanimlari[0];
+        place(&mut world, &b, t1_s0.stand_x, t1_s0.stand_z);
+        assert!(world.handle_tavla_otur(&b, 1, 0, now).is_empty());
+        assert_eq!(world.players[&b].tavla_koltuk, None);
+
+        // 3) Tavladan kalkan A blackjack'e, blackjack'ten kalkan B tavlaya oturabilir
+        dispatch_deliveries(world.handle_tavla_kalk(&a, now));
+        assert_eq!(world.players[&a].tavla_koltuk, None);
+        dispatch_deliveries(world.handle_bj_kalk(&b, now));
+        assert_eq!(world.players[&b].blackjack, None);
+
+        place(&mut world, &a, bj0.stand_x, bj0.stand_z);
+        dispatch_deliveries(world.handle_bj_otur(&a, 0, now));
+        assert_eq!(world.players[&a].blackjack, Some(0));
+
+        place(&mut world, &b, t1_s0.stand_x, t1_s0.stand_z);
+        assert!(!world.handle_tavla_otur(&b, 1, 0, now).is_empty());
+        assert_eq!(world.players[&b].tavla_koltuk, Some((1, 0)));
+    }
+
+    #[test]
+    fn tavla_oturma_dolu_koltuk_ve_okey_cakisma_reddi() {
+        let mut world = World::new();
+        let now = Instant::now();
+        let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, now);
+        let (p2, _rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, now);
+        let (p3, _rx3) = join_plain(&mut world, "Ucuncu", now);
+
+        // State snapshot içinde tavla koltuğu yayınlanmalı
+        let msgs1 = drain_json(&mut rx1);
+        let state_msg = msgs1
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "state")
+            .expect("state");
+        let p1_snap = state_msg["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == p1)
+            .unwrap();
+        assert_eq!(p1_snap["tavla"]["masa"], 0);
+        assert_eq!(p1_snap["tavla"]["koltuk"], 0);
+
+        // Başkası dolu koltuğa oturamaz
+        let s0 = world.tavla[0].koltuk_tanimlari[0];
+        place(&mut world, &p3, s0.stand_x, s0.stand_z);
+        assert!(world.handle_tavla_otur(&p3, 0, 0, now).is_empty());
+
+        // Tavla koltuğundaki oyuncu hareket edemez ve okey/salon/yancı koltuğuna oturamaz
+        let old_x = world.players[&p1].x;
+        world.handle_move(&p1, 0.0, 0.0, 0.0, "walk", now + Duration::from_secs(1));
+        assert_eq!(world.players[&p1].x, old_x);
+        let okey_seat = world.tables[0].seats[0];
+        place(&mut world, &p1, okey_seat.stand_x, okey_seat.stand_z);
+        assert!(world.handle_sit(&p1, 0, 0).is_none());
+        let salon_seat = LOUNGE_SEATS[0];
+        place(&mut world, &p1, salon_seat.stand_x, salon_seat.stand_z);
+        assert!(world.handle_sit_salon(&p1, 0).is_none());
+
+        // Okey koltuğundaki oyuncu tavla koltuğuna oturamaz; önce kalkmalı
+        place(&mut world, &p3, okey_seat.stand_x, okey_seat.stand_z);
+        assert!(world.handle_sit(&p3, 0, 0).is_some());
+        let t1_s0 = world.tavla[1].koltuk_tanimlari[0];
+        place(&mut world, &p3, t1_s0.stand_x, t1_s0.stand_z);
+        assert!(world.handle_tavla_otur(&p3, 1, 0, now).is_empty());
+        // Kalkınca oturabilir
+        dispatch_deliveries(world.handle_stand(&p3, now));
+        place(&mut world, &p3, t1_s0.stand_x, t1_s0.stand_z);
+        assert!(!world.handle_tavla_otur(&p3, 1, 0, now).is_empty());
+        assert_eq!(world.players[&p3].tavla_koltuk, Some((1, 0)));
+        assert_eq!(world.players[&p2].tavla_koltuk, Some((0, 1)));
+    }
+
+    #[test]
+    fn tavla_acilis_iki_tek_zar_sira_kontrolu_ve_izleyici() {
+        use rand::rngs::mock::StepRng;
+
+        let mut world = World::new();
+        let now = Instant::now();
+        let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, now);
+        let (p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, now);
+        let (_spec, mut spec_rx) = join_plain(&mut world, "Izleyici", now);
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+        drain_json(&mut spec_rx);
+
+        // Maçı başlat (hedef 5)
+        dispatch_deliveries(world.handle_tavla_start(&p1, 5, now));
+        let m1 = drain_json(&mut rx1);
+        let m2 = drain_json(&mut rx2);
+        let ms = drain_json(&mut spec_rx);
+        assert_eq!(m1[0]["t"], "tavla_durum");
+        assert_eq!(m1[0]["benim_rengim"], "Beyaz");
+        assert_eq!(m1[0]["acilis"]["beyaz"], Value::Null);
+        assert_eq!(m2[0]["benim_rengim"], "Siyah");
+        assert_eq!(ms[0]["t"], "tavla_durum");
+        assert_eq!(ms[0]["benim_rengim"], Value::Null);
+
+        // Açılışta iki oyuncu tek zar atar -> farklı değerle başlatıcı belirlenir ve iki zar otomatik atılır
+        let mut rng_b = StepRng::new(1, 715_827_883); // 1
+        let mut rng_s = StepRng::new(3_000_000_000, 715_827_883); // 5 -> Siyah başlar
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng_b, now));
+        let after_b = drain_json(&mut rx1);
+        assert_eq!(after_b[0]["acilis"]["beyaz"], 1);
+        assert_eq!(after_b[0]["acilis"]["siyah"], Value::Null);
+        drain_json(&mut rx2);
+        drain_json(&mut spec_rx);
+
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng_s, now));
+        let m1_start = drain_json(&mut rx1);
+        let m2_start = drain_json(&mut rx2);
+        let ms_start = drain_json(&mut spec_rx);
+
+        assert!(m1_start.iter().any(|m| m["t"] == "tavla_zar_olayi" && m["renk"] == "Siyah"));
+        let durum_siyah = m2_start.iter().find(|m| m["t"] == "tavla_durum").expect("durum");
+        assert_eq!(durum_siyah["acilis"], Value::Null);
+        assert_eq!(durum_siyah["gorunum"]["sira"], "Siyah");
+        assert!(durum_siyah["gorunum"]["zarlar"].is_array());
+        assert!(ms_start.iter().any(|m| m["t"] == "tavla_durum" && m["benim_rengim"].is_null()));
+
+        // Sırası olmayanın (Beyaz) hamlesi reddedilir
+        let first_legal = world.tavla[0]
+            .oturum
+            .as_ref()
+            .unwrap()
+            .mac
+            .oyun()
+            .yasal_ilk_hamleler()[0];
+        dispatch_deliveries(world.handle_tavla_hamle(&p1, first_legal, now));
+        let err_msgs = drain_json(&mut rx1);
+        assert_eq!(err_msgs.len(), 1);
+        assert_eq!(err_msgs[0]["t"], "tavla_hata");
+        assert_eq!(err_msgs[0]["kod"], "sira_sende_degil");
+        assert!(drain_json(&mut rx2).is_empty());
+
+        // Sırası olan (Siyah) yasal hamleyi uygular
+        dispatch_deliveries(world.handle_tavla_hamle(&p2, first_legal, now));
+        assert!(drain_json(&mut rx2).iter().any(|m| m["t"] == "tavla_durum"));
+        assert!(drain_json(&mut spec_rx).iter().any(|m| m["t"] == "tavla_durum"));
+
+        // Geçersiz/yasal olmayan hamle tavla_hata döndürür (panik yok)
+        let bad_move = TavlaHamle {
+            kaynak: tavla_kural::Kaynak::Hane(2),
+            hedef: tavla_kural::Hedef::Hane(1),
+            zar: 1,
+        };
+        dispatch_deliveries(world.handle_tavla_hamle(&p2, bad_move, now));
+        let bad_err = drain_json(&mut rx2);
+        assert!(bad_err.iter().any(|m| m["t"] == "tavla_hata"));
+    }
+
+    #[test]
+    fn tavla_zaman_asimi_otomatik_oynama_ikinci_asim_mac_kaybi_ve_hazir() {
+        use rand::rngs::mock::StepRng;
+
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        // Açılışı Beyaz başlatacak biçimde deterministik kur
+        let mut rng_b = StepRng::new(3_000_000_000, 715_827_883);
+        let mut rng_s = StepRng::new(1, 715_827_883);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng_b, t0));
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng_s, t0));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        assert_eq!(
+            world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira(),
+            TavlaRenk::Beyaz
+        );
+
+        // 1. zaman aşımı (45 sn): Beyaz otomatik oynar, sıra Siyah'a geçer
+        let mut tick_rng = StepRng::new(100, 715_827_883);
+        let t1 = t0 + Duration::from_secs(45);
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut tick_rng, t1));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert_eq!(sess.ardisik_asim, [1, 0]);
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Siyah);
+            assert!(!sess.mac_bitti_mi());
+        }
+
+        // Siyah kendi turunu oynar -> sıra Beyaz'a döner
+        let t2 = t1 + Duration::from_secs(2);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut tick_rng, t2));
+        while world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira() == TavlaRenk::Siyah
+            && world.tavla[0].oturum.as_ref().unwrap().mac.oyun().zar().is_some()
+        {
+            let h = world.tavla[0]
+                .oturum
+                .as_ref()
+                .unwrap()
+                .mac
+                .oyun()
+                .yasal_ilk_hamleler()[0];
+            dispatch_deliveries(world.handle_tavla_hamle(&p2, h, t2));
+        }
+        assert_eq!(
+            world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira(),
+            TavlaRenk::Beyaz
+        );
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        // 2. ardışık zaman aşımı (Beyaz): Beyaz maçı kaybeder, Siyah kazanır
+        let t3 = t2 + Duration::from_secs(46);
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut tick_rng, t3));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert!(sess.mac_bitti_mi());
+            assert_eq!(sess.mac_kazanani(), Some(TavlaRenk::Siyah));
+        }
+        let end_msgs = drain_json(&mut rx1);
+        assert!(end_msgs
+            .iter()
+            .any(|m| m["t"] == "tavla_durum" && m["gorunum"]["mac_kazanani"] == "Siyah"));
+
+        // Maç sonu + iki oyuncu hazır -> yeni maç başlar (açılış durumuna döner)
+        dispatch_deliveries(world.handle_tavla_hazir(&p1, t3 + Duration::from_secs(1)));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().hazir, [true, false]);
+        dispatch_deliveries(world.handle_tavla_hazir(&p2, t3 + Duration::from_secs(2)));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert!(!sess.mac_bitti_mi());
+            assert!(sess.acilis.is_some());
+            assert_eq!(sess.hazir, [false, false]);
+            assert_eq!(sess.mac.hedef_puan(), 3);
+        }
+    }
+
+    #[test]
+    fn tavla_zar_atip_bekleyen_oyuncu_ikinci_dolumda_kaybeder() {
+        use rand::rngs::mock::StepRng;
+
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        let mut rng_b = StepRng::new(3_000_000_000, 715_827_883);
+        let mut rng_s = StepRng::new(1, 715_827_883);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng_b, t0));
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng_s, t0));
+        assert_eq!(
+            world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira(),
+            TavlaRenk::Beyaz
+        );
+
+        // 1. dolum: sunucu Beyaz'ın zarlarını oynar
+        let mut rng = StepRng::new(100, 715_827_883);
+        let t1 = t0 + Duration::from_secs(45);
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, t1));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [1, 0]);
+
+        // Siyah sırasını kendi bitirir
+        let t2 = t1 + Duration::from_secs(2);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng, t2));
+        while world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira() == TavlaRenk::Siyah
+            && world.tavla[0].oturum.as_ref().unwrap().mac.oyun().zar().is_some()
+        {
+            let h = world.tavla[0].oturum.as_ref().unwrap().mac.oyun().yasal_ilk_hamleler()[0];
+            dispatch_deliveries(world.handle_tavla_hamle(&p2, h, t2));
+        }
+
+        // Beyaz zar atar (sayaç sıfırlanmaz) ve bekler
+        let t3 = t2 + Duration::from_secs(1);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng, t3));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+            assert!(sess.mac.oyun().zar().is_some());
+            assert_eq!(sess.ardisik_asim, [1, 0]);
+        }
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        // Süre Siyah'ın sırası geçtiği t2'de başladı; zar atmak süreyi uzatmaz.
+        // Dolmadan bir şey olmaz; dolunca Beyaz maçı kaybeder.
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, t2 + Duration::from_secs(44)));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().mac_bitti_mi());
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, t2 + Duration::from_secs(45)));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.mac_kazanani(), Some(TavlaRenk::Siyah));
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_durum" && m["gorunum"]["mac_kazanani"] == "Siyah"));
+    }
+
+    #[test]
+    fn tavla_mac_icinde_biten_oyunun_sonucu_yayinlanir() {
+        use tavla_kural::{Ayarlar, Hedef, Kaynak, Mac, Oyun, Tahta, Zar};
+
+        // Beyaz tek pulunu 1'den toplayacak, Siyah hiç toplamamış -> mars (2 puan), 5 puanlık maç sürer
+        let kur = |world: &mut World, zarli: bool| {
+            let mut haneler = [0i8; 24];
+            haneler[0] = 1;
+            haneler[12] = -15;
+            let tahta = Tahta {
+                haneler,
+                bar: [0, 0],
+                toplanan: [14, 0],
+            };
+            let mut oyun = Oyun::kurulumdan(tahta, TavlaRenk::Beyaz, Ayarlar::default()).unwrap();
+            if zarli {
+                oyun.zar_ver(Zar(3, 2)).unwrap();
+            }
+            let sess = world.tavla[0].oturum.as_mut().unwrap();
+            sess.acilis = None;
+            sess.mac = Mac::kurulumdan(5, oyun).unwrap();
+        };
+
+        // zarli=true: elle hamle; zarli=false: süre aşımında otomatik oynama
+        for zarli in [true, false] {
+            let mut world = World::new();
+            let t0 = Instant::now();
+            let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+            let (_p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+            dispatch_deliveries(world.handle_tavla_start(&p1, 5, t0));
+            kur(&mut world, zarli);
+            drain_json(&mut rx1);
+            drain_json(&mut rx2);
+
+            if zarli {
+                let h = TavlaHamle {
+                    kaynak: Kaynak::Hane(1),
+                    hedef: Hedef::Topla,
+                    zar: 3,
+                };
+                dispatch_deliveries(world.handle_tavla_hamle(&p1, h, t0));
+            } else {
+                dispatch_deliveries(world.tick_tavla(t0 + Duration::from_secs(45)));
+            }
+
+            for rx in [&mut rx1, &mut rx2] {
+                let msgs = drain_json(rx);
+                let i_bitti = msgs
+                    .iter()
+                    .position(|m| m["t"] == "tavla_oyun_bitti")
+                    .expect("oyun sonucu yayınlanmalı");
+                assert_eq!(msgs[i_bitti]["masa"], 0);
+                assert_eq!(msgs[i_bitti]["bitis"]["kazanan"], "Beyaz");
+                assert_eq!(msgs[i_bitti]["bitis"]["puan"], 2);
+                let i_durum = msgs.iter().position(|m| m["t"] == "tavla_durum").unwrap();
+                assert!(i_bitti < i_durum);
+                assert_eq!(msgs[i_durum]["gorunum"]["mac_puani"][0], 2);
+                assert_eq!(msgs[i_durum]["gorunum"]["bitis"], serde_json::Value::Null);
+            }
+            assert_eq!(world.tavla[0].oturum.as_ref().unwrap().mac.oyun_no(), 2);
+        }
+    }
+
+    #[test]
+    fn tavla_kopma_donme_ve_sure_dolunca_bozulma() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, _rx1, resume1) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (_p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 5, t0));
+        drain_json(&mut rx2);
+
+        // Kopma -> 16 sn sonra dusmus[0] = true
+        let cid1 = world.players[&p1].conn_id.unwrap();
+        dispatch_deliveries(world.mark_disconnected(&p1, cid1, t0));
+        dispatch_deliveries(world.tick_tavla(t0 + Duration::from_secs(16)));
+        assert!(world.tavla[0].oturum.as_ref().unwrap().dusmus[0]);
+
+        // 30 sn dolmadan (t0 + 25 sn) geri dönerse aynı koltukla devam eder
+        let (tx_re, mut rx_re) = mpsc::channel(64);
+        let (kick_re, _krx) = oneshot::channel();
+        let cid_re = world.next_conn_id();
+        let (pid_re, dels_re) = world
+            .handle_join(
+                cid_re,
+                Some("Beyaz"),
+                Some(&resume1),
+                None,
+                None,
+                tx_re,
+                kick_re,
+                t0 + Duration::from_secs(25),
+            )
+            .expect("dönüş başarılı");
+        assert_eq!(pid_re, p1);
+        dispatch_deliveries(dels_re);
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().dusmus[0]);
+        assert!(world.tavla[0].oturum.as_ref().unwrap().kopma_zamani[0].is_none());
+        assert!(drain_json(&mut rx_re).iter().any(|m| m["t"] == "tavla_durum"));
+
+        // Tekrar kopsun ve 15+30 = 45 sn dolsun -> tavla_bozuldu ve masa boşalır
+        let t_disc = t0 + Duration::from_secs(30);
+        dispatch_deliveries(world.mark_disconnected(&p1, cid_re, t_disc));
+        drain_json(&mut rx2);
+        dispatch_deliveries(world.tick_tavla(t_disc + Duration::from_secs(46)));
+        assert!(world.tavla[0].oturum.is_none());
+        assert!(world.tavla[0].koltuklar.iter().all(Option::is_none));
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_bozuldu" && m["neden"] == "baglanti"));
+    }
+
+    /// Açılışı Beyaz kazanacak biçimde kurar; Beyaz'ın sırası t0'da başlar (bitiş t0 + 45 sn).
+    fn tavla_beyaz_sirada(
+        world: &mut World,
+        t0: Instant,
+    ) -> (String, String, mpsc::Receiver<String>, String, mpsc::Receiver<String>) {
+        use rand::rngs::mock::StepRng;
+        let (p1, mut rx1, resume1) = join_and_sit_tavla(world, "Beyaz", 0, 0, t0);
+        let (p2, mut rx2, _) = join_and_sit_tavla(world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        let mut rng_b = StepRng::new(3_000_000_000, 715_827_883);
+        let mut rng_s = StepRng::new(1, 715_827_883);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p1, &mut rng_b, t0));
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng_s, t0));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert!(sess.acilis.is_none());
+        assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+        assert_eq!(sess.sira_bitis, Some(t0 + Duration::from_secs(45)));
+        (p1, resume1, rx1, p2, rx2)
+    }
+
+    fn tavla_kop(world: &mut World, pid: &str, now: Instant) {
+        let cid = world.players[pid].conn_id.unwrap();
+        dispatch_deliveries(world.mark_disconnected(pid, cid, now));
+    }
+
+    fn tavla_don(world: &mut World, name: &str, resume: &str, now: Instant) -> mpsc::Receiver<String> {
+        let (tx, rx) = mpsc::channel(256);
+        let (kick, _krx) = oneshot::channel();
+        let cid = world.next_conn_id();
+        let (_, dels) = world
+            .handle_join(cid, Some(name), Some(resume), None, None, tx, kick, now)
+            .expect("dönüş başarılı");
+        dispatch_deliveries(dels);
+        rx
+    }
+
+    fn tavla_tick(world: &mut World, now: Instant) {
+        use rand::rngs::mock::StepRng;
+        let mut rng = StepRng::new(100, 715_827_883);
+        dispatch_deliveries(world.tick_tavla_with_rng(&mut rng, now));
+    }
+
+    #[test]
+    fn tavla_sirasi_gelen_kopunca_sure_durur_ve_45_snde_oyun_bozulur() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, _resume, _rx1, _p2, mut rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        tavla_kop(&mut world, &p1, s(10));
+        let msgs = drain_json(&mut rx2);
+        let durum = msgs
+            .iter()
+            .rev()
+            .find(|m| m["t"] == "tavla_durum")
+            .expect("kopmada süre durumu yayınlanır");
+        assert_eq!(durum["sure_durdu"], true);
+        let kalan = durum["sira_bitis_ms"].as_u64().unwrap() - durum["sunucu_ms"].as_u64().unwrap();
+        assert!((34_000..=35_000).contains(&kalan), "kalan {kalan}");
+
+        // Asıl bitiş (t0+45) geçse de süre dolmaz, sıra Beyaz'da kalır
+        for sec in [26, 44, 46, 54] {
+            tavla_tick(&mut world, s(sec));
+            let sess = world.tavla[0].oturum.as_ref().expect("oturum sürüyor");
+            assert_eq!(sess.ardisik_asim, [0, 0], "t0+{sec}");
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+            assert!(sess.sure_durdu());
+        }
+        // Kopmadan 45 sn sonra: süre kaybı değil, "oyun bozuldu"
+        drain_json(&mut rx2);
+        tavla_tick(&mut world, s(55));
+        assert!(world.tavla[0].oturum.is_none());
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_bozuldu" && m["neden"] == "baglanti"));
+    }
+
+    #[test]
+    fn tavla_donunce_kalan_sure_korunur() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, resume1, _rx1, _p2, mut rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        tavla_kop(&mut world, &p1, s(10));
+        tavla_tick(&mut world, s(20));
+        drain_json(&mut rx2);
+        // 20 sn kopuk kaldı; 35 sn kalmıştı, dönünce yine 35 sn
+        let _rx = tavla_don(&mut world, "Beyaz", &resume1, s(30));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert!(!sess.sure_durdu());
+            assert_eq!(sess.etkin_sira_bitis(s(30)), Some(s(65)));
+            assert_eq!(sess.sira_duraklama, Duration::from_secs(20));
+        }
+        let durum = drain_json(&mut rx2)
+            .into_iter()
+            .rev()
+            .find(|m| m["t"] == "tavla_durum")
+            .expect("dönüşte süre yayınlanır");
+        assert_eq!(durum["sure_durdu"], false);
+        let kalan = durum["sira_bitis_ms"].as_u64().unwrap() - durum["sunucu_ms"].as_u64().unwrap();
+        assert!((34_000..=35_000).contains(&kalan), "kalan {kalan}");
+
+        tavla_tick(&mut world, s(64));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [0, 0]);
+        tavla_tick(&mut world, s(65));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.ardisik_asim, [1, 0], "kalan süre bitince normal süre dolumu");
+    }
+
+    #[test]
+    fn tavla_rakip_kopmasi_sureyi_durdurmaz() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (_p1, _resume, _rx1, p2, _rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        tavla_kop(&mut world, &p2, s(5));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        tavla_tick(&mut world, s(44));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [0, 0]);
+        tavla_tick(&mut world, s(45));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.ardisik_asim, [1, 0], "Beyaz'ın süresi rakip kopukken de işler");
+        // Sıra kopuk Siyah'a geçince onun süresi durur (taze hak)
+        assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Siyah);
+        assert!(sess.sure_durdu());
+        assert_eq!(sess.sira_duraklama, Duration::ZERO);
+    }
+
+    #[test]
+    fn tavla_tekrarli_kopmada_duraklama_siniri_45_sn() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, resume1, _rx1, _p2, mut rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        // 1. kopma: 30 sn duraklama
+        tavla_kop(&mut world, &p1, s(5));
+        let _r1 = tavla_don(&mut world, "Beyaz", &resume1, s(35));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().sira_duraklama, Duration::from_secs(30));
+        // 2. kopma: yalnız 15 sn hak kaldı; t0+55'te hak biter, süre kopukken işlemeye başlar
+        tavla_kop(&mut world, &p1, s(40));
+        tavla_tick(&mut world, s(50));
+        assert!(world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        drain_json(&mut rx2);
+        tavla_tick(&mut world, s(55));
+        let durum = drain_json(&mut rx2)
+            .into_iter()
+            .rev()
+            .find(|m| m["t"] == "tavla_durum")
+            .expect("hak bitince süre yeniden yayınlanır");
+        assert_eq!(durum["sure_durdu"], false);
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert!(!sess.sure_durdu(), "hak bitince süre kopukken de işler");
+            assert_eq!(sess.sira_duraklama, Duration::from_secs(45));
+            assert_eq!(sess.sira_bitis, Some(s(90)));
+        }
+        let _r2 = tavla_don(&mut world, "Beyaz", &resume1, s(60));
+        // 3. kopma: artık durmaz
+        tavla_kop(&mut world, &p1, s(75));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        tavla_tick(&mut world, s(89));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().ardisik_asim, [0, 0]);
+        tavla_tick(&mut world, s(90));
+        let sess = world.tavla[0].oturum.as_ref().expect("bağlantı penceresi dolmadı, oyun sürer");
+        assert_eq!(sess.ardisik_asim, [1, 0], "kopukken süre doldu: normal süre dolumu");
+    }
+
+    #[test]
+    fn tavla_sira_degisince_duraklama_hakki_yenilenir() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, resume1, _rx1, p2, _rx2) = tavla_beyaz_sirada(&mut world, t0);
+        let s = |sec: u64| t0 + Duration::from_secs(sec);
+
+        // Beyaz bu sıradaki 45 sn hakkının tamamını kullanır
+        tavla_kop(&mut world, &p1, s(1));
+        let _r1 = tavla_don(&mut world, "Beyaz", &resume1, s(41));
+        tavla_kop(&mut world, &p1, s(42));
+        tavla_tick(&mut world, s(47));
+        let _r2 = tavla_don(&mut world, "Beyaz", &resume1, s(48));
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().sira_bitis, Some(s(90)));
+        // Süre dolar, sıra Siyah'a geçer
+        tavla_tick(&mut world, s(90));
+        {
+            let sess = world.tavla[0].oturum.as_ref().unwrap();
+            assert_eq!(sess.ardisik_asim, [1, 0]);
+            assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Siyah);
+            assert_eq!(sess.sira_duraklama, Duration::ZERO);
+        }
+        // Siyah oynar, sıra Beyaz'a döner
+        use rand::rngs::mock::StepRng;
+        let mut rng = StepRng::new(7, 715_827_883);
+        let t2 = s(91);
+        dispatch_deliveries(world.handle_tavla_zar_with_rng(&p2, &mut rng, t2));
+        while world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira() == TavlaRenk::Siyah
+            && world.tavla[0].oturum.as_ref().unwrap().mac.oyun().zar().is_some()
+        {
+            let h = world.tavla[0].oturum.as_ref().unwrap().mac.oyun().yasal_ilk_hamleler()[0];
+            dispatch_deliveries(world.handle_tavla_hamle(&p2, h, t2));
+        }
+        assert_eq!(world.tavla[0].oturum.as_ref().unwrap().mac.oyun().sira(), TavlaRenk::Beyaz);
+        // Yeni sırada Beyaz'ın hakkı yenilendi: kopunca süre yine durur
+        tavla_kop(&mut world, &p1, s(92));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert!(sess.sure_durdu());
+        assert_eq!(sess.sira_duraklama, Duration::ZERO);
+        tavla_tick(&mut world, s(136));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert_eq!(sess.ardisik_asim, [1, 0], "durmuş süre dolmaz");
+        assert_eq!(sess.mac.oyun().sira(), TavlaRenk::Beyaz);
+    }
+
+    #[test]
+    fn tavla_acilis_zarinda_sure_durmaz() {
+        let mut world = World::new();
+        let t0 = Instant::now();
+        let (p1, _rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (_p2, _rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 3, t0));
+        tavla_kop(&mut world, &p1, t0 + Duration::from_secs(1));
+        assert!(!world.tavla[0].oturum.as_ref().unwrap().sure_durdu());
+        // Açılış süresi dolunca sunucu açılışı tamamlar (ceza yok)
+        tavla_tick(&mut world, t0 + Duration::from_secs(45));
+        let sess = world.tavla[0].oturum.as_ref().unwrap();
+        assert!(sess.acilis.is_none());
+        assert_eq!(sess.ardisik_asim, [0, 0]);
+        // Başlatıcı kopuk Beyaz'sa onun sırasında süre durur
+        assert_eq!(sess.sure_durdu(), sess.mac.oyun().sira() == TavlaRenk::Beyaz);
+    }
+
+    #[test]
+    fn tavla_kalkinca_mac_bozulur_ve_admin_tavla_boz() {
+        let t0 = Instant::now();
+        let admin_did = "900000000000000001";
+        let mut world = World::with_timing_and_admins(
+            OkeyTiming::default(),
+            parse_admin_discord_ids(admin_did),
+        );
+        let (admin_pid, _admin_rx, _ka) = join_discord(&mut world, "Yonetici", admin_did, t0);
+        let (p1, mut rx1, _) = join_and_sit_tavla(&mut world, "Beyaz", 0, 0, t0);
+        let (p2, mut rx2, _) = join_and_sit_tavla(&mut world, "Siyah", 0, 1, t0);
+        dispatch_deliveries(world.handle_tavla_start(&p1, 5, t0));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        // Tavla koltuğundan kalkınca maç bozulur ve rakibe bildirilir
+        dispatch_deliveries(world.handle_tavla_kalk(&p1, t0 + Duration::from_secs(1)));
+        assert!(world.tavla[0].oturum.is_none());
+        assert!(world.tavla[0].koltuklar[0].is_none());
+        assert_eq!(world.players[&p1].tavla_koltuk, None);
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_bozuldu" && m["neden"] == "ayrildi"));
+
+        // Tekrar oturup maç başlat -> admin olmayan bozamaz, admin bozabilir
+        let s0 = world.tavla[0].koltuk_tanimlari[0];
+        place(&mut world, &p1, s0.stand_x, s0.stand_z);
+        dispatch_deliveries(world.handle_tavla_otur(&p1, 0, 0, t0 + Duration::from_secs(2)));
+        dispatch_deliveries(world.handle_tavla_start(&p1, 5, t0 + Duration::from_secs(2)));
+        drain_json(&mut rx1);
+        drain_json(&mut rx2);
+
+        assert!(world
+            .handle_admin_tavla_boz(&p1, 0, t0 + Duration::from_secs(3))
+            .is_empty());
+        assert!(world.tavla[0].oturum.is_some());
+
+        dispatch_deliveries(world.handle_admin_tavla_boz(
+            &admin_pid,
+            0,
+            t0 + Duration::from_secs(3),
+        ));
+        assert!(world.tavla[0].oturum.is_none());
+        assert!(world.tavla[0].koltuklar.iter().all(Option::is_none));
+        assert_eq!(world.players[&p1].tavla_koltuk, None);
+        assert_eq!(world.players[&p2].tavla_koltuk, None);
+        assert!(drain_json(&mut rx2)
+            .iter()
+            .any(|m| m["t"] == "tavla_bozuldu" && m["neden"] == "admin"));
     }
 
     #[test]

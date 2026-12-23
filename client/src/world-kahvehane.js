@@ -12,6 +12,7 @@ import {
   PLANTER_SPOTS,
   SEMAVER_COUNTER,
   SIDE_TABLES,
+  STATION_ACTIVE,
   TV_SOFAS,
   TV_SPOT,
   TV_TABLE,
@@ -523,11 +524,14 @@ export function buildKahvehane(ctx) {
   B.cyl('metal', 0.16, 0.16, 0.02, 12, 0.3, 0.46, 0, C.brass);
   B.pop();
 
-  // --- 6) Güneydoğu tavla masaları (SIDE_TABLES) + hasır tabureler + "YAKINDA" örtüsü ---
+  // --- 6) Güneydoğu tavla masaları (SIDE_TABLES) + hasır tabureler (+ pasifse "YAKINDA" örtüsü) ---
   for (const st of SIDE_TABLES) {
     B.cyl('gloss', st.r, st.r, 0.08, 12, st.x, 0.72, st.z, C.woodMed);
     B.cyl('matte', 0.08, 0.14, 0.68, 8, st.x, 0.34, st.z, C.woodDeep);
-    B.box('matte', 0.5, 0.05, 0.36, st.x, 0.785, st.z, C.woodRed);
+    // Aktif tavla tahtası tavla-board3d.js tarafından main.js'te masa üstüne (y=0.76) yerleştirilir.
+    if (!STATION_ACTIVE.tavla) {
+      B.box('matte', 0.5, 0.05, 0.36, st.x, 0.785, st.z, C.woodRed);
+    }
     for (const [dx, dz] of [
       [-1.05, 0],
       [1.05, 0],

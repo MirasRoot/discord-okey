@@ -2,6 +2,10 @@ use blackjack_kural::{Hamle as BjHamle, KOLTUK_SAYISI as BJ_KOLTUK_SAYISI};
 use okey_kural::{Hamle, TasId};
 use serde::Serialize;
 use serde_json::Value;
+use tavla_kural::{
+    Hamle as TavlaHamle, Hedef as TavlaHedef, Kaynak as TavlaKaynak, GECERLI_HEDEF_PUANLAR,
+    VARSAYILAN_HEDEF_PUAN,
+};
 
 /// Desteklenen ikram türleri (oyundan bağımsız; ileride yeni türler eklenebilir)
 pub const IKRAM_TURLERI: [&str; 1] = ["cay"];
@@ -163,6 +167,31 @@ pub enum ClientMsg {
     AdminBjKaldir {
         oyuncu: String,
     },
+    /// Tavla masası koltuğuna oturma (`{ t: "tavla_otur", masa, koltuk }`)
+    TavlaOtur {
+        masa: usize,
+        koltuk: usize,
+    },
+    /// Tavla koltuğundan kalkma (`{ t: "tavla_kalk" }`)
+    TavlaKalk,
+    /// Tavla maçı başlatma (`{ t: "tavla_start", hedef: 3 | 5 | 7 }`)
+    TavlaStart {
+        hedef: u8,
+    },
+    /// Tavla zar atışı (açılış tek zar veya tur zarı) (`{ t: "tavla_zar" }`)
+    TavlaZar,
+    /// Tavla tek pul hamlesi (`{ t: "tavla_hamle", hamle }`)
+    TavlaHamle {
+        hamle: TavlaHamle,
+    },
+    /// Biçimi veya sınırları geçersiz tavla hamlesi (`tavla_hata` ile yanıtlanır)
+    TavlaHamleInvalid,
+    /// Maç sonu yeni maç için hazır bildirimi (`{ t: "tavla_hazir" }`)
+    TavlaHazir,
+    /// Admin: tavla masasındaki maçı bozma (`{ t: "admin_tavla_boz", masa }`)
+    AdminTavlaBoz {
+        masa: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -229,6 +258,9 @@ pub struct PlayerSnapshot {
     /// Blackjack masasında oturduğu koltuk (`{ koltuk }`); oturmuyorsa gönderilmez
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blackjack: Option<BlackjackSeatRef>,
+    /// Tavla masasında oturduğu masa ve koltuk (0 = Beyaz, 1 = Siyah)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tavla: Option<SeatRef>,
     #[serde(skip_serializing_if = "is_false")]
     pub away: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -547,6 +579,40 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             let oyuncu = parse_player_id(obj.get("oyuncu")?)?;
             Some(ClientMsg::AdminBjKaldir { oyuncu })
         }
+        "tavla_otur" => {
+            let masa = parse_index(obj.get("masa")?, crate::world::TAVLA_TABLE_COUNT)?;
+            let koltuk = parse_index(obj.get("koltuk")?, crate::tavla::TAVLA_SEATS_PER_TABLE)?;
+            Some(ClientMsg::TavlaOtur { masa, koltuk })
+        }
+        "tavla_kalk" => Some(ClientMsg::TavlaKalk),
+        "tavla_start" => {
+            let hedef = match obj.get("hedef") {
+                None | Some(Value::Null) => VARSAYILAN_HEDEF_PUAN,
+                Some(v) => {
+                    let h = parse_index(v, 8)? as u8;
+                    if !GECERLI_HEDEF_PUANLAR.contains(&h) {
+                        return None;
+                    }
+                    h
+                }
+            };
+            Some(ClientMsg::TavlaStart { hedef })
+        }
+        "tavla_zar" => Some(ClientMsg::TavlaZar),
+        "tavla_hamle" => {
+            let Some(hamle_val) = obj.get("hamle") else {
+                return Some(ClientMsg::TavlaHamleInvalid);
+            };
+            match parse_tavla_hamle(hamle_val) {
+                Some(hamle) => Some(ClientMsg::TavlaHamle { hamle }),
+                None => Some(ClientMsg::TavlaHamleInvalid),
+            }
+        }
+        "tavla_hazir" => Some(ClientMsg::TavlaHazir),
+        "admin_tavla_boz" => {
+            let masa = parse_index(obj.get("masa")?, crate::world::TAVLA_TABLE_COUNT)?;
+            Some(ClientMsg::AdminTavlaBoz { masa })
+        }
         // Bilinmeyen mesaj türleri sessizce yok sayılır
         _ => None,
     }
@@ -568,6 +634,39 @@ fn parse_u64(val: &Value) -> Option<u64> {
         }
     }
     None
+}
+
+/// `[min, max]` aralığında kesin tam sayı doğrulaması.
+fn parse_range_u8(val: &Value, min: u8, max: u8) -> Option<u8> {
+    let idx = parse_index(val, (max as usize) + 1)?;
+    let v = u8::try_from(idx).ok()?;
+    (v >= min && v <= max).then_some(v)
+}
+
+/// Tavla hamlesini katı biçimde doğrular: yalnız bilinen alanlar, hane 1..=24, zar 1..=6.
+fn parse_tavla_hamle(val: &Value) -> Option<TavlaHamle> {
+    let map = val.as_object()?;
+    if map.len() != 3 {
+        return None;
+    }
+    let kaynak = match map.get("kaynak")? {
+        Value::String(s) if s == "Bar" => TavlaKaynak::Bar,
+        Value::Object(kobj) if kobj.len() == 1 => {
+            let p = parse_range_u8(kobj.get("Hane")?, 1, 24)?;
+            TavlaKaynak::Hane(p)
+        }
+        _ => return None,
+    };
+    let hedef = match map.get("hedef")? {
+        Value::String(s) if s == "Topla" => TavlaHedef::Topla,
+        Value::Object(hobj) if hobj.len() == 1 => {
+            let p = parse_range_u8(hobj.get("Hane")?, 1, 24)?;
+            TavlaHedef::Hane(p)
+        }
+        _ => return None,
+    };
+    let zar = parse_range_u8(map.get("zar")?, 1, 6)?;
+    Some(TavlaHamle { kaynak, hedef, zar })
 }
 
 /// Negatif olmayan 32-bit tam sayı doğrulaması (ping kimliği vb.)
@@ -1039,6 +1138,7 @@ mod tests {
             salon: None,
             yanci: None,
             blackjack: None,
+            tavla: None,
             away: false,
             bot: false,
             avatar: None,
@@ -1047,6 +1147,7 @@ mod tests {
         };
         let normal_json = serde_json::to_value(&normal_snap).expect("normal snapshot JSON");
         assert!(normal_json.get("bot").is_none());
+        assert!(normal_json.get("tavla").is_none());
 
         let bot_snap = PlayerSnapshot {
             bot: true,
@@ -1152,6 +1253,7 @@ mod tests {
             salon: None,
             yanci: None,
             blackjack: Some(BlackjackSeatRef { koltuk: 2 }),
+            tavla: None,
             away: false,
             bot: false,
             avatar: None,
@@ -1160,5 +1262,132 @@ mod tests {
         };
         let bj_json = serde_json::to_value(&bj_snap).expect("bj snapshot JSON");
         assert_eq!(bj_json["blackjack"], serde_json::json!({ "koltuk": 2 }));
+    }
+
+    #[test]
+    fn tavla_mesajlari_ayristirilir_ve_gecersiz_girdiler_reddedilir() {
+        // tavla_otur
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_otur","masa":0,"koltuk":1}"#, 4, 2),
+            Some(ClientMsg::TavlaOtur { masa: 0, koltuk: 1 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_otur","masa":1,"koltuk":0}"#, 4, 2),
+            Some(ClientMsg::TavlaOtur { masa: 1, koltuk: 0 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"tavla_otur","masa":2,"koltuk":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tavla_otur","masa":0,"koltuk":2}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tavla_otur","masa":-1,"koltuk":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tavla_otur","koltuk":0}"#, 4, 2).is_none());
+
+        // tavla_kalk, tavla_zar, tavla_hazir
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_kalk"}"#, 4, 2),
+            Some(ClientMsg::TavlaKalk)
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_zar"}"#, 4, 2),
+            Some(ClientMsg::TavlaZar)
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_hazir"}"#, 4, 2),
+            Some(ClientMsg::TavlaHazir)
+        ));
+
+        // tavla_start
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_start"}"#, 4, 2),
+            Some(ClientMsg::TavlaStart { hedef: 5 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_start","hedef":3}"#, 4, 2),
+            Some(ClientMsg::TavlaStart { hedef: 3 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"tavla_start","hedef":7}"#, 4, 2),
+            Some(ClientMsg::TavlaStart { hedef: 7 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"tavla_start","hedef":4}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tavla_start","hedef":0}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"tavla_start","hedef":"5"}"#, 4, 2).is_none());
+
+        // tavla_hamle: normal, bar, topla
+        assert!(matches!(
+            parse_client_msg(
+                r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":13},"hedef":{"Hane":8},"zar":5}}"#,
+                4,
+                2
+            ),
+            Some(ClientMsg::TavlaHamle {
+                hamle: TavlaHamle {
+                    kaynak: TavlaKaynak::Hane(13),
+                    hedef: TavlaHedef::Hane(8),
+                    zar: 5,
+                }
+            })
+        ));
+        assert!(matches!(
+            parse_client_msg(
+                r#"{"t":"tavla_hamle","hamle":{"kaynak":"Bar","hedef":{"Hane":22},"zar":3}}"#,
+                4,
+                2
+            ),
+            Some(ClientMsg::TavlaHamle {
+                hamle: TavlaHamle {
+                    kaynak: TavlaKaynak::Bar,
+                    hedef: TavlaHedef::Hane(22),
+                    zar: 3,
+                }
+            })
+        ));
+        assert!(matches!(
+            parse_client_msg(
+                r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":4},"hedef":"Topla","zar":6}}"#,
+                4,
+                2
+            ),
+            Some(ClientMsg::TavlaHamle {
+                hamle: TavlaHamle {
+                    kaynak: TavlaKaynak::Hane(4),
+                    hedef: TavlaHedef::Topla,
+                    zar: 6,
+                }
+            })
+        ));
+
+        // tavla_hamle geçersiz biçimler / sınır dışı hane ve zar -> TavlaHamleInvalid
+        for bad in [
+            r#"{"t":"tavla_hamle"}"#,
+            r#"{"t":"tavla_hamle","hamle":null}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":0},"hedef":{"Hane":1},"zar":1}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":25},"hedef":{"Hane":20},"zar":5}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":10},"hedef":{"Hane":0},"zar":5}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":10},"hedef":{"Hane":25},"zar":5}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":10},"hedef":{"Hane":5},"zar":0}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":10},"hedef":{"Hane":5},"zar":7}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":"Topla","hedef":"Bar","zar":3}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":6},"hedef":{"Hane":4},"zar":2,"ekstra":1}}"#,
+            r#"{"t":"tavla_hamle","hamle":{"kaynak":{"Hane":6,"x":1},"hedef":{"Hane":4},"zar":2}}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_client_msg(bad, 4, 2),
+                    Some(ClientMsg::TavlaHamleInvalid)
+                ),
+                "geçersiz hamle TavlaHamleInvalid dönmeliydi: {bad}"
+            );
+        }
+
+        // admin_tavla_boz
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_tavla_boz","masa":0}"#, 4, 2),
+            Some(ClientMsg::AdminTavlaBoz { masa: 0 })
+        ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"admin_tavla_boz","masa":1}"#, 4, 2),
+            Some(ClientMsg::AdminTavlaBoz { masa: 1 })
+        ));
+        assert!(parse_client_msg(r#"{"t":"admin_tavla_boz","masa":2}"#, 4, 2).is_none());
+        assert!(parse_client_msg(r#"{"t":"admin_tavla_boz"}"#, 4, 2).is_none());
     }
 }

@@ -14,3 +14,4 @@ rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 okey-kural = { path = "../okey-kural" }
 blackjack-kural = { path = "../blackjack-kural" }
+tavla-kural = { path = "../tavla-kural" }

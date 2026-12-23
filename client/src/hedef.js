@@ -16,6 +16,7 @@ export const DEFAULT_TARGET_RANGES = Object.freeze({
 // Görünür 3D nesne boyutlarıyla uyumlu isabet kutuları (world.js & avatar.js)
 const SEAT_BOX = Object.freeze({ halfW: 0.36, halfD: 0.36, minY: 0, maxY: 1.08 });
 const YANCI_BOX = Object.freeze({ halfW: 0.3, halfD: 0.3, minY: 0, maxY: 0.56 });
+const TAVLA_SEAT_BOX = Object.freeze({ halfW: 0.3, halfD: 0.3, minY: 0, maxY: 0.56 });
 const SALON_BOX = Object.freeze({ halfW: 0.48, halfD: 0.46, minY: 0, maxY: 1.05 });
 const BLACKJACK_BOX = Object.freeze({ halfW: 0.32, halfD: 0.32, minY: 0, maxY: 0.72 });
 const PLAYER_STAND_BOX = Object.freeze({ halfW: 0.42, halfD: 0.42, minY: 0, maxY: 1.92 });
@@ -109,7 +110,14 @@ export function intersectRayOrientedBox(origin, dir, box, minT = 0) {
 }
 
 function isPlayerSeated(p) {
-  return p.seat != null || p.salon != null || p.yanci != null || p.blackjack != null;
+  return (
+    p.seat != null ||
+    p.salon != null ||
+    p.yanci != null ||
+    p.blackjack != null ||
+    p.tavla != null ||
+    p.tavlaSeat != null
+  );
 }
 
 function finalizeSitTarget(candidate, playerDist, maxRange) {
@@ -140,6 +148,8 @@ export function pickCrosshairTarget({
   loungeOccupied = [],
   blackjackSeats = BLACKJACK_SEAT_SPOTS,
   blackjackOccupied = [],
+  tavlaTables = [],
+  tavlaSeatsOccupied = [],
   hasActiveGame = null,
   isGameFinished = null,
   tvTarget = null,
@@ -381,6 +391,47 @@ export function pickCrosshairTarget({
     }
   }
 
+  // 3c) Tavla masası tabureleri (her masada 2 oyuncu koltuğu)
+  if (Array.isArray(tavlaTables)) {
+    for (let ti = 0; ti < tavlaTables.length; ti++) {
+      const tbl = tavlaTables[ti];
+      if (!tbl || !Array.isArray(tbl.seats)) continue;
+      const tableId = tbl.id ?? ti;
+      const occ = tavlaSeatsOccupied[ti] || [];
+
+      for (let si = 0; si < tbl.seats.length; si++) {
+        const s = tbl.seats[si];
+        if (!s) continue;
+        const seatIndex = s.index ?? si;
+        if (occ[seatIndex] != null) continue;
+        if (crossesDivider(me.x, me.z, s.x, s.z)) continue;
+
+        box.x = s.x;
+        box.z = s.z;
+        box.ry = s.ry || 0;
+        box.halfW = TAVLA_SEAT_BOX.halfW;
+        box.halfD = TAVLA_SEAT_BOX.halfD;
+        box.minY = TAVLA_SEAT_BOX.minY;
+        box.maxY = TAVLA_SEAT_BOX.maxY;
+
+        const t = intersectRayOrientedBox(rayOrigin, unitDir, box, effectiveMinT);
+        if (t !== null && t < bestRayDist) {
+          bestRayDist = t;
+          best = {
+            kind: 'tavla_seat',
+            tableId,
+            index: seatIndex,
+            seat: s,
+            x: s.x,
+            z: s.z,
+            ry: s.ry || 0,
+            rayDist: t,
+          };
+        }
+      }
+    }
+  }
+
   // 4) TV ekranı (yalnız yönetici için tvTarget verildiğinde aktif)
   if (
     tvTarget &&
@@ -443,7 +494,8 @@ export function pickCrosshairTarget({
     best.kind === 'seat' ||
     best.kind === 'yanci' ||
     best.kind === 'salon' ||
-    best.kind === 'blackjack'
+    best.kind === 'blackjack' ||
+    best.kind === 'tavla_seat'
   ) {
     return finalizeSitTarget(best, playerDist, sitRange);
   }
@@ -489,6 +541,8 @@ export function pickProximitySeat({
   loungeOccupied = [],
   blackjackSeats = BLACKJACK_SEAT_SPOTS,
   blackjackOccupied = [],
+  tavlaTables = [],
+  tavlaSeatsOccupied = [],
   radius = 1.6,
 } = {}) {
   if (!me || !Number.isFinite(me.x) || !Number.isFinite(me.z)) return null;
@@ -578,6 +632,38 @@ export function pickProximitySeat({
     }
   }
 
+  if (Array.isArray(tavlaTables)) {
+    for (let ti = 0; ti < tavlaTables.length; ti++) {
+      const tbl = tavlaTables[ti];
+      if (!tbl || !Array.isArray(tbl.seats)) continue;
+      const tableId = tbl.id ?? ti;
+      const occ = tavlaSeatsOccupied[ti] || [];
+
+      for (let si = 0; si < tbl.seats.length; si++) {
+        const s = tbl.seats[si];
+        if (!s) continue;
+        const seatIndex = s.index ?? si;
+        if (occ[seatIndex] != null) continue;
+        if (crossesDivider(me.x, me.z, s.x, s.z)) continue;
+
+        const dist = Math.hypot(s.x - me.x, s.z - me.z);
+        if (dist <= maxRange && dist < bestDist) {
+          bestDist = dist;
+          best = {
+            kind: 'tavla_seat',
+            tableId,
+            index: seatIndex,
+            seat: s,
+            x: s.x,
+            z: s.z,
+            ry: s.ry || 0,
+            rayDist: dist,
+          };
+        }
+      }
+    }
+  }
+
   if (!best) return null;
   return finalizeSitTarget(best, bestDist, maxRange);
 }
@@ -618,6 +704,13 @@ export function createTargetHighlight(scene) {
       outline.position.set(target.x, 0.43, target.z);
       outline.rotation.set(0, target.ry || 0, 0);
       outline.scale.set(0.5, 0.14, 0.5);
+      outline.visible = true;
+      return;
+    }
+    if (target.kind === 'tavla_seat') {
+      outline.position.set(target.x, 0.4, target.z);
+      outline.rotation.set(0, target.ry || 0, 0);
+      outline.scale.set(0.46, 0.12, 0.46);
       outline.visible = true;
       return;
     }

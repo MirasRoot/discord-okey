@@ -4,6 +4,7 @@ mod dev_dagitim;
 mod discord;
 mod okey;
 mod protocol;
+mod tavla;
 mod world;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -909,6 +910,7 @@ async fn tick_all_rooms(
             let mut out = world.bot_tick(now);
             out.extend(world.tick_okey(now));
             out.extend(world.tick_blackjack(now));
+            out.extend(world.tick_tavla(now));
             out.extend(world.expire_disconnected(now));
             out.extend(world.build_state_deliveries());
             (out, world.is_empty())
@@ -1582,6 +1584,53 @@ async fn handle_socket(
                                         true,
                                         false,
                                         world.handle_admin_bj_kaldir(pid, &oyuncu, now),
+                                    ),
+                                    ClientMsg::TavlaOtur { masa, koltuk } => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_otur(pid, masa, koltuk, now),
+                                    ),
+                                    ClientMsg::TavlaKalk => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_kalk(pid, now),
+                                    ),
+                                    ClientMsg::TavlaStart { hedef } => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_start(pid, hedef, now),
+                                    ),
+                                    ClientMsg::TavlaZar => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_zar(pid, now),
+                                    ),
+                                    ClientMsg::TavlaHamle { hamle } => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_hamle(pid, hamle, now),
+                                    ),
+                                    ClientMsg::TavlaHamleInvalid => (
+                                        true,
+                                        false,
+                                        world
+                                            .make_tavla_error(
+                                                pid,
+                                                "gecersiz_hamle",
+                                                "Geçersiz hamle biçimi.",
+                                            )
+                                            .into_iter()
+                                            .collect(),
+                                    ),
+                                    ClientMsg::TavlaHazir => (
+                                        true,
+                                        false,
+                                        world.handle_tavla_hazir(pid, now),
+                                    ),
+                                    ClientMsg::AdminTavlaBoz { masa } => (
+                                        true,
+                                        false,
+                                        world.handle_admin_tavla_boz(pid, masa, now),
                                     ),
                                 }
                             }
