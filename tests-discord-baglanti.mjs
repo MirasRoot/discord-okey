@@ -4,6 +4,8 @@ import {
   DISCORD_READY_TIMEOUT_MS,
   DISCORD_STEPS,
   DiscordStepError,
+  TOKEN_RETRY_DELAYS_MS,
+  fetchTokenWithRetry,
   initDiscordSdkWithRetry,
 } from './client/src/discord.js';
 import {
@@ -794,6 +796,36 @@ test('createNetClient (Discord): Discord doğrulaması başarısız. kalici:true
     assert.equal(reconnectErrors[0].info.fatal, true);
     assert.equal(pendingTimeouts.size, 0);
   });
+});
+
+test('jeton takası 429/503 iken aynı kodla yeniden denenir, kalıcı hatada denenmez', async () => {
+  const run = async (statuses) => {
+    const bodies = [];
+    const waits = [];
+    const queue = [...statuses];
+    const p = fetchTokenWithRetry('kod1', {
+      fetchFn: async (_url, opts) => {
+        bodies.push(JSON.parse(opts.body).code);
+        const status = queue.shift();
+        return { ok: status === 200, status };
+      },
+      sleep: async (ms) => waits.push(ms),
+    });
+    const res = await p.catch((e) => e);
+    return { res, bodies, waits };
+  };
+  const ok = await run([429, 503, 200]);
+  assert.equal(ok.res.status, 200);
+  assert.deepEqual(ok.bodies, ['kod1', 'kod1', 'kod1']);
+  assert.ok(ok.waits[0] >= 2000 && ok.waits[0] < 3000 && ok.waits[1] >= 4000);
+  const perm = await run([502]);
+  assert.equal(perm.res.step, DISCORD_STEPS.TOKEN);
+  assert.equal(perm.bodies.length, 1);
+  const full = await run([429, 429, 429, 429, 200]);
+  assert.equal(full.res.step, DISCORD_STEPS.TOKEN);
+  assert.equal(full.bodies.length, TOKEN_RETRY_DELAYS_MS.length + 1);
+  // Kilitli IP'de 5 sn'lik deneme aralığı en az bir kez yakalanır
+  assert.ok(TOKEN_RETRY_DELAYS_MS.at(-1) > 5000);
 });
 
 let passed = 0;
