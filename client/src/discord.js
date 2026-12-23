@@ -9,6 +9,10 @@ export const DISCORD_READY_TIMEOUT_MS = 30000;
 export const DISCORD_READY_MAX_ATTEMPTS = 2;
 export const DISCORD_READY_RETRY_DELAY_MS = 400;
 
+// Sunucu yoğunken (429/503) kod Discord'da harcanmaz; aynı kodla yeniden denenir.
+// Kilitli ortak IP'de sunucu 5 sn'de bir deneme geçirir, son bekleme bu yüzden daha uzundur.
+export const TOKEN_RETRY_DELAYS_MS = [2000, 4000, 6000];
+
 export const DISCORD_STEPS = Object.freeze({
   READY: 'ready',
   AUTHORIZE: 'authorize',
@@ -109,6 +113,34 @@ export async function initDiscordSdkWithRetry({
   );
 }
 
+export async function fetchTokenWithRetry(
+  code,
+  {
+    fetchFn = fetch,
+    delays = TOKEN_RETRY_DELAYS_MS,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {}
+) {
+  for (let attempt = 0; ; attempt += 1) {
+    let res;
+    try {
+      res = await fetchFn('/api/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+    } catch {
+      throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton sunucusuna ulaşılamadı.');
+    }
+    if (res.ok) return res;
+    if ((res.status !== 429 && res.status !== 503) || attempt >= delays.length) {
+      throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton takası başarısız.');
+    }
+    // Aynı anda takılan oyuncular aynı anda dönmesin
+    await sleep(delays[attempt] + Math.random() * 1000);
+  }
+}
+
 export async function bootDiscord() {
   if (!isInDiscord()) {
     return null;
@@ -157,19 +189,7 @@ export async function bootDiscord() {
     throw new DiscordStepError(DISCORD_STEPS.AUTHORIZE, 'Discord yetkilendirme kodu alınamadı.');
   }
 
-  let res;
-  try {
-    res = await fetch('/api/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
-    });
-  } catch {
-    throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton sunucusuna ulaşılamadı.');
-  }
-  if (!res.ok) {
-    throw new DiscordStepError(DISCORD_STEPS.TOKEN, 'Jeton takası başarısız.');
-  }
+  const res = await fetchTokenWithRetry(code);
 
   let tokenData;
   try {

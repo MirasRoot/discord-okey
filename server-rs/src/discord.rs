@@ -33,6 +33,12 @@ const VERIFY_BUCKET_BURST: f64 = 6.0;
 const PARTICIPANT_MAX_CONCURRENT_REQUESTS: usize = 2;
 const PARTICIPANT_BUCKET_RATE_PER_SEC: f64 = 3.0;
 const PARTICIPANT_BUCKET_BURST: f64 = 6.0;
+/// Bu sunucunun Discord'dan aldığı ya da doğruladığı jetonlar bu süre boyunca "tanınan" sayılır.
+const KNOWN_TOKEN_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const KNOWN_TOKEN_MAX: usize = 4096;
+/// Tanınan jeton IP sınırlarını aşar; küresel kovayı tek jeton boşaltmasın diye kendi sınırı vardır.
+pub const KNOWN_TOKEN_WINDOW: Duration = Duration::from_secs(60);
+pub const KNOWN_TOKEN_LIMIT: usize = 10;
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
@@ -95,9 +101,20 @@ pub struct DiscordUser {
 pub enum DiscordError {
     InvalidInput,
     Unauthorized,
+    /// Negatif önbellekten dönen ret: Discord'a istek gitmedi.
+    UnauthorizedCached,
     NotInInstance,
     Busy,
+    /// Devre açık ya da yerel kova boş: Discord'a istek gitmedi.
+    BusyLocal,
     Upstream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownTokenUse {
+    Unknown,
+    Allowed,
+    Exhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +196,13 @@ pub struct DiscordClient {
     neg_token_cache: StdMutex<HashMap<u64, Instant>>,
     neg_code_cache: StdMutex<HashMap<u64, Instant>>,
     user_verify_limiter: StdMutex<UserVerifyLimiter>,
+    known_tokens: StdMutex<HashMap<u64, KnownToken>>,
+}
+
+/// Geçerliliği Discord'dan görülmüş jetonun (yalnız özeti tutulur) son doğrulanma anı ve kullanım zamanları.
+struct KnownToken {
+    last_ok: Instant,
+    uses: VecDeque<Instant>,
 }
 
 /// Discord kullanıcı kimliği (`user.id`) başına taze `verify_instance` çağrılarını sınırlar.
@@ -525,7 +549,61 @@ impl DiscordClient {
                 USER_VERIFY_WINDOW,
                 USER_VERIFY_MAX_ENTRIES,
             )),
+            known_tokens: StdMutex::new(HashMap::new()),
         }
+    }
+
+    fn remember_token(&self, token: &str, now: Instant) {
+        let key = self.hash_value(token);
+        let mut map = self.known_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            entry.last_ok = now;
+            return;
+        }
+        if map.len() >= KNOWN_TOKEN_MAX {
+            map.retain(|_, e| now.saturating_duration_since(e.last_ok) < KNOWN_TOKEN_TTL);
+            if map.len() >= KNOWN_TOKEN_MAX {
+                if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.last_ok).map(|(&k, _)| k) {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(
+            key,
+            KnownToken {
+                last_ok: now,
+                uses: VecDeque::new(),
+            },
+        );
+    }
+
+    fn forget_token(&self, token: &str) {
+        let key = self.hash_value(token);
+        self.known_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// Jeton tanınıyorsa ve kendi sınırını aşmadıysa kullanımı yazar ve `Allowed` döner.
+    /// Jetonun hâlâ geçerli olduğunu kanıtlamaz; çağıran yine `fetch_me` ile doğrular.
+    /// Sınırı dolan jeton `Exhausted` döner; çağıran onu tanınmayan jeton yoluna düşürmemeli.
+    pub fn use_known_token(&self, token: &str, now: Instant) -> KnownTokenUse {
+        let key = self.hash_value(token);
+        let mut map = self.known_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&key) else {
+            return KnownTokenUse::Unknown;
+        };
+        if now.saturating_duration_since(entry.last_ok) >= KNOWN_TOKEN_TTL {
+            map.remove(&key);
+            return KnownTokenUse::Unknown;
+        }
+        prune_verify_window(&mut entry.uses, now, KNOWN_TOKEN_WINDOW);
+        if entry.uses.len() >= KNOWN_TOKEN_LIMIT {
+            return KnownTokenUse::Exhausted;
+        }
+        entry.uses.push_back(now);
+        KnownTokenUse::Allowed
     }
 
     pub fn neg_instance_cache_ttl(&self) -> Duration {
@@ -602,11 +680,11 @@ impl DiscordClient {
             let mut guard = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             if guard.is_circuit_open(now) {
-                return Err(DiscordError::Busy);
+                return Err(DiscordError::BusyLocal);
             }
             guard.refill(now);
             if guard.tokens < 1.0 {
-                return Err(DiscordError::Busy);
+                return Err(DiscordError::BusyLocal);
             }
             guard.tokens -= 1.0;
         }
@@ -615,10 +693,10 @@ impl DiscordClient {
             .semaphore
             .acquire()
             .await
-            .map_err(|_| DiscordError::Busy)?;
+            .map_err(|_| DiscordError::BusyLocal)?;
 
         if self.is_circuit_open(Instant::now()) {
-            return Err(DiscordError::Busy);
+            return Err(DiscordError::BusyLocal);
         }
 
         Ok(permit)
@@ -703,12 +781,12 @@ impl DiscordClient {
 
         let now = Instant::now();
         if self.is_circuit_open(now) {
-            return Err(DiscordError::Busy);
+            return Err(DiscordError::BusyLocal);
         }
 
         let code_hash = self.hash_value(code);
         if cache_contains_valid(&self.neg_code_cache, &code_hash, NEG_CODE_CACHE_TTL, now) {
-            return Err(DiscordError::Unauthorized);
+            return Err(DiscordError::UnauthorizedCached);
         }
 
         let _permit = self.acquire_outbound_permit().await?;
@@ -777,6 +855,7 @@ impl DiscordClient {
         if !validate_access_token(&parsed.access_token) {
             return Err(DiscordError::Upstream);
         }
+        self.remember_token(&parsed.access_token, Instant::now());
         Ok(parsed.access_token)
     }
 
@@ -788,12 +867,12 @@ impl DiscordClient {
 
         let now = Instant::now();
         if self.is_circuit_open(now) {
-            return Err(DiscordError::Busy);
+            return Err(DiscordError::BusyLocal);
         }
 
         let token_hash = self.hash_value(access_token);
         if cache_contains_valid(&self.neg_token_cache, &token_hash, NEG_TOKEN_CACHE_TTL, now) {
-            return Err(DiscordError::Unauthorized);
+            return Err(DiscordError::UnauthorizedCached);
         }
 
         let _permit = self.acquire_outbound_permit().await?;
@@ -824,6 +903,7 @@ impl DiscordClient {
                 NEG_TOKEN_CACHE_TTL,
                 Instant::now(),
             );
+            self.forget_token(access_token);
             return Err(DiscordError::Unauthorized);
         }
         if !status.is_success() {
@@ -832,8 +912,12 @@ impl DiscordClient {
 
         let body = resp.text().await.map_err(|_| DiscordError::Upstream)?;
         match parse_oauth2_me_response(&body, &self.config.client_id) {
-            Ok(user) => Ok(user),
+            Ok(user) => {
+                self.remember_token(access_token, Instant::now());
+                Ok(user)
+            }
             Err(DiscordError::Unauthorized) => {
+                self.forget_token(access_token);
                 cache_insert(
                     &self.neg_token_cache,
                     token_hash,
@@ -1691,7 +1775,7 @@ mod tests {
 
         let busy_count = results
             .iter()
-            .filter(|r| matches!(r, Err(DiscordError::Busy)))
+            .filter(|r| matches!(r, Err(DiscordError::BusyLocal)))
             .count();
         let unauth_count = results
             .iter()
@@ -1722,7 +1806,7 @@ mod tests {
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.fetch_me("tok_wrong_neg").await,
-            Err(DiscordError::Unauthorized)
+            Err(DiscordError::UnauthorizedCached)
         );
         assert_eq!(
             state.me_calls.load(Ordering::SeqCst),
@@ -1761,9 +1845,47 @@ mod tests {
         assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.exchange_code("bad_code_neg").await,
-            Err(DiscordError::Unauthorized)
+            Err(DiscordError::UnauthorizedCached)
         );
         assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn taninan_jeton_takas_ve_dogrulamayla_ogrenilir_sinirli_ve_suresi_dolar() {
+        let (client, _state) = client_from_mock_full().await;
+        let now = Instant::now();
+
+        // Doğrulanmamış ve geçersiz jeton tanınmaz
+        assert_eq!(client.use_known_token("tok_ok", now), KnownTokenUse::Unknown);
+        assert!(client.fetch_me("tok_wrong_known").await.is_err());
+        assert_eq!(client.use_known_token("tok_wrong_known", now), KnownTokenUse::Unknown);
+
+        // Kod takasından gelen jeton tanınır; pencere başına KNOWN_TOKEN_LIMIT kullanım
+        assert_eq!(client.exchange_code("good_code").await, Ok("tok_ok".to_owned()));
+        let now = Instant::now();
+        for _ in 0..KNOWN_TOKEN_LIMIT {
+            assert_eq!(client.use_known_token("tok_ok", now), KnownTokenUse::Allowed);
+        }
+        assert_eq!(client.use_known_token("tok_ok", now), KnownTokenUse::Exhausted);
+        assert_eq!(client.use_known_token("tok_ok", now + KNOWN_TOKEN_WINDOW), KnownTokenUse::Allowed);
+
+        // Süre dolunca ya da Discord reddedince unutulur
+        assert_eq!(client.use_known_token("tok_ok", now + KNOWN_TOKEN_TTL + Duration::from_secs(1)), KnownTokenUse::Unknown);
+        client.remember_token("tok_wrong_known2", now);
+        assert_eq!(client.use_known_token("tok_wrong_known2", now), KnownTokenUse::Allowed);
+        assert_eq!(
+            client.fetch_me("tok_wrong_known2").await,
+            Err(DiscordError::Unauthorized)
+        );
+        assert_eq!(client.use_known_token("tok_wrong_known2", now), KnownTokenUse::Unknown);
+
+        // Tablo sınırlı kalır, en eski düşer
+        for i in 0..=KNOWN_TOKEN_MAX {
+            client.remember_token(&format!("t{i}"), now + Duration::from_millis(i as u64));
+        }
+        assert_eq!(client.known_tokens.lock().unwrap().len(), KNOWN_TOKEN_MAX);
+        assert_eq!(client.use_known_token("t0", now + Duration::from_secs(5)), KnownTokenUse::Unknown);
+        assert_eq!(client.use_known_token("t1", now + Duration::from_secs(5)), KnownTokenUse::Allowed);
     }
 
     #[tokio::test]
@@ -1774,10 +1896,10 @@ mod tests {
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
 
         // Devre açıkken hiçbir uç Discord API'ye gitmemeli
-        assert_eq!(client.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(client.fetch_me("tok_ok").await, Err(DiscordError::BusyLocal));
         assert_eq!(
             client.exchange_code("good_code").await,
-            Err(DiscordError::Busy)
+            Err(DiscordError::BusyLocal)
         );
         assert_eq!(
             client.verify_instance("inst-1:abc", "111222333").await,
@@ -1841,7 +1963,7 @@ mod tests {
         // 2) X-RateLimit-Global: true devreyi açmalı
         let (c_global, s_global) = client_from_mock_full().await;
         assert_eq!(c_global.fetch_me("tok_429").await, Err(DiscordError::Busy));
-        assert_eq!(c_global.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(c_global.fetch_me("tok_ok").await, Err(DiscordError::BusyLocal));
         assert_eq!(s_global.me_calls.load(Ordering::SeqCst), 1);
 
         // 3) X-RateLimit-Scope: global devreyi açmalı
@@ -1850,7 +1972,7 @@ mod tests {
             c_scope_g.fetch_me("tok_429_scope_global").await,
             Err(DiscordError::Busy)
         );
-        assert_eq!(c_scope_g.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(c_scope_g.fetch_me("tok_ok").await, Err(DiscordError::BusyLocal));
         assert_eq!(s_scope_g.me_calls.load(Ordering::SeqCst), 1);
 
         // 4) X-RateLimit-Scope: shared devreyi açmalı
@@ -1859,7 +1981,7 @@ mod tests {
             c_scope_s.fetch_me("tok_429_scope_shared").await,
             Err(DiscordError::Busy)
         );
-        assert_eq!(c_scope_s.fetch_me("tok_ok").await, Err(DiscordError::Busy));
+        assert_eq!(c_scope_s.fetch_me("tok_ok").await, Err(DiscordError::BusyLocal));
         assert_eq!(s_scope_s.me_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1873,11 +1995,11 @@ mod tests {
         );
         assert_eq!(
             c_tok_user.exchange_code("good_code").await,
-            Err(DiscordError::Busy)
+            Err(DiscordError::BusyLocal)
         );
         assert_eq!(
             c_tok_user.fetch_me("tok_ok").await,
-            Err(DiscordError::Busy)
+            Err(DiscordError::BusyLocal)
         );
         assert_eq!(s_tok_user.token_calls.load(Ordering::SeqCst), 1);
         assert_eq!(s_tok_user.me_calls.load(Ordering::SeqCst), 0);
@@ -1890,7 +2012,7 @@ mod tests {
         );
         assert_eq!(
             c_tok_plain.exchange_code("good_code").await,
-            Err(DiscordError::Busy)
+            Err(DiscordError::BusyLocal)
         );
         assert_eq!(s_tok_plain.token_calls.load(Ordering::SeqCst), 1);
         assert!(c_tok_plain.is_circuit_open(
@@ -1911,7 +2033,7 @@ mod tests {
         );
         assert_eq!(
             c_ver_user.fetch_me("tok_ok").await,
-            Err(DiscordError::Busy)
+            Err(DiscordError::BusyLocal)
         );
         assert_eq!(s_ver_user.verify_calls.load(Ordering::SeqCst), 1);
         assert_eq!(s_ver_user.me_calls.load(Ordering::SeqCst), 0);
@@ -2232,7 +2354,7 @@ mod tests {
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.fetch_me("tok_other_app").await,
-            Err(DiscordError::Unauthorized)
+            Err(DiscordError::UnauthorizedCached)
         );
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 1);
 
@@ -2244,7 +2366,7 @@ mod tests {
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
             client.fetch_me("tok_no_user").await,
-            Err(DiscordError::Unauthorized)
+            Err(DiscordError::UnauthorizedCached)
         );
         assert_eq!(state.me_calls.load(Ordering::SeqCst), 2);
     }
@@ -2263,7 +2385,7 @@ mod tests {
             .collect();
         let results = futures_util::future::join_all(futs).await;
         assert!(
-            results.iter().any(|r| matches!(r, Err(DiscordError::Busy))),
+            results.iter().any(|r| matches!(r, Err(DiscordError::BusyLocal))),
             "küresel kova boşalmış olmalıydı"
         );
 
@@ -2287,7 +2409,7 @@ mod tests {
         assert_eq!(state.token_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             client.exchange_code("bad_code_ig").await,
-            Err(DiscordError::Unauthorized)
+            Err(DiscordError::UnauthorizedCached)
         );
         assert_eq!(
             state.token_calls.load(Ordering::SeqCst),

@@ -46,6 +46,10 @@ export { computeRemainingSeconds, createClockAnchor };
 
 export const KOLTUK_SAYISI = 5;
 export const FIS_DEGERLERI = [10, 25, 100, 500];
+// Masada çizilen fişler: bahis fişleri + yalnız sigorta (1/2) ve 3:2 ödemede çıkan küsurat için 5 ve 1.
+// Sona eklenir; atlas hücresi bu sıraya bağlıdır.
+export const FIS_CIZIM_DEGERLERI = [...FIS_DEGERLERI, 5, 1];
+const FIS_AYRISTIRMA = [...FIS_CIZIM_DEGERLERI].sort((a, b) => b - a);
 export const BJ_AYAR = Object.freeze({
   minBahis: 10,
   maxBahis: 500,
@@ -397,8 +401,7 @@ export function fisAyristir(miktar) {
   // Savunmacı üst sınır: bozuk/aşırı sunucu verisinde sonsuz döngü/OOM engeli
   let kalan = Math.min(100_000, Math.max(0, Math.floor(sayi(miktar))));
   const out = [];
-  for (let i = FIS_DEGERLERI.length - 1; i >= 0; i--) {
-    const v = FIS_DEGERLERI[i];
+  for (const v of FIS_AYRISTIRMA) {
     while (kalan >= v) {
       out.push(v);
       kalan -= v;

@@ -13,6 +13,7 @@
 
 import {
   elSonucu,
+  FIS_CIZIM_DEGERLERI,
   FIS_DEGERLERI,
   fisAyristir,
   gorunumuNormalizeEt,
@@ -47,6 +48,7 @@ const RAF_POS = { x: -0.17, y: 0, z: 0 };
 const RAF_UST = 0.016;
 const RAF_YIGIN_Z = [-0.21, -0.07, 0.07, 0.21];
 const RAF_YIGIN_ADET = 10;
+const ODEME_BEKLE_MAX_MS = 2600; // ödeme gösterimi 4 sn; fişler süre bitmeden yerine varsın
 const FIS_KAPASITE = 320; // fiş değeri başına en çok örnek
 
 const DAGIT_ARALIK_MS = 220;
@@ -517,7 +519,7 @@ export function createBlackjackTable3D({
   const fisMeshleri = new Map();
   {
     const ustMat = atlas ? m(new THREE.MeshStandardMaterial({ map: atlas, roughness: 0.45 })) : null;
-    for (const deger of FIS_DEGERLERI) {
+    for (const deger of FIS_CIZIM_DEGERLERI) {
       const geo = g(new THREE.CylinderGeometry(FIS_R, FIS_R, FIS_H, 24, 1));
       const uv = fisUV(deger);
       const govdeSayi = (24 + 1) * (1 + 1);
@@ -817,6 +819,13 @@ export function createBlackjackTable3D({
     const kk = gv.krupiye.kartlar;
     const krupiyeBJ = kk.length === 2 && kk.every(Boolean) && gv.krupiye.toplam === 21;
     let sira = 0;
+    // Fişler krupiyenin kartları açılıp dağıtıldıktan sonra hareket eder (kartlar bu çağrıdan önce kuyruğa girdi)
+    let kartBitis = simdi;
+    for (const k of kartlar.values()) {
+      const son = k.kuyruk[k.kuyruk.length - 1];
+      if (k.durum === 'aktif' && son) kartBitis = Math.max(kartBitis, son.bas + son.sure);
+    }
+    const bekle = Math.min(kartBitis - simdi, ODEME_BEKLE_MAX_MS);
     const rafUst = { x: RAF_POS.x, y: RAF_UST, z: RAF_POS.z };
     for (let i = 0; i < N; i++) {
       const kol = gv.koltuklar[i];
@@ -838,14 +847,14 @@ export function createBlackjackTable3D({
               kol.eller.length > 1 ? (h === 0 ? -0.055 : 0.055) : 0.072,
               N
             );
-            yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
+            yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: bekle + sira * 160 });
             sira += 1;
           }
         } else if (sonuc === 'Kaybetti') {
           const y = yiginlar.get(bKey);
           toplananlar.add(bKey);
           if (y) {
-            yiginTopla(y, rafUst, { gecikme: sira * 160 });
+            yiginTopla(y, rafUst, { gecikme: bekle + sira * 160 });
             sira += 1;
           }
         }
@@ -859,14 +868,14 @@ export function createBlackjackTable3D({
             const y = yiginOlustur(`p${i}:ins`, insOdeme, rafUst);
             y.durum = 'odeme';
             yiginlar.set(y.key, y);
-            yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: sira * 160 });
+            yiginAnim(y, { x: p.x, y: 0, z: p.z }, { gecikme: bekle + sira * 160 });
             sira += 1;
           }
         } else {
           const y = yiginlar.get(insKey);
           toplananlar.add(insKey);
           if (y) {
-            yiginTopla(y, rafUst, { gecikme: sira * 160 });
+            yiginTopla(y, rafUst, { gecikme: bekle + sira * 160 });
             sira += 1;
           }
         }
@@ -956,8 +965,10 @@ export function createBlackjackTable3D({
   const _s = new THREE.Vector3(1, 1, 1);
 
   function fisleriCiz() {
-    const sayac = new Map(FIS_DEGERLERI.map((d) => [d, 0]));
+    const sayac = new Map(FIS_CIZIM_DEGERLERI.map((d) => [d, 0]));
     for (const y of yiginlar.values()) {
+      // Sırası gelmemiş ödeme yığını rafın üstünde havada durmasın
+      if (y.durum === 'odeme' && y.anim && simdi < y.anim.bas) continue;
       y.fisler.forEach((deger, idx) => {
         const mesh = fisMeshleri.get(deger);
         const n = sayac.get(deger);

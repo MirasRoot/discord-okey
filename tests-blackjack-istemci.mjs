@@ -18,6 +18,7 @@ import {
   elDegerMetni,
   elSonucu,
   ETIKET,
+  FIS_CIZIM_DEGERLERI,
   FIS_DEGERLERI,
   fisAyristir,
   gorunumuNormalizeEt,
@@ -403,6 +404,10 @@ test('bahis fişi toplama, min/max sınırları ve fiş ayrıştırma', () => {
 
   assert.deepEqual(fisAyristir(635), [500, 100, 25, 10]);
   assert.deepEqual(fisAyristir(0), []);
+  // Sigorta (10 -> 5) ve 3:2 ödeme (25 -> 37) küsuratı da çizilir; bahis fişleri değişmez
+  assert.deepEqual(fisAyristir(5), [5]);
+  assert.deepEqual(fisAyristir(37), [25, 10, 1, 1]);
+  assert.deepEqual(FIS_DEGERLERI, [10, 25, 100, 500]);
 });
 
 // --- 4) Etiketler, sonuçlar, sayaç ve kurallar ---
@@ -461,7 +466,7 @@ test('Türkçe durum/sonuç etiketleri, elSonucu ve sayaç', () => {
 });
 
 // --- 5) Kart atlası UV sınırları ve örtüşmeme ---
-test('kart atlası: 52 kart, kart arkası ve 4 fiş UV sınırları geçerli ve örtüşmez', () => {
+test('kart atlası: 52 kart, kart arkası ve 6 fiş UV sınırları geçerli ve örtüşmez', () => {
   const kutular = [];
   for (const renk of RENKLER) {
     for (let r = 1; r <= 13; r++) {
@@ -479,7 +484,7 @@ test('kart atlası: 52 kart, kart arkası ve 4 fiş UV sınırları geçerli ve 
   assert.ok(arka.v0 >= 0 && arka.v0 < arka.v1 && arka.v1 <= 1);
   kutular.push({ ad: 'arka', ...arka });
 
-  for (const d of FIS_DEGERLERI) {
+  for (const d of FIS_CIZIM_DEGERLERI) {
     const f = fisUV(d);
     assert.ok(f, `fisUV(${d}) null olmamalı`);
     assert.ok(f.u0 >= 0 && f.u0 < f.u1 && f.u1 <= 1);
@@ -487,7 +492,7 @@ test('kart atlası: 52 kart, kart arkası ve 4 fiş UV sınırları geçerli ve 
     kutular.push({ ad: `fis:${d}`, ...f });
   }
 
-  assert.equal(kutular.length, 52 + 1 + 4);
+  assert.equal(kutular.length, 52 + 1 + 6);
   for (let i = 0; i < kutular.length; i++) {
     for (let j = i + 1; j < kutular.length; j++) {
       const a = kutular[i];
@@ -790,8 +795,8 @@ test('blackjack-ui: BJ_MSG sabitleri, başsız update/kısayol ve innerHTML yasa
   ui.handleKeyDown({ key: 'h' });
   ui.handleKeyDown({ key: 'p' });
   assert.deepEqual(gonderilen, [
-    { type: 'bj_hamle', hamle: 'KartCek' },
-    { type: 'bj_hamle', hamle: 'Bol' },
+    { type: 'bj_hamle', hamle: 'KartCek', el: 0, kart: 2 },
+    { type: 'bj_hamle', hamle: 'Bol', el: 0, kart: 2 },
   ]);
   ui.dispose();
 
@@ -817,7 +822,7 @@ function withFakeDom(fn) {
       tabIndex: 0,
       scrollTop: 0,
       dataset: {},
-      style: {},
+      style: { setProperty() {} },
       parentElement: null,
       children,
       get childNodes() {
@@ -867,6 +872,12 @@ function withFakeDom(fn) {
         if (node.parentElement) node.parentElement.removeChild(node);
         node.parentElement = el;
         children.push(node);
+        return node;
+      },
+      insertBefore(node, ref) {
+        if (node.parentElement) node.parentElement.removeChild(node);
+        node.parentElement = el;
+        children.splice(children.indexOf(ref), 0, node);
         return node;
       },
       removeChild(node) {
@@ -966,6 +977,39 @@ function withFakeDom(fn) {
   }
 }
 
+test('blackjack-ui: çift basış tek hamle gönderir; başkasının bahsi basılı düğmeleri DOM\'dan silmez', () => {
+  withFakeDom(({ body }) => {
+    const gonderilen = [];
+    const ui = createBlackjackUI({ send: (m) => gonderilen.push(m), bindKeyboard: false });
+    const dugme = (metin) => body.querySelectorAll('button').find((b) => b.textContent.startsWith(metin) || b.children.some((c) => c.textContent === metin));
+    const ben = makeKoltuk({ fis: 1000 });
+    ui.update(makeGorunum({ koltuklar: [ben] }), 0);
+    dugme('100').click();
+    const koy = dugme('Bahsi Koy');
+    const kurallar = dugme('Kurallar');
+    assert.ok(koy && kurallar);
+    ui.update(makeGorunum({ koltuklar: [ben, makeKoltuk({ id: 'p2', ad: 'Ayşe', fis: 900, bahis: 100 })] }), 0);
+    assert.ok(dugme('Bahsi Koy') === koy, 'düğme aynı DOM öğesi kalmalı');
+    assert.ok(dugme('Kurallar') === kurallar);
+    koy.click();
+    assert.equal(gonderilen.length, 1);
+    assert.equal(gonderilen[0].type, 'bj_bahis');
+    // Kendi bahsim konunca tepsi yenilenir
+    ui.update(makeGorunum({ koltuklar: [makeKoltuk({ fis: 900, bahis: 100 })] }), 0);
+    assert.ok(!dugme('Bahsi Koy'));
+
+    gonderilen.length = 0;
+    const el = (n) => ({ kartlar: Array.from({ length: n }, () => ({ rutbe: 3, renk: 'Kupa' })), toplam: 3 * n, yumusak: false, durum: 'Oynuyor', bahis: 100 });
+    const sira = (e, eller) => makeGorunum({ asama: 'OyuncuSirasi', sira: { koltuk: 0, el: e }, koltuklar: [makeKoltuk({ fis: 800, bahis: 100, eller })] });
+    ui.update(sira(0, [el(3), el(2)]), 0);
+    dugme('Dur').click();
+    ui.update(sira(1, [{ ...el(3), durum: 'Durdu' }, el(2)]), 0);
+    dugme('Dur').click();
+    assert.deepEqual(gonderilen, [{ type: 'bj_hamle', hamle: 'Dur', el: 0, kart: 3 }]);
+    ui.dispose();
+  });
+});
+
 // --- 8) Kurallar paneli açıkken klavye kilidi (UI + main.js KeyQ) ---
 test('blackjack-ui: rulesOpen iken yalnız Escape işler, H/S/D/P/Q engellenir ve main.js KeyQ bj_kalk göndermez', () => {
   const gonderilen = [];
@@ -1007,7 +1051,7 @@ test('blackjack-ui: rulesOpen iken yalnız Escape işler, H/S/D/P/Q engellenir v
 
   // Panel kapandıktan sonra kısayollar yeniden çalışır
   ui.handleKeyDown({ key: 'h' });
-  assert.deepEqual(gonderilen, [{ type: 'bj_hamle', hamle: 'KartCek' }]);
+  assert.deepEqual(gonderilen, [{ type: 'bj_hamle', hamle: 'KartCek', el: 0, kart: 2 }]);
   ui.dispose();
 
   // main.js içinde KeyQ kurallar paneli açıkken bj_kalk göndermeden çıkmalı
@@ -1203,6 +1247,24 @@ test("admin.js: blackjack koltuğundaki oyuncu için 'Blackjack\\'ten kaldır' b
 });
 
 // --- 11) Masa düzeni: büyük kart/fiş, sağ-yukarı yelpaze, dik krupiye, kamera kadrajı ve çuha yazısı ---
+test('masa3d: ödeme fişleri krupiye kartları açılmadan hareket etmez', () => {
+  const masa = createBlackjackTable3D({ THREE });
+  const K = (rutbe, renk = 'Maca') => ({ rutbe, renk });
+  const benimEl = { kartlar: [K(10), K(9)], toplam: 19, yumusak: false, durum: 'Durdu', bahis: 100 };
+  const koltuk = makeKoltuk({ fis: 900, bahis: 100, eller: [benimEl] });
+  masa.tick(0);
+  masa.update(makeGorunum({ asama: 'OyuncuSirasi', sira: { koltuk: 0, el: 0 }, krupiye: { kartlar: [K(6), null], toplam: 6 }, koltuklar: [koltuk] }), 0);
+  for (let t = 0; t <= 4000; t += 50) masa.tick(t);
+  const once = masa.durum().fisSayisi;
+  masa.update(makeGorunum({ asama: 'Odeme', krupiye: { kartlar: [K(6), K(5), K(3), K(10)], toplam: 24 }, koltuklar: [{ ...koltuk, fis: 1100, son_net: 100 }] }), 0);
+  masa.tick(4100);
+  assert.equal(masa.durum().fisSayisi, once, 'kartlar açılırken ödeme fişi görünmemeli');
+  for (let t = 4150; t <= 7900; t += 50) masa.tick(t);
+  assert.equal(masa.durum().fisSayisi, once + 1, '4 sn gösterim bitmeden 100 fişlik ödeme masada');
+  assert.equal(masa.durum().animda, false);
+  masa.dispose();
+});
+
 test('masa3d: kart/fiş boyutları, sağ-yukarı yelpaze, bölünmüş el ayrımı ve sağ/sol aksesuarlar', () => {
   assert.ok(KART_W >= 0.11 && KART_H >= 0.16, 'kartlar masa üstünden okunaklı büyüklükte olmalı');
   assert.ok(FIS_R >= 0.03, 'fişler belirgin yarıçapta olmalı');

@@ -7,6 +7,10 @@ use tavla_kural::{
     VARSAYILAN_HEDEF_PUAN,
 };
 
+/// Bir koltuktaki en çok el (bir kez bölünür) ve bir elde olabilecek en çok kart (6 destede 21 as)
+const BJ_MAX_EL: usize = 2;
+const BJ_MAX_EL_KART: usize = 21;
+
 /// Desteklenen ikram türleri (oyundan bağımsız; ileride yeni türler eklenebilir)
 pub const IKRAM_TURLERI: [&str; 1] = ["cay"];
 
@@ -153,9 +157,11 @@ pub enum ClientMsg {
     BjBahis {
         miktar: u64,
     },
-    /// Blackjack oyuncu hamlesi (`{ t: "bj_hamle", hamle: "KartCek"|"Dur"|"IkiyeKatla"|"Bol" }`)
+    /// Blackjack oyuncu hamlesi (`{ t: "bj_hamle", hamle: "KartCek"|"Dur"|"IkiyeKatla"|"Bol", el?, kart? }`).
+    /// `el` + `kart` (istemcinin gördüğü el indeksi ve o eldeki kart sayısı) birlikte gelir ya da hiç gelmez.
     BjHamle {
         hamle: BjHamle,
+        beklenen_el: Option<(usize, usize)>,
     },
     /// Blackjack sigorta kararı (`{ t: "bj_sigorta", al }`)
     BjSigorta {
@@ -547,9 +553,16 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
             Some(ClientMsg::BjBahis { miktar })
         }
         "bj_hamle" => {
-            if !has_only_keys(obj, &["t", "hamle"]) {
+            if !has_only_keys(obj, &["t", "hamle", "el", "kart"]) {
                 return None;
             }
+            let beklenen_el = match (obj.get("el"), obj.get("kart")) {
+                (None, None) => None,
+                (Some(el), Some(kart)) => {
+                    Some((parse_index(el, BJ_MAX_EL)?, parse_index(kart, BJ_MAX_EL_KART + 1)?))
+                }
+                _ => return None,
+            };
             let hamle = match obj.get("hamle")?.as_str()? {
                 "KartCek" => BjHamle::KartCek,
                 "Dur" => BjHamle::Dur,
@@ -557,7 +570,7 @@ pub fn parse_client_msg(raw: &str, seat_count: usize, table_count: usize) -> Opt
                 "Bol" => BjHamle::Bol,
                 _ => return None,
             };
-            Some(ClientMsg::BjHamle { hamle })
+            Some(ClientMsg::BjHamle { hamle, beklenen_el })
         }
         "bj_sigorta" => {
             if !has_only_keys(obj, &["t", "al"]) {
@@ -1190,27 +1203,47 @@ mod tests {
         assert!(matches!(
             parse_client_msg(r#"{"t":"bj_hamle","hamle":"KartCek"}"#, 4, 2),
             Some(ClientMsg::BjHamle {
-                hamle: BjHamle::KartCek
+                hamle: BjHamle::KartCek,
+                beklenen_el: None
             })
         ));
         assert!(matches!(
             parse_client_msg(r#"{"t":"bj_hamle","hamle":"Dur"}"#, 4, 2),
             Some(ClientMsg::BjHamle {
-                hamle: BjHamle::Dur
+                hamle: BjHamle::Dur,
+                beklenen_el: None
             })
         ));
         assert!(matches!(
             parse_client_msg(r#"{"t":"bj_hamle","hamle":"IkiyeKatla"}"#, 4, 2),
             Some(ClientMsg::BjHamle {
-                hamle: BjHamle::IkiyeKatla
+                hamle: BjHamle::IkiyeKatla,
+                beklenen_el: None
             })
         ));
         assert!(matches!(
             parse_client_msg(r#"{"t":"bj_hamle","hamle":"Bol"}"#, 4, 2),
             Some(ClientMsg::BjHamle {
-                hamle: BjHamle::Bol
+                hamle: BjHamle::Bol,
+                beklenen_el: None
             })
         ));
+        assert!(matches!(
+            parse_client_msg(r#"{"t":"bj_hamle","hamle":"Dur","el":1,"kart":3}"#, 4, 2),
+            Some(ClientMsg::BjHamle {
+                hamle: BjHamle::Dur,
+                beklenen_el: Some((1, 3))
+            })
+        ));
+        for bozuk in [
+            r#"{"t":"bj_hamle","hamle":"Dur","el":1}"#,
+            r#"{"t":"bj_hamle","hamle":"Dur","kart":3}"#,
+            r#"{"t":"bj_hamle","hamle":"Dur","el":2,"kart":3}"#,
+            r#"{"t":"bj_hamle","hamle":"Dur","el":0,"kart":-1}"#,
+            r#"{"t":"bj_hamle","hamle":"Dur","el":null,"kart":2}"#,
+        ] {
+            assert!(parse_client_msg(bozuk, 4, 2).is_none(), "{bozuk}");
+        }
         assert!(parse_client_msg(r#"{"t":"bj_hamle","hamle":"Teslim"}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"bj_hamle","hamle":1}"#, 4, 2).is_none());
         assert!(parse_client_msg(r#"{"t":"bj_hamle","hamle":"Dur","x":1}"#, 4, 2).is_none());
