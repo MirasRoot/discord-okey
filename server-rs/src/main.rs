@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::time::MissedTickBehavior;
 
 use crate::discord::{
-    DiscordClient, DiscordConfig, DiscordError, DiscordUser, ParticipantsFetch,
+    DiscordClient, DiscordConfig, DiscordError, DiscordUser, KnownTokenUse, ParticipantsFetch,
     VerifyInstanceOutcome,
 };
 use crate::okey::OkeyTiming;
@@ -58,9 +58,14 @@ const IP_RATE_MAX_ENTRIES: usize = 4096;
 const TOKEN_BAD_BODY_LIMIT: usize = 20;
 const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
 const AUTH_FAIL_LIMIT: usize = 5;
-/// Kilitli IP anahtarında son başarısızlıktan bu kadar sonra tek bir deneme geçer: ortak IP'deki geçerli
-/// oyuncu 10 dk beklemez, saldırgan da küresel kovadan en çok 0,2 istek/sn alır.
+/// Kilitli IP anahtarında son denemeden bu kadar sonra tek bir deneme geçer: ortak IP'deki geçerli
+/// oyuncu 10 dk beklemez. Discord'a gitmeyen deneme aralığı tüketmez.
+/// Kalan risk: aynı IP'de sürekli bozuk kod yollayan biri bu denemeleri kapabilir; o sırada yeni
+/// giriş gecikir, jetonu tanınan oyuncu etkilenmez.
 const AUTH_FAIL_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// Kilitli IP'de başarılı takas en çok bu aralıkla bir hatayı siler; tek hesaplı biri başarılı ve bozuk
+/// kodları sırayla yollayıp kilidi sürekli açık tutamasın.
+const AUTH_FAIL_FORGIVE_INTERVAL: Duration = Duration::from_secs(60);
 /// Başarılı girişler IP sınırından düşülür; aynı pencerede en çok `ip_rate_limit` x bu kadar başarı kabul edilir.
 const IP_SUCCESS_FACTOR: usize = 3;
 const WS_PREJOIN_PER_IP: usize = 16;
@@ -289,6 +294,10 @@ fn prune_window(times: &mut VecDeque<Instant>, now: Instant, window: Duration) {
 struct AuthFailState {
     limiter: IpRateLimiter,
     pending: HashMap<IpAddr, usize>,
+    /// Kilitli anahtarda geçen son deneme; `prune_expired` temizler
+    probes: HashMap<IpAddr, Instant>,
+    /// Kilidin başarıyla son gevşetildiği an; `prune_expired` temizler
+    forgiven: HashMap<IpAddr, Instant>,
 }
 
 /// Başarısız Discord kimlik doğrulamalarını IP başına pencere içinde sayar ve
@@ -302,6 +311,8 @@ struct AuthFailLimiter {
 struct AuthFailReservation {
     limiter: Option<Arc<AuthFailLimiter>>,
     ip_key: IpAddr,
+    /// Kilitliyken geçen denemeyse önceki deneme anı (istek gitmezse geri yüklenir)
+    probe: Option<Option<Instant>>,
 }
 
 impl AuthFailLimiter {
@@ -315,6 +326,8 @@ impl AuthFailLimiter {
             state: std::sync::Mutex::new(AuthFailState {
                 limiter: IpRateLimiter::with_limits_and_window(limit, window, max_entries),
                 pending: HashMap::new(),
+                probes: HashMap::new(),
+                forgiven: HashMap::new(),
             }),
         }
     }
@@ -324,9 +337,9 @@ impl AuthFailLimiter {
         let pending = st.pending.get(&key).copied().unwrap_or(0);
         if recorded >= self.limit {
             // Kilitli: aralıkta bir, aynı anda tek deneme
-            let last = st.limiter.entries.get(&key).and_then(|t| t.back()).copied();
+            let last_fail = st.limiter.entries.get(&key).and_then(|t| t.back()).copied();
             return pending > 0
-                || last.is_some_and(|t| {
+                || last_fail.max(st.probes.get(&key).copied()).is_some_and(|t| {
                     now.saturating_duration_since(t) < AUTH_FAIL_PROBE_INTERVAL
                 });
         }
@@ -350,6 +363,7 @@ impl AuthFailLimiter {
             return Some(AuthFailReservation {
                 limiter: None,
                 ip_key,
+                probe: None,
             });
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,9 +372,12 @@ impl AuthFailLimiter {
         }
         let pending = st.pending.get(&ip_key).copied().unwrap_or(0);
         st.pending.insert(ip_key, pending + 1);
+        let probe = (st.limiter.active_count(ip_key, now) >= self.limit)
+            .then(|| st.probes.insert(ip_key, now));
         Some(AuthFailReservation {
             limiter: Some(Arc::clone(self)),
             ip_key,
+            probe,
         })
     }
 
@@ -393,10 +410,29 @@ impl AuthFailLimiter {
         }
     }
 
-    /// Tek kullanımlık kodla başarılı takas bir başarısızlığı siler (ortak IP'de kilit hızla çözülür).
-    fn forgive_one(&self, ip: IpAddr) {
-        let key = normalize_ipv6_48(ip);
+    /// Deneme aralığını eski hâline getirir; `previous` yoksa kaydı siler.
+    fn restore_probe(&self, ip_key: IpAddr, previous: Option<Instant>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match previous {
+            Some(t) => st.probes.insert(ip_key, t),
+            None => st.probes.remove(&ip_key),
+        };
+    }
+
+    /// Kilitli IP'de tek kullanımlık kodla başarılı takas bir hatayı siler, kilit hızla çözülür.
+    fn forgive_one(&self, ip: IpAddr, now: Instant) {
+        let key = normalize_ipv6_48(ip);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        if self.limit == 0 || st.limiter.active_count(key, now) < self.limit {
+            return;
+        }
+        if st.forgiven.get(&key).is_some_and(|&t| {
+            now.saturating_duration_since(t) < AUTH_FAIL_FORGIVE_INTERVAL
+        }) {
+            return;
+        }
+        st.forgiven.insert(key, now);
         if let Some(times) = st.limiter.entries.get_mut(&key) {
             times.pop_front();
             if times.is_empty() {
@@ -408,6 +444,10 @@ impl AuthFailLimiter {
     fn prune_expired(&self, now: Instant) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.limiter.prune_expired(now);
+        st.probes
+            .retain(|_, t| now.saturating_duration_since(*t) < AUTH_FAIL_PROBE_INTERVAL);
+        st.forgiven
+            .retain(|_, t| now.saturating_duration_since(*t) < AUTH_FAIL_FORGIVE_INTERVAL);
     }
 
     #[cfg(test)]
@@ -430,6 +470,20 @@ impl AuthFailReservation {
     fn record_failure(mut self, now: Instant) {
         if let Some(limiter) = self.limiter.take() {
             limiter.commit_failure(self.ip_key, now);
+        }
+    }
+
+    /// Discord'a istek gitmedi: deneme aralığı tüketilmiş sayılmaz.
+    fn cancel_unsent(self) {
+        if let (Some(limiter), Some(previous)) = (self.limiter.as_ref(), self.probe) {
+            limiter.restore_probe(self.ip_key, previous);
+        }
+    }
+
+    /// Doğrulama başarılı: sıradaki oyuncu aralığı beklemez.
+    fn succeed(self) {
+        if let (Some(limiter), Some(_)) = (self.limiter.as_ref(), self.probe) {
+            limiter.restore_probe(self.ip_key, None);
         }
     }
 }
@@ -1123,8 +1177,8 @@ async fn token_handler(
     };
     match discord.exchange_code(&req.code).await {
         Ok(access_token) => {
-            drop(auth_reservation);
-            state.auth_fail_limiter.forgive_one(client_ip);
+            auth_reservation.succeed();
+            state.auth_fail_limiter.forgive_one(client_ip, Instant::now());
             state.record_discord_success(client_ip, Instant::now()).await;
             (StatusCode::OK, Json(TokenRes { access_token })).into_response()
         }
@@ -1134,9 +1188,14 @@ async fn token_handler(
             auth_reservation.record_failure(Instant::now());
             StatusCode::BAD_GATEWAY.into_response()
         }
-        Err(DiscordError::UnauthorizedCached) => {
+        Err(err @ (DiscordError::UnauthorizedCached | DiscordError::BusyLocal)) => {
+            auth_reservation.cancel_unsent();
             state.ip_limiter.lock().await.refund(client_ip);
-            StatusCode::BAD_GATEWAY.into_response()
+            if err == DiscordError::BusyLocal {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                StatusCode::BAD_GATEWAY.into_response()
+            }
         }
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
@@ -1229,7 +1288,9 @@ async fn join_room(
 
 /// Discord jetonunu ve instance üyeliğini doğrular. `Err(true)`: kalıcı ret, `Err(false)`: geçici.
 /// Tanınan jeton başarısızlık kilidine takılmaz; kendi sınırına ve IP'nin başarı tavanına yazılır
-/// (çok jeton biriktiren tek IP küresel kovayı boşaltamaz). Tanınmayan için önce yer ayrılır.
+/// (çok jeton biriktiren tek IP küresel kovayı boşaltamaz; kalan risk: aynı IP'de yaklaşık 6 geçerli
+/// jetonu olan biri başarı tavanını doldurup o IP'yi en çok 60 sn'lik pencerelerle bekletebilir).
+/// Tanınmayan için önce yer ayrılır.
 async fn verify_discord_join(
     state: &AppState,
     client: &DiscordClient,
@@ -1241,23 +1302,27 @@ async fn verify_discord_join(
         return Err(true);
     }
     let now = Instant::now();
-    let reservation = if client.use_known_token(token, now) {
-        if !state
-            .ip_success_limiter
-            .lock()
-            .await
-            .check_and_record(client_ip, now)
-        {
-            return Err(false);
+    let reservation = match client.use_known_token(token, now) {
+        KnownTokenUse::Exhausted => return Err(false),
+        KnownTokenUse::Allowed => {
+            if !state
+                .ip_success_limiter
+                .lock()
+                .await
+                .check_and_record(client_ip, now)
+            {
+                return Err(false);
+            }
+            None
         }
-        None
-    } else {
-        Some(state.reserve_discord_call(client_ip, now).await.ok_or(false)?)
+        KnownTokenUse::Unknown => {
+            Some(state.reserve_discord_call(client_ip, now).await.ok_or(false)?)
+        }
     };
     let user = match client.fetch_me(token).await {
         Ok(user) => {
             if let Some(reservation) = reservation {
-                drop(reservation);
+                reservation.succeed();
                 state.record_discord_success(client_ip, Instant::now()).await;
             }
             user
@@ -1268,11 +1333,15 @@ async fn verify_discord_join(
             }
             return Err(true);
         }
-        Err(DiscordError::UnauthorizedCached) => {
-            if reservation.is_some() {
+        Err(err @ (DiscordError::UnauthorizedCached | DiscordError::BusyLocal)) => {
+            // Discord'a istek gitmedi: hangi sayaca yazıldıysa oradan geri alınır
+            if let Some(reservation) = reservation {
+                reservation.cancel_unsent();
                 state.ip_limiter.lock().await.refund(client_ip);
+            } else {
+                state.ip_success_limiter.lock().await.refund(client_ip);
             }
-            return Err(true);
+            return Err(err == DiscordError::UnauthorizedCached);
         }
         Err(DiscordError::InvalidInput) => return Err(true),
         Err(_) => return Err(false),
@@ -4465,8 +4534,28 @@ mod tests {
         assert!(passed <= 12, "geçen deneme: {passed}");
 
         // Başarılı takas bir hatayı siler, kilit hemen açılır
-        lim.forgive_one(ip);
-        assert!(!lim.is_limited(ip, t1 + Duration::from_secs(60)));
+        let t2 = t1 + Duration::from_secs(60);
+        lim.forgive_one(ip, t2);
+        assert_eq!(lim.counts(ip, t2), (4, 0));
+        assert!(!lim.is_limited(ip, t2));
+        // Kilitli değilken hata silinmez; yeniden kilitlenince de aralık dolmadan gevşemez
+        lim.forgive_one(ip, t2);
+        assert_eq!(lim.counts(ip, t2), (4, 0));
+        lim.try_reserve(ip, t2).expect("rezerv").record_failure(t2);
+        lim.forgive_one(ip, t2 + Duration::from_secs(59));
+        assert_eq!(lim.counts(ip, t2), (5, 0));
+
+        // Sonuçsuz deneme aralığı başlatır; gönderilmeyen ve başarılı deneme tüketmez
+        let t3 = t2 + AUTH_FAIL_PROBE_INTERVAL;
+        lim.try_reserve(ip, t3).expect("gitmeyen").cancel_unsent();
+        lim.try_reserve(ip, t3).expect("başarılı").succeed();
+        drop(lim.try_reserve(ip, t3).expect("sonuçsuz"));
+        assert!(lim.try_reserve(ip, t3 + Duration::from_secs(4)).is_none());
+        let t4 = t3 + AUTH_FAIL_PROBE_INTERVAL;
+        assert!(!lim.is_limited(ip, t4));
+        lim.prune_expired(t4 + AUTH_FAIL_WINDOW);
+        let st = lim.state.lock().unwrap();
+        assert!(st.probes.is_empty() && st.forgiven.is_empty() && st.pending.is_empty());
     }
 
     #[tokio::test]
@@ -4508,7 +4597,8 @@ mod tests {
         // Oyuncu jetonunu aldı; ardından aynı IP'den gelen hatalar IP'yi kilitledi
         let r = post(serde_json::json!({ "code": "good_code" })).await.expect("takas");
         assert_eq!(r.status(), reqwest::StatusCode::OK);
-        for i in 0..AUTH_FAIL_LIMIT {
+        // (ilk hata yukarıdaki bad_same; kilitli değilken başarı hatayı silmez)
+        for i in 1..AUTH_FAIL_LIMIT {
             let r = post(serde_json::json!({ "code": format!("bad_{i}") })).await.expect("kod");
             assert_eq!(r.status(), reqwest::StatusCode::BAD_GATEWAY);
         }
@@ -4539,6 +4629,59 @@ mod tests {
         ws_send_text(&mut s, &join("tok_ok")).await;
         assert_eq!(ws_read_until_type(&mut s, &mut b, "join_hata").await["kalici"], false);
         assert_eq!(mock_state.me_calls.load(Ordering::SeqCst), me_before);
+    }
+
+    #[tokio::test]
+    async fn tek_jeton_tavani_dolduramaz_ve_devre_acikken_ip_kotasi_yanmaz() {
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(Arc::clone(&discord)));
+        let ip: IpAddr = "198.51.100.90".parse().unwrap();
+
+        // Sahte instance ile aynı jeton: ilk doğrulama + 10 tanınan kullanım, sonrası Discord'a gitmez
+        for _ in 0..30 {
+            let res = verify_discord_join(&state, &discord, ip, "tok_ok", "inst-yok").await;
+            assert_eq!(res.err(), Some(false));
+        }
+        let used = 1 + crate::discord::KNOWN_TOKEN_LIMIT;
+        assert_eq!(mock_state.me_calls.load(Ordering::SeqCst), used);
+        let count = |lim: &IpRateLimiter| lim.entries.get(&ip).map_or(0, |t| t.len());
+        assert_eq!(count(&*state.ip_success_limiter.lock().await), used);
+        assert!(state.ip_limiter.lock().await.entries.is_empty());
+
+        // Devre açık: ne tanınmayan ne tanınan jeton IP sayaçlarını tüketir
+        let (discord, mock_state) = mock_discord_client_full().await;
+        let state = AppState::new(Arc::new(Mutex::new(RoomStore::new())), Some(Arc::clone(&discord)));
+        assert!(discord.exchange_code("good_code").await.is_ok());
+        assert_eq!(discord.fetch_me("tok_429").await, Err(DiscordError::Busy));
+        let me_before = mock_state.me_calls.load(Ordering::SeqCst);
+        for tok in ["tok_u1", "tok_u1", "tok_ok", "tok_ok"] {
+            let res = verify_discord_join(&state, &discord, ip, tok, "inst-1:abc").await;
+            assert_eq!(res.err(), Some(false));
+        }
+        assert_eq!(mock_state.me_calls.load(Ordering::SeqCst), me_before);
+        assert!(state.ip_limiter.lock().await.entries.is_empty());
+        assert!(state.ip_success_limiter.lock().await.entries.is_empty());
+        assert!(state.auth_fail_limiter.is_empty());
+
+        // /api/token de 503 döner (istemci yeniden dener) ve kotayı yakmaz
+        let ip_limiter = Arc::clone(&state.ip_limiter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/api/token"))
+            .json(&serde_json::json!({ "code": "good_code" }))
+            .send()
+            .await
+            .expect("devre açık");
+        assert_eq!(r.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(ip_limiter.lock().await.entries.is_empty());
     }
 
     #[tokio::test]
